@@ -15,6 +15,22 @@
   const TRAINING_STEP_DEFAULT = 1800;
   const BUILTIN_DFY_VOICE_ID = "builtin-dfy-yu01";
   const BUILTIN_DFY_SOURCE_URL = "https://modelscope.cn/models/seed200/MYSIR_DFY_YU1";
+  // 局域网明文 HTTP（手机访问 NAS）不是安全上下文，crypto.randomUUID 可能不可用。
+  function newClientId() {
+    if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
+      try { return globalThis.crypto.randomUUID(); } catch {}
+    }
+    const bytes = new Uint8Array(16);
+    if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
+      globalThis.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
   const TRAINING_STEP_PRESETS = [
     [1000, "快速"],
     [1800, "推荐"],
@@ -132,9 +148,11 @@
     runtimeInstall: null,
     runtimeOutcome: null,
     builtinVoiceInstall: null,
+    builtinVoiceDetect: false,
     builtinVoiceOutcome: null,
     existingRuntimeOpen: false,
-    externalEngineOpen: false,
+    localEngineOpen: null,
+    externalEngineOpen: null,
     externalEngineDraft: null,
   };
 
@@ -309,7 +327,7 @@
     );
     const remote = Boolean(value.remote ?? lan.remote ?? (!/^(localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname)));
     const externalEngineRaw = value.externalEngine ?? config.externalEngine;
-    const externalEngine = normalizeExternalEngine(externalEngineRaw, remote);
+    const externalEngine = normalizeExternalEngine(externalEngineRaw, false);
     if (!externalEngineRaw || typeof externalEngineRaw.readyForCover !== "boolean") {
       externalEngine.readyForCover = externalEngine.effectiveBackend === "external"
         ? externalEngine.status === "ready" && externalEngine.capabilities.cover
@@ -1019,8 +1037,8 @@
   }
 
   function externalEngineModeLabel(mode) {
-    if (mode === "local-docker") return "本机 Docker";
-    if (mode === "remote-https") return "远程 HTTPS";
+    if (mode === "local-docker") return "HTTP 外部引擎";
+    if (mode === "remote-https") return "HTTPS 外部引擎";
     return "使用本机引擎";
   }
 
@@ -1060,12 +1078,12 @@
   function externalTrainingTransferCopy(engine) {
     if (engine.trainingBackend !== "external") return "声音训练仍在本机 RVC 执行。";
     if (engine.mode === "remote-https") {
-      return "训练时会把人声样本上传到远程 HTTPS 引擎，完成并校验后再把音色模型下载回本机音色目录。";
+      return "训练时会把人声样本发送到所配置的 HTTPS 外部引擎，完成并校验后再把音色模型下载回本机音色目录。";
     }
     if (engine.mode === "local-docker") {
-      return "训练样本只发送给本机 Docker/回环训练服务，完成并校验后再保存到本机音色目录。";
+      return "训练时会把人声样本发送到所配置的 HTTP 外部引擎，完成并校验后再保存到本机音色目录。";
     }
-    return "外部训练模式会上传人声样本；开始前会再次明确确认发送位置。";
+    return "外部训练模式会上传人声样本到已配置的外部引擎；开始前会再次明确确认发送位置。";
   }
 
   function coverBackendTransferNotice(meta) {
@@ -1078,49 +1096,49 @@
     }
     if (meta.engine.mode === "remote-https") {
       return {
-        title: "远程 HTTPS 上传提示",
-        detail: `提交翻唱后，歌曲以及所选 RVC 模型/索引会上传到该远程 HTTPS 引擎；${trainingCopy}`,
+        title: "HTTPS 外部引擎上传提示",
+        detail: `提交翻唱后，歌曲以及所选 RVC 模型/索引会上传到该 HTTPS 外部引擎；${trainingCopy}`,
       };
     }
     if (meta.engine.mode === "local-docker") {
       return {
-        title: "本机 Docker 处理提示",
-        detail: `歌曲以及所选 RVC 模型/索引只在本机 Docker/回环服务处理；${trainingCopy}`,
+        title: "HTTP 外部引擎处理提示",
+        detail: `歌曲以及所选 RVC 模型/索引会发送给所配置的 HTTP 外部引擎；${trainingCopy}`,
       };
     }
     return {
       title: "提交前请确认外部引擎模式",
-      detail: `远程 HTTPS 模式会上传歌曲以及所选 RVC 模型/索引；本机 Docker 模式只在本机 Docker/回环服务处理。${trainingCopy}`,
+      detail: `翻唱与可选训练会发送到已配置的外部引擎；${trainingCopy}`,
     };
   }
 
   function coverExecutionNotice(meta) {
     if (meta.externalUnavailable) {
-      return "外部翻唱引擎当前不可用；修复或停用外部引擎前，不会提交新的翻唱任务。";
+      return "外部翻唱引擎当前不可用；修复外部引擎或改用本机引擎前，不会提交新的翻唱任务。";
     }
     if (meta.external && meta.engine.mode === "remote-https") {
-      return "一次任务会由 WhaleLife 主机调度到远程 HTTPS 引擎：歌曲以及所选 RVC 模型/索引会上传处理，校验成功后才发布成品；可在任务中心取消。";
+      return "一次任务会由 WhaleLife 主机调度到 HTTPS 外部引擎：歌曲以及所选 RVC 模型/索引会发送过去，校验成功后才发布成品；可在任务中心取消。";
     }
     if (meta.external && meta.engine.mode === "local-docker") {
-      return "一次任务会由 WhaleLife 主机交给本机 Docker/回环服务处理：歌曲以及所选 RVC 模型/索引只在本机流转，校验成功后才发布成品；可在任务中心取消。";
+      return "一次任务会由 WhaleLife 主机调度到所配置的 HTTP 外部引擎：歌曲以及所选 RVC 模型/索引会发送过去，校验成功后才发布成品；可在任务中心取消。";
     }
     return "一次任务会先完整写临时目录，校验成功后才发布成品。取消会终止工具进程树并清理未发布文件。";
   }
 
   function coverImportProcessingCopy(meta) {
     if (meta.externalUnavailable) {
-      return "当前外部翻唱引擎不可用；仍可导入原曲，但开始翻唱前请到首次准备页修复或停用外部引擎。";
+      return "当前外部翻唱引擎不可用；仍可导入原曲，但开始翻唱前请到首次准备页修复外部引擎或改用本机引擎。";
     }
     if (!meta.external) {
       return "文件由主机接收并校验音频魔数，翻唱由本机引擎处理，不经过外部服务。";
     }
     if (meta.engine.mode === "remote-https") {
-      return "文件由主机接收并校验音频魔数；提交翻唱时，歌曲以及所选 RVC 模型/索引会上传到该远程 HTTPS 引擎。";
+      return "文件由主机接收并校验音频魔数；提交翻唱时，歌曲以及所选 RVC 模型/索引会上传到该 HTTPS 外部引擎。";
     }
     if (meta.engine.mode === "local-docker") {
-      return "文件由主机接收并校验音频魔数；提交翻唱时只在本机 Docker/回环服务处理。";
+      return "文件由主机接收并校验音频魔数；提交翻唱时，歌曲以及所选 RVC 模型/索引会发送给所配置的 HTTP 外部引擎。";
     }
-    return "文件由主机接收并校验音频魔数；提交前请确认外部引擎模式，远程 HTTPS 模式会上传歌曲以及所选 RVC 模型/索引。";
+    return "文件由主机接收并校验音频魔数；提交前请确认外部引擎地址，翻唱与可选训练会上传歌曲、模型/索引和样本到外部引擎。";
   }
 
   function renderCoverBackendBanner(meta, surface) {
@@ -1165,8 +1183,7 @@
     try {
       const url = new URL(String(value));
       if (url.protocol === "https:") return "remote-https";
-      const loopback = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(url.hostname.toLowerCase());
-      if (url.protocol === "http:" && loopback) return "local-docker";
+      if (url.protocol === "http:") return "local-docker";
     } catch {}
     return "";
   }
@@ -1185,21 +1202,21 @@
     if (mode === "remote-https") {
       return {
         mode,
-        title: "远程 HTTPS 上传提示",
-        detail: "保存并启用后，翻唱会上传歌曲以及所选 RVC 模型/索引；若引擎声明训练能力，人声样本也会上传到该远程 HTTPS 引擎。",
+        title: "HTTPS 外部引擎上传提示",
+        detail: "保存并启用后，翻唱会上传歌曲以及所选 RVC 模型/索引；若引擎声明训练能力，人声样本也会上传到该 HTTPS 外部引擎。",
       };
     }
     if (mode === "local-docker") {
       return {
         mode,
-        title: "本机 Docker 处理提示",
-        detail: "保存并启用后，翻唱和可选训练只发送给本机 Docker/回环服务，不离开这台电脑。",
+        title: "HTTP 外部引擎处理提示",
+        detail: "保存并启用后，翻唱和可选训练会发送到所配置的外部 HTTP 引擎；若引擎声明训练能力，人声样本也会上传到该引擎。",
       };
     }
     return {
       mode: "",
       title: "保存前请确认处理位置",
-      detail: "远程 HTTPS 模式会上传歌曲以及所选 RVC 模型/索引，若支持训练还会上传人声样本；本机 Docker 模式只在本机 Docker/回环服务处理。",
+      detail: "翻唱会上传歌曲以及所选 RVC 模型/索引，若支持训练还会上传人声样本；本机引擎与外部引擎二选一。",
     };
   }
 
@@ -1275,15 +1292,98 @@
     }
     return {
       state: "unconfigured",
-      label: "本机引擎",
-      detail: engine.detail || "当前使用本机引擎；保存外部引擎 URL 后由主机执行检测。",
+      label: "未启用",
+      detail: engine.detail || "当前使用本机引擎；填写外部引擎地址与端口并保存后切换为外部引擎。",
     };
+  }
+
+  function splitExternalEngineUrl(value) {
+    try {
+      const url = new URL(String(value));
+      const protocol = url.protocol === "https:" ? "https" : url.protocol === "http:" ? "http" : "";
+      if (!protocol || !url.hostname) return null;
+      const port = url.port || (protocol === "https" ? "443" : "80");
+      return { protocol, host: url.hostname, port };
+    } catch {
+      return null;
+    }
+  }
+
+  function externalEngineHostForUrl(host) {
+    const value = String(host ?? "").trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/\/+$/, "");
+    if (!value) return "";
+    return value.includes(":") && !value.startsWith("[") ? `[${value}]` : value;
+  }
+
+  function externalEngineDraftUrl(draft) {
+    const host = externalEngineHostForUrl(draft?.host);
+    if (!host) return "";
+    const protocol = draft?.protocol === "https" ? "https" : "http";
+    const port = String(draft?.port ?? "").trim();
+    return `${protocol}://${host}${port ? `:${port}` : ""}`;
+  }
+
+  function externalEngineFormDraft(engine) {
+    const draft = ui.externalEngineDraft;
+    if (draft && typeof draft === "object") {
+      return {
+        protocol: draft.protocol === "https" ? "https" : "http",
+        host: String(draft.host ?? ""),
+        port: String(draft.port ?? ""),
+      };
+    }
+    return splitExternalEngineUrl(engine.displayUrl || "") ?? { protocol: "http", host: "", port: "" };
+  }
+
+  function renderLocalEnginePanel() {
+    const state = viewState;
+    const backend = coverBackendMeta(state);
+    const readyCount = state.components.filter((component) => component.status === "ready").length;
+    const requiredReady = state.components.filter((component) => component.required !== false).every((component) => component.status === "ready");
+    const toolsConfigured = directoryConfigured(state, "tools");
+    const downloadsConfigured = directoryConfigured(state, "downloads");
+    const canPaths = !state.remote;
+    const runtimeLocked = Boolean(ui.runtimeInstall);
+    const managedComponents = state.components.filter((component) => isManagedRuntimeComponent(component));
+    const managedMissing = managedComponents.filter((component) => component.status !== "ready");
+    const componentOffers = state.components
+      .filter((component) => component.status !== "ready")
+      .map((component) => runtimeOfferMarkup(component))
+      .filter(Boolean)
+      .join("");
+    const open = ui.localEngineOpen ?? !backend.external;
+    return `<details class="first-drawer engine-panel local-engine-panel" data-local-engine-panel data-engine-active="${backend.external ? "false" : "true"}" data-local-engine-status="${requiredReady ? "ready" : "incomplete"}" data-local-engine-effective-backend="${esc(backend.effectiveBackend)}" ${open ? "open" : ""}>
+      <summary>
+        <span class="drawer-summary-a"><span class="engine-radio ${backend.external ? "" : "is-on"}" aria-hidden="true"></span><span class="drawer-icon-a">${icon("cpu")}</span><span><b>本机引擎</b><small>显卡、Python、FFmpeg、RVC、MSST 与官方 QQ 都在本机检查并运行；重活吃这台主机的显卡。</small></span></span>
+        <span class="engine-summary-tags"><span class="panel-tag engine-active-tag ${backend.external ? "" : "is-on"}">${backend.external ? "未启用" : "当前使用"}</span><span class="panel-tag">${readyCount} / ${state.components.length} 已就绪</span></span>
+      </summary>
+      <div class="local-engine-body">
+        ${backend.external ? `<div class="info-box local-engine-standby" data-local-engine-standby>${icon("info")}本机引擎当前未启用：由外部引擎接管翻唱与训练。要切回本机引擎，请展开「外部引擎」并点击「改用本机引擎」。</div>` : ""}
+        ${renderRuntimeOutcome()}
+        <div class="env-list environment-grid">
+          ${state.components.map((component) => renderEnvironmentCard(component, toolsConfigured, downloadsConfigured)).join("")}
+        </div>
+        ${renderRuntimeOperation()}
+        <div class="install-zone">
+          <div class="install-copy">
+            <strong>${managedMissing.length ? `只安装缺少的 ${managedMissing.length} 项受控工具` : "受控工具已经准备好"}</strong>
+            <span>${managedMissing.length ? "固定版本 · SHA-256 校验 · 支持断点续传；RVC、MSST 与显卡驱动按官方说明或已有目录配置。" : "FFmpeg 与 Python 可通过固定清单安装或修复；其他组件使用已有目录与官方说明。"}</span>
+            ${componentOffers ? `<div class="runtime-offer-list">${componentOffers}</div>` : ""}
+          </div>
+          <button class="primary-warm" type="button" data-prepare-runtime-batch ${runtimeLocked || state.remote || !managedMissing.length || !toolsConfigured || !downloadsConfigured ? "disabled" : ""}>${icon(managedMissing.length ? "download" : "check")}${state.remote ? "仅主机可安装" : managedMissing.length ? `安装缺少的 ${managedMissing.length} 项` : "环境已就绪"}</button>
+        </div>
+        <div class="button-row compact-actions">
+          <button class="outline-aqua" type="button" data-action="refresh-state">${icon("check")}重新检查环境</button>
+          ${state.components.some((component) => isManagedRuntimeComponent(component) && component.status !== "ready") ? `<span class="field-help">发行包只安装带固定哈希与许可证的受控组件；手动组件、模型和驱动不会自动下载。</span>` : ""}
+        </div>
+        ${canPaths ? renderExistingRuntimePaths(runtimeLocked) : ""}
+      </div>
+    </details>`;
   }
 
   function renderExternalEnginePanel() {
     const state = viewState;
     const engine = state.externalEngine;
-    const host = !state.remote;
     const backend = coverBackendMeta(state);
     const status = externalEngineStatusMeta(engine);
     const locked = engine.busy || busy("external-engine");
@@ -1299,13 +1399,15 @@
         ? "error-box"
         : "summary-note";
     const checkedAt = engine.checkedAt ? formatDate(engine.checkedAt) : "";
-    const draftUrl = host ? ui.externalEngineDraft ?? engine.displayUrl ?? "" : "";
+    const draft = externalEngineFormDraft(engine);
+    const draftUrl = externalEngineDraftUrl(draft);
     const transferMode = resolveExternalEngineTransferMode(engine, draftUrl);
     const transfer = externalEngineTransferHint(transferMode);
-    return `<details class="first-drawer external-engine-panel" data-external-engine-panel data-external-engine-status="${esc(status.state)}" data-effective-backend="${esc(backend.effectiveBackend)}" data-cover-ready="${backend.readyForCover}" ${ui.externalEngineOpen ? "open" : ""}>
+    const open = ui.externalEngineOpen ?? backend.external;
+    return `<details class="first-drawer engine-panel external-engine-panel" data-external-engine-panel data-external-engine-status="${esc(status.state)}" data-effective-backend="${esc(backend.effectiveBackend)}" data-cover-ready="${backend.readyForCover}" data-engine-active="${backend.external ? "true" : "false"}" ${open ? "open" : ""}>
       <summary>
-        <span class="drawer-summary-a"><span class="drawer-icon-a">${icon("cloud")}</span><span><b>外部引擎 URL</b><small>${host ? "连接本机 Docker 或远程 HTTPS 兼容引擎；保存前不会发起浏览器请求。" : "仅显示主机返回的安全状态与说明。"}</small></span></span>
-        <span class="panel-tag external-engine-status" data-external-engine-status-label>${esc(status.label)}</span>
+        <span class="drawer-summary-a"><span class="engine-radio ${backend.external ? "is-on" : ""}" aria-hidden="true"></span><span class="drawer-icon-a">${icon("cloud")}</span><span><b>外部引擎</b><small>自由填写地址与端口（http/https）；翻唱与训练由外部引擎处理，本机只负责页面与上传下载。</small></span></span>
+        <span class="engine-summary-tags"><span class="panel-tag engine-active-tag ${backend.external ? "is-on" : ""}">${backend.external ? "当前使用" : "未启用"}</span><span class="panel-tag external-engine-status" data-external-engine-status-label>${esc(status.label)}</span></span>
       </summary>
       <div class="external-engine-body">
         <div class="external-engine-meta engine-capabilities-a">
@@ -1321,20 +1423,39 @@
           ${engine.busy ? `<span>外部任务进行中</span>` : ""}
         </div>
         <div class="${detailClass} external-engine-result" data-external-engine-detail role="status" aria-live="polite">${esc(status.detail)}</div>
-        ${engine.busy ? `<div class="info-box external-engine-busy" data-external-engine-busy>${icon("clock")}外部任务正在执行，请等待完成或在任务中心取消；完成前不能修改 URL、访问令牌或停用引擎。</div>` : ""}
+        <details class="external-engine-docker-help" data-external-engine-docker-help>
+          <summary>Docker 引擎怎么用</summary>
+          <p class="field-help">镜像：<code>youning86/whale-song-engine:cuda12</code>。镜像不含模型权重和声线，需单独下载后放到宿主机 <code>/models</code> 挂载目录（MSST/RVC 权重、<code>voices/dfy/</code>），并挂载 <code>/data</code>；启用 GPU 与共享内存 <code>--shm-size 2g</code>。同机可填 <code>http://whale-song-engine:9881</code>（同一 Docker 网络）或 <code>http://127.0.0.1:9881</code>，跨机器填 <code>http://&lt;宿主机IP&gt;:9880</code>。</p>
+          <pre>docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm-size 2g -p 9880:9880 -p 127.0.0.1:9881:9881 -v /宿主机/models:/models:ro -v /宿主机/engine-data:/data youning86/whale-song-engine:cuda12</pre>
+          <p class="field-help">将大肥鱼声线放到引擎宿主机的 <code>models/voices/dfy/</code>（.pth 与 index），在本页保存外部引擎地址后，到「首次准备」的大肥鱼卡片点击「检测声线」即可使用，无需在 WhaleLife 主机重复下载。</p>
+        </details>
+        ${engine.busy ? `<div class="info-box external-engine-busy" data-external-engine-busy>${icon("clock")}外部任务正在执行，请等待完成或在任务中心取消；完成前不能修改地址、端口、访问令牌或停用引擎。</div>` : ""}
         <div class="external-engine-transfer-note engine-transfer-a" data-external-engine-transfer-note data-transfer-mode="${esc(transfer.mode)}">
-          ${icon(transferMode === "remote-https" ? "upload" : transferMode === "local-docker" ? "home" : "info")}
+          ${icon(transferMode === "remote-https" ? "upload" : transferMode === "local-docker" ? "cloud" : "info")}
           <div><b data-external-transfer-title>${esc(transfer.title)}</b><span data-external-transfer-copy>${esc(transfer.detail)}</span></div>
         </div>
-        ${host ? `<form class="external-engine-form" data-external-engine-form>
-          <div class="runtime-path-field external-engine-url-field engine-field-a">
-            <div class="runtime-path-label">
-              <label for="externalEngineUrl">外部引擎 URL</label>
-              <span class="${engine.configured ? "configured" : ""}">${engine.configured ? "已配置" : "未配置"}</span>
+        <form class="external-engine-form" data-external-engine-form>
+          <div class="external-engine-address-grid">
+            <div class="runtime-path-field external-engine-protocol-field engine-field-a">
+              <div class="runtime-path-label"><label for="externalEngineProtocol">协议</label></div>
+              <select id="externalEngineProtocol" name="protocol" data-focus-key="external-engine-protocol" aria-label="外部引擎协议" ${locked ? "disabled" : ""}>
+                <option value="http" ${draft.protocol === "http" ? "selected" : ""}>http://</option>
+                <option value="https" ${draft.protocol === "https" ? "selected" : ""}>https://</option>
+              </select>
             </div>
-            <input id="externalEngineUrl" name="url" data-focus-key="external-engine-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" required placeholder="http://127.0.0.1:9880" value="${esc(draftUrl)}" ${locked ? "disabled" : ""}>
-            <small>URL 由主机校验并检测；页面不会直接连接该地址，也不会写入浏览器存储。</small>
+            <div class="runtime-path-field external-engine-host-field engine-field-a">
+              <div class="runtime-path-label">
+                <label for="externalEngineHost">地址（IP 或域名）</label>
+                <span class="${engine.configured ? "configured" : ""}">${engine.configured ? "已配置" : "未配置"}</span>
+              </div>
+              <input id="externalEngineHost" name="host" data-focus-key="external-engine-host" type="text" inputmode="url" autocomplete="off" spellcheck="false" required placeholder="192.168.1.11 或 engine.example.com" value="${esc(draft.host)}" ${locked ? "disabled" : ""}>
+            </div>
+            <div class="runtime-path-field external-engine-port-field engine-field-a">
+              <div class="runtime-path-label"><label for="externalEnginePort">端口</label></div>
+              <input id="externalEnginePort" name="port" data-focus-key="external-engine-port" type="number" min="1" max="65535" step="1" inputmode="numeric" required placeholder="9880" value="${esc(String(draft.port))}" ${locked ? "disabled" : ""}>
+            </div>
           </div>
+          <small class="field-help external-engine-address-help">地址和端口可自由填写（IP、域名，端口 1–65535）；保存后由 WhaleLife 主机校验并检测，成功后切换到外部引擎。</small>
           <div class="runtime-path-field external-engine-token-field engine-field-a">
             <div class="runtime-path-label">
               <label for="externalEngineToken">访问令牌 token（可选）</label>
@@ -1345,14 +1466,14 @@
               <input type="checkbox" name="clearToken" value="1" ${locked ? "disabled" : ""}>
               <span>清除主机已保存的 token</span>
             </label>
-            <small>留空保留已有 token；修改 URL 且留空时，后端会清除旧 token。页面不会在输入框之外保留或保存 token。</small>
+            <small>留空保留已有 token；修改地址且留空时，后端会清除旧 token。页面不会在输入框之外保留或保存 token。</small>
           </div>
           <div class="external-engine-actions engine-actions-a">
-            <button class="primary-warm" type="submit" data-external-engine-save ${locked ? "disabled" : ""}>${icon("download")}保存并检测</button>
+            <button class="primary-warm" type="submit" data-external-engine-save ${locked ? "disabled" : ""}>${icon("check")}保存并启用</button>
             <button class="outline-button" type="button" data-external-engine-test ${locked || !engine.configured ? "disabled" : ""}>${icon("search")}重新检测</button>
-            <button class="outline-button external-engine-clear" type="button" data-external-engine-clear ${locked || !active ? "disabled" : ""}>${icon("home")}${active ? "停用外部引擎 / 恢复本机引擎" : "当前使用本机引擎"}</button>
+            <button class="outline-button external-engine-clear" type="button" data-external-engine-clear ${locked || !active ? "disabled" : ""}>${icon("home")}${active ? "改用本机引擎" : "当前使用本机引擎"}</button>
           </div>
-        </form>` : `<div class="info-box external-engine-remote-note" data-external-engine-remote-note>${icon("info")}外部引擎 URL 与访问令牌仅可在 WhaleLife 主机本地页面配置；当前会话只展示安全状态和说明。</div>`}
+        </form>
       </div>
     </details>`;
   }
@@ -1397,6 +1518,8 @@
       ?? null;
     const builtinReady = builtinVoice?.status === "ready";
     const builtinInstalling = Boolean(ui.builtinVoiceInstall);
+    const builtinDetecting = Boolean(ui.builtinVoiceDetect);
+    const externalBuiltinVoice = backend.external;
     const builtinSourceUrl = safeExternalUrl(builtinVoice?.sourceUrl) || BUILTIN_DFY_SOURCE_URL;
     const builtinAvatar = builtinReady
       ? voiceAvatarMarkup(builtinVoice)
@@ -1456,34 +1579,23 @@
         </div>
       </header>
 
-      ${state.remote ? `<div class="notice page-notice">${icon("info")} 当前是局域网设备会话。环境安装操作与主机目录只在主机页面开放；这里仍可查看检测结果，上传会在主机侧校验。</div>` : ""}
+      ${state.remote ? `<div class="notice page-notice">${icon("info")} 当前是局域网设备会话。本机环境安装与主机目录只在主机页面开放；外部引擎地址与端口可在这里配置，翻唱上传仍由主机校验。</div>` : ""}
 
       <div class="first-grid">
         <article class="first-card first-env-card">
           <div class="card-head">
-            <div><div class="card-title-row"><span class="card-index">1</span><h2>检查并准备运行环境</h2></div><p>先检查本机工具与可选外部引擎；外部引擎声明训练能力时可同时处理翻唱与声音训练，否则训练继续使用本机 RVC。</p></div>
-            <span class="env-summary ${requiredReady ? "ready" : ""}">${readyCount} / ${state.components.length} 已就绪${state.components.length - readyCount ? ` · 缺 ${state.components.length - readyCount} 项` : ""}</span>
-          </div>
-          ${renderRuntimeOutcome()}
-          <div class="env-list environment-grid">
-            ${state.components.map((component) => renderEnvironmentCard(component, toolsConfigured, downloadsConfigured)).join("")}
-          </div>
-          ${renderRuntimeOperation()}
-
-          <div class="install-zone">
-            <div class="install-copy">
-              <strong>${managedMissing.length ? `只安装缺少的 ${managedMissing.length} 项受控工具` : "受控工具已经准备好"}</strong>
-              <span>${managedMissing.length ? "固定版本 · SHA-256 校验 · 支持断点续传；RVC、MSST 与显卡驱动按官方说明或已有目录配置。" : "FFmpeg 与 Python 可通过固定清单安装或修复；其他组件使用已有目录与官方说明。"}</span>
-              ${componentOffers ? `<div class="runtime-offer-list">${componentOffers}</div>` : ""}
-            </div>
-            <button class="primary-warm" type="button" data-prepare-runtime-batch ${runtimeLocked || state.remote || !managedMissing.length || !toolsConfigured || !downloadsConfigured ? "disabled" : ""}>${icon(managedMissing.length ? "download" : "check")}${state.remote ? "仅主机可安装" : managedMissing.length ? `安装缺少的 ${managedMissing.length} 项` : "环境已就绪"}</button>
-          </div>
-          <div class="button-row compact-actions">
-            <button class="outline-aqua" type="button" data-action="refresh-state">${icon("check")}重新检查环境</button>
-            ${state.components.some((component) => isManagedRuntimeComponent(component) && component.status !== "ready") ? `<span class="field-help">发行包只安装带固定哈希与许可证的受控组件；手动组件、模型和驱动不会自动下载。</span>` : ""}
+            <div><div class="card-title-row"><span class="card-index">1</span><h2>选择引擎并准备环境</h2></div><p>本机引擎与外部引擎二选一：本机引擎使用这台主机的显卡和工具；外部引擎只填地址与端口，翻唱与训练交给外部服务。</p></div>
+            <span class="env-summary ${backend.external ? (backend.serviceReady ? "ready" : "") : requiredReady ? "ready" : ""}">${backend.external ? (backend.serviceReady ? "外部引擎已启用" : "外部引擎未就绪") : `${readyCount} / ${state.components.length} 已就绪${state.components.length - readyCount ? ` · 缺 ${state.components.length - readyCount} 项` : ""}`}</span>
           </div>
           ${renderCoverBackendBanner(backend, "first")}
-          ${renderExternalEnginePanel()}
+          <div class="engine-choice-head">
+            <strong>引擎二选一</strong>
+            <span>${backend.external ? "当前使用外部引擎；展开「本机引擎」可查看本机环境，展开「外部引擎」可修改地址和端口。" : "当前使用本机引擎；展开「外部引擎」填写地址和端口即可切换为外部引擎。"}</span>
+          </div>
+          <div class="engine-choice-grid" data-engine-choice data-effective-backend="${esc(backend.effectiveBackend)}">
+            ${renderLocalEnginePanel()}
+            ${renderExternalEnginePanel()}
+          </div>
 
           <div class="first-directory-section" aria-labelledby="dirTitle">
             <div class="directory-section-head"><strong id="dirTitle">下载与保存位置</strong><span>${canPaths ? "未设置时沿用主机默认目录，也可在首次安装前更改" : "远端会话已隐藏主机路径"}</span></div>
@@ -1502,18 +1614,20 @@
             <span class="env-summary ${builtinReady ? "ready" : ""}">${builtinReady ? "默认声线已就绪" : "默认声线待安装"}</span>
           </div>
           <div class="voice-modes">
-            <button class="voice-mode ${!isTraining ? "active" : ""}" type="button" data-training-mode="default" aria-pressed="${!isTraining}"><span class="voice-face">${builtinAvatar}</span><span><strong>大肥鱼</strong><span>${builtinReady ? "默认 Q 版大肥鱼声线 · 已校验可用" : builtinInstalling ? "正在下载并校验声线模型" : "默认 Q 版大肥鱼声线 · 一键下载安装"}</span></span></button>
+            <button class="voice-mode ${!isTraining ? "active" : ""}" type="button" data-training-mode="default" aria-pressed="${!isTraining}"><span class="voice-face">${builtinAvatar}</span><span><strong>大肥鱼</strong><span>${builtinReady ? "默认 Q 版大肥鱼声线 · 已校验可用" : externalBuiltinVoice ? (builtinDetecting ? "正在检测外部引擎挂载的声线" : "默认 Q 版大肥鱼声线 · 从外部引擎检测") : builtinInstalling ? "正在下载并校验声线模型" : "默认 Q 版大肥鱼声线 · 一键下载安装"}</span></span></button>
             <button class="voice-mode mine ${isTraining ? "active" : ""}" type="button" data-training-mode="train" aria-pressed="${isTraining}"><span class="voice-face voice-face--mine">${icon("mic")}</span><span><strong>训练我的声音</strong><span>${customVoices.length ? `已有 ${customVoices.length} 个专属或导入音色，还可继续添加` : "长音频自动切片 · 自动体检"}</span></span></button>
           </div>
 
           ${!isTraining ? `<div class="training-panel default-voice-panel" data-builtin-voice-state="${builtinReady ? "ready" : "missing"}" data-builtin-source-url="${esc(builtinSourceUrl)}">
             <div class="sample-row default-voice-sample">
               <span class="sample-icon">${builtinAvatar}</span>
-              <div class="sample-copy"><strong>先用大肥鱼唱一首</strong><span>${builtinReady ? "模型与索引已完成固定 SHA-256 校验，可以直接用于创作、QQ 点歌与翻唱任务。" : builtinInstalling ? "正在从作者固定来源下载模型与索引；校验通过后会自动设为默认并立即启用。" : "第一次使用点一下即可自动下载并安装，无需自己打开网页保存文件；校验通过后自动设为默认。"}</span></div>
+              <div class="sample-copy"><strong>先用大肥鱼唱一首</strong><span>${builtinReady ? (builtinVoice.externalMountId ? "已检测到外部引擎宿主机挂载的大肥鱼声线，可直接用于翻唱任务。" : "模型与索引已完成固定 SHA-256 校验，可以直接用于创作、QQ 点歌与翻唱任务。") : externalBuiltinVoice ? (builtinDetecting ? "正在向外部引擎检测已挂载的大肥鱼声线；校验通过后自动设为默认。" : "当前使用外部引擎：请确认已在引擎宿主机把大肥鱼模型与索引挂载到引擎声线目录，然后点击检测声线。") : builtinInstalling ? "正在从作者固定来源下载模型与索引；校验通过后会自动设为默认并立即启用。" : "第一次使用点一下即可自动下载并安装，无需自己打开网页保存文件；校验通过后自动设为默认。"}</span></div>
               <div class="default-voice-actions">
                 ${builtinReady
                   ? `<button class="primary-warm" type="button" data-first-use-builtin="${BUILTIN_DFY_VOICE_ID}">${icon("spark")}直接使用</button>`
-                  : `<button class="primary-warm default-voice-download" type="button" data-install-builtin-voice ${state.remote || builtinInstalling ? "disabled" : ""}>${icon("download")}${state.remote ? "仅主机可安装" : builtinInstalling ? "正在下载并安装" : "一键下载并安装"}</button>`}
+                  : externalBuiltinVoice
+                    ? `<button class="primary-warm default-voice-download" type="button" data-detect-external-voice ${builtinDetecting ? "disabled" : ""}>${icon("search")}${builtinDetecting ? "正在检测声线" : "检测声线"}</button>`
+                    : `<button class="primary-warm default-voice-download" type="button" data-install-builtin-voice ${state.remote || builtinInstalling ? "disabled" : ""}>${icon("download")}${state.remote ? "仅主机可安装" : builtinInstalling ? "正在下载并安装" : "一键下载并安装"}</button>`}
                 <a class="outline-aqua default-voice-source" href="${esc(builtinSourceUrl)}" target="_blank" rel="noopener noreferrer">${icon("link")}查看作者来源</a>
               </div>
             </div>
@@ -1560,8 +1674,6 @@
           </div>`}
         </article>
       </div>
-
-      ${canPaths ? renderExistingRuntimePaths(runtimeLocked) : ""}
 
       <div class="first-next">
         <div class="first-next-copy"><strong>${esc(nextCopy)}</strong><span>所有自训练音色都有独立位置；可以给多个声音命名，并在创作室里自由选择。</span></div>
@@ -1768,6 +1880,8 @@
     const manageable = voiceIsCustom(voice);
     const status = voice.status === "ready" ? "可用" : voice.status === "training" ? "训练中" : voice.status === "missing" ? "待安装" : "不可用";
     const builtinInstalling = voice.id === BUILTIN_DFY_VOICE_ID && Boolean(ui.builtinVoiceInstall);
+    const builtinDetecting = voice.id === BUILTIN_DFY_VOICE_ID && Boolean(ui.builtinVoiceDetect);
+    const externalBuiltinVoice = coverBackendMeta(viewState).external;
     const tone = voiceTone(voice, index);
     const createdLabel = voice.createdAt ? formatDate(voice.createdAt) : "";
     const dateLine = createdLabel ? `<span class="voice-date">${voiceIsImported(voice) ? "导入于" : voiceIsBuiltin(voice) ? "内置版本" : "创建于"} ${esc(createdLabel)}</span>` : "";
@@ -1791,7 +1905,9 @@
         ${voice.id === BUILTIN_DFY_VOICE_ID ? renderBuiltinVoiceOutcome() : ""}
         <div class="voice-actions">
           ${voiceIsBuiltin(voice) && voice.status !== "ready"
-            ? `<button class="voice-action primary" type="button" data-install-builtin-voice ${viewState.remote || builtinInstalling ? "disabled" : ""}>${icon("download")}${viewState.remote ? "仅主机可安装" : builtinInstalling ? "正在下载并安装" : "一键下载并安装"}</button>`
+            ? externalBuiltinVoice
+              ? `<button class="voice-action primary" type="button" data-detect-external-voice ${builtinDetecting ? "disabled" : ""}>${icon("search")}${builtinDetecting ? "正在检测声线" : "检测声线"}</button>`
+              : `<button class="voice-action primary" type="button" data-install-builtin-voice ${viewState.remote || builtinInstalling ? "disabled" : ""}>${icon("download")}${viewState.remote ? "仅主机可安装" : builtinInstalling ? "正在下载并安装" : "一键下载并安装"}</button>`
             : `<button class="voice-action primary" type="button" data-use-voice="${idAttr(voice.id)}" ${voice.status === "ready" ? "" : "disabled"}>${icon("spark")}用于创作</button>`}
           ${voice.previewTrackId ? `<button class="voice-action" type="button" data-preview-voice="${idAttr(voice.id)}">${icon("play")}试听</button>` : ""}
           ${!isDefault && voice.status === "ready" ? `<button class="voice-action" type="button" data-default-voice="${idAttr(voice.id)}">${icon("check")}设为默认</button>` : ""}
@@ -1815,9 +1931,9 @@
           : "本机引擎 · 尚未就绪";
     const processingLabel = backend.external
       ? backend.engine.mode === "remote-https"
-        ? "远程 HTTPS 上传"
+        ? "HTTPS 外部引擎上传"
         : backend.engine.mode === "local-docker"
-          ? "本机 Docker 处理"
+          ? "HTTP 外部引擎处理"
           : "外部引擎模式待确认"
       : "本机引擎处理";
     if (!ui.selectedVoiceId || !readyVoices.some((voice) => voice.id === ui.selectedVoiceId)) {
@@ -2800,7 +2916,7 @@
     ui.trainingUploadIds = [];
     ui.trainingCollectionId = "";
     renderStage({ restoreFocus: false });
-    const batch = crypto.randomUUID();
+    const batch = newClientId();
     try {
       let total = 0;
       let aggregate = { collectionId: "", uploadIds: [] };
@@ -2856,7 +2972,7 @@
     ui.songImportProgress = 0;
     renderStage({ restoreFocus: false });
     try {
-      const batch = crypto.randomUUID();
+      const batch = newClientId();
       const uploadIds = [];
       const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
       let completedBytes = 0;
@@ -3209,7 +3325,7 @@
     ui.voiceImportStage = "uploading";
     const totalBytes = modelFile.size + (indexFile?.size ?? 0);
     let completedBytes = 0;
-    const batch = crypto.randomUUID();
+    const batch = newClientId();
     try {
       updateVoiceImportProgress(0, "正在上传音色模型", `${modelFile.name} · 保持页面打开`);
       const modelUpload = await uploadFile(modelFile, "voice-model", batch, modelFile.name, (fraction) => {
@@ -3294,10 +3410,10 @@
     }
     if (trainingBackend.external) {
       const location = viewState.externalEngine.mode === "remote-https"
-        ? "远程 HTTPS 服务"
+        ? "HTTPS 外部引擎"
         : viewState.externalEngine.mode === "local-docker"
-          ? "本机 Docker 服务"
-          : "已配置的外部服务";
+          ? "HTTP 外部引擎"
+          : "已配置的外部引擎";
       const accepted = await chooseConfirm(
         "确认向外部训练引擎上传样本",
         `这次训练会把 ${ui.trainingUploadIds.length || ui.trainingUploadNames.length || "所选"} 个音频样本发送到${location}，用于“${name}”的训练。完成后只会把校验通过的模型、索引、试听和清单保存回本机音色目录；训练期间不要关闭或修改外部引擎配置。`,
@@ -3635,6 +3751,42 @@
     }
   }
 
+  async function detectExternalVoice() {
+    if (!viewState || ui.builtinVoiceDetect) return;
+    ui.builtinVoiceDetect = true;
+    ui.builtinVoiceOutcome = null;
+    ui.notice = "";
+    renderStage({ restoreFocus: false });
+    updateChrome();
+    try {
+      await runAction("detect-external-voice", {});
+      await getState();
+      const installed = viewState.voices.find((voice) =>
+        voice.id === BUILTIN_DFY_VOICE_ID && voice.status === "ready"
+      );
+      if (!installed) {
+        throw new Error("检测请求已返回，但主机状态尚未显示大肥鱼可用。");
+      }
+      ui.trainingVoiceMode = "default";
+      ui.selectedVoiceId = installed.id;
+      ui.builtinVoiceOutcome = {
+        kind: "success",
+        message: "已从外部引擎检测到大肥鱼声线（模型与索引 SHA-256 校验一致）并设为默认，现在可以直接使用。",
+      };
+      toast("已检测到外部引擎挂载的大肥鱼声线。");
+    } catch (error) {
+      ui.builtinVoiceOutcome = {
+        kind: "error",
+        message: `检测声线失败：${error?.message ? String(error.message) : "主机返回了未知错误。"}`,
+      };
+      toast(ui.builtinVoiceOutcome.message, "error");
+    } finally {
+      ui.builtinVoiceDetect = false;
+      renderStage({ restoreFocus: true });
+      updateChrome();
+    }
+  }
+
   async function prepareRuntimeInstall(componentId) {
     if (!viewState || viewState.remote) {
       toast("只能在主机本地页面选择和安装工具。", "error");
@@ -3823,52 +3975,88 @@
     });
   }
 
+  function externalEngineFormDraftFromInputs() {
+    const protocol = document.getElementById("externalEngineProtocol");
+    const host = document.getElementById("externalEngineHost");
+    const port = document.getElementById("externalEnginePort");
+    return {
+      protocol: protocol?.value === "https" ? "https" : "http",
+      host: host?.value ?? "",
+      port: port?.value ?? "",
+    };
+  }
+
   async function submitExternalEngine(event) {
     event.preventDefault();
-    if (!viewState || viewState.remote) {
-      toast("只能在 WhaleLife 主机本地页面配置外部引擎。", "error");
-      return;
-    }
+    if (!viewState) return;
     if (viewState.externalEngine.busy || busy("external-engine")) {
       toast("外部任务正在执行，请等待完成或在任务中心取消后再修改外部引擎。", "error");
       return;
     }
     const form = event.currentTarget;
     const data = new FormData(form);
-    const url = String(data.get("url") ?? "").trim();
-    const token = String(data.get("token") ?? "");
-    if (!url) {
-      toast("请填写外部引擎 URL。", "error");
+    let protocol = String(data.get("protocol") ?? "http").toLowerCase() === "https" ? "https" : "http";
+    let host = String(data.get("host") ?? "").trim();
+    const rawPort = String(data.get("port") ?? "").trim();
+    if (!host) {
+      toast("请填写外部引擎地址（IP 或域名）。", "error");
       return;
     }
+    if (!/^\d+$/.test(rawPort) || Number(rawPort) < 1 || Number(rawPort) > 65535) {
+      toast("端口需为 1–65535 的整数。", "error");
+      return;
+    }
+    const schemeMatch = /^([a-z][a-z0-9+.-]*):\/\/(.+)$/i.exec(host);
+    if (schemeMatch) {
+      protocol = schemeMatch[1].toLowerCase() === "https" ? "https" : "http";
+      host = schemeMatch[2];
+    }
+    host = host.replace(/\/+$/, "");
+    const bracketed = /^(\[[^\]]+\]):\d{1,5}$/.exec(host);
+    if (bracketed) host = bracketed[1];
+    else if (!host.startsWith("[") && (host.match(/:/g) || []).length === 1) {
+      host = host.replace(/:\d{1,5}$/, "");
+    }
+    host = host.trim();
+    if (!host) {
+      toast("请填写外部引擎地址（IP 或域名）。", "error");
+      return;
+    }
+    const port = String(Number(rawPort));
+    const draft = { protocol, host, port };
+    ui.externalEngineDraft = draft;
+    const token = String(data.get("token") ?? "");
     const payload = {
-      url,
+      url: externalEngineDraftUrl(draft),
       clearToken: Boolean(data.get("clearToken")),
     };
     if (token) payload.token = token;
-    ui.externalEngineDraft = url;
+    if (viewState.externalEngine.busy || busy("external-engine")) {
+      toast("外部任务正在执行，请等待完成或在任务中心取消后再修改外部引擎。", "error");
+      return;
+    }
     await withBusy("external-engine", async () => {
       await runAction("save-external-engine", payload);
       await getState();
       pollFingerprint = stateFingerprint(viewState);
-      ui.externalEngineDraft = null;
+      // 健康检查失败（例如拒绝访问令牌）时保留已填写的协议、地址与端口，方便直接修正后重试。
+      ui.externalEngineDraft = viewState.externalEngine.status === "ready" ? null : draft;
+      ui.externalEngineOpen = true;
+      ui.localEngineOpen = false;
       ui.notice = "";
       const detail = viewState.externalEngine.detail;
-      toast(detail || "外部引擎配置已提交，检测结果已刷新。");
+      toast(detail || "外部引擎已保存并启用，检测结果已刷新。");
     });
   }
 
   async function testExternalEngine() {
-    if (!viewState || viewState.remote) {
-      toast("只能在 WhaleLife 主机本地页面重新检测外部引擎。", "error");
-      return;
-    }
+    if (!viewState) return;
     if (viewState.externalEngine.busy || busy("external-engine")) {
       toast("外部任务正在执行，请等待完成或在任务中心取消后再重新检测。", "error");
       return;
     }
     if (!viewState.externalEngine.configured) {
-      toast("请先保存并检测一个外部引擎 URL。", "error");
+      toast("请先保存外部引擎地址与端口。", "error");
       return;
     }
     await withBusy("external-engine", async () => {
@@ -3881,12 +4069,9 @@
   }
 
   async function clearExternalEngine() {
-    if (!viewState || viewState.remote) {
-      toast("只能在 WhaleLife 主机本地页面停用外部引擎。", "error");
-      return;
-    }
+    if (!viewState) return;
     if (viewState.externalEngine.busy || busy("external-engine")) {
-      toast("外部任务正在执行，请等待完成或在任务中心取消后再停用引擎。", "error");
+      toast("外部任务正在执行，请等待完成或在任务中心取消后再切换引擎。", "error");
       return;
     }
     if (!viewState.externalEngine.configured && viewState.externalEngine.status === "unconfigured") return;
@@ -3895,8 +4080,10 @@
       await getState();
       pollFingerprint = stateFingerprint(viewState);
       ui.externalEngineDraft = null;
+      ui.externalEngineOpen = false;
+      ui.localEngineOpen = true;
       ui.notice = "";
-      toast("外部引擎配置已停用，已恢复使用本机引擎。");
+      toast("已改用本机引擎。");
     });
   }
 
@@ -4265,17 +4452,43 @@
       ui.existingRuntimeOpen = existingRuntimePanel.open;
     });
     app.querySelector("[data-external-engine-form]")?.addEventListener("submit", submitExternalEngine);
-    app.querySelector("[data-external-engine-test]")?.addEventListener("click", () => void testExternalEngine());
-    app.querySelector("[data-external-engine-clear]")?.addEventListener("click", () => void clearExternalEngine());
+    app.querySelectorAll("[data-external-engine-test]").forEach((button) => {
+      button.addEventListener("click", () => void testExternalEngine());
+    });
+    app.querySelectorAll("[data-external-engine-clear]").forEach((button) => {
+      button.addEventListener("click", () => void clearExternalEngine());
+    });
+    const localEnginePanel = app.querySelector("[data-local-engine-panel]");
     const externalEnginePanel = app.querySelector("[data-external-engine-panel]");
+    localEnginePanel?.querySelector(":scope > summary")?.addEventListener("click", (event) => {
+      if (!viewState) return;
+      if (!coverBackendMeta(viewState).external) return;
+      event.preventDefault();
+      void clearExternalEngine();
+    });
+    localEnginePanel?.addEventListener("toggle", () => {
+      ui.localEngineOpen = localEnginePanel.open;
+      if (localEnginePanel.open && externalEnginePanel) {
+        ui.externalEngineOpen = false;
+        if (externalEnginePanel.open) externalEnginePanel.open = false;
+      }
+    });
     externalEnginePanel?.addEventListener("toggle", () => {
       ui.externalEngineOpen = externalEnginePanel.open;
+      if (externalEnginePanel.open && localEnginePanel) {
+        ui.localEngineOpen = false;
+        if (localEnginePanel.open) localEnginePanel.open = false;
+      }
     });
-    const externalEngineUrl = document.getElementById("externalEngineUrl");
-    externalEngineUrl?.addEventListener("input", () => {
-      ui.externalEngineDraft = externalEngineUrl.value;
-      syncExternalEngineTransferNote(externalEnginePanel, viewState.externalEngine, externalEngineUrl.value);
-    });
+    const syncExternalEngineDraft = () => {
+      ui.externalEngineDraft = externalEngineFormDraftFromInputs();
+      syncExternalEngineTransferNote(externalEnginePanel, viewState.externalEngine, externalEngineDraftUrl(ui.externalEngineDraft));
+    };
+    for (const id of ["externalEngineProtocol", "externalEngineHost", "externalEnginePort"]) {
+      const control = document.getElementById(id);
+      control?.addEventListener("input", syncExternalEngineDraft);
+      control?.addEventListener("change", syncExternalEngineDraft);
+    }
     app.querySelectorAll("[data-prepare-runtime]").forEach((button) => {
       button.addEventListener("click", () => {
         if (button.dataset.runtimeMode === "manual") focusManualComponent(button.dataset.prepareRuntime);
@@ -4288,6 +4501,9 @@
     });
     app.querySelectorAll("[data-install-builtin-voice]").forEach((button) => {
       button.addEventListener("click", () => void installBuiltinVoice());
+    });
+    app.querySelectorAll("[data-detect-external-voice]").forEach((button) => {
+      button.addEventListener("click", () => void detectExternalVoice());
     });
     app.querySelectorAll("[data-cancel-builtin-voice]").forEach((button) => {
       button.addEventListener("click", cancelBuiltinVoiceInstall);

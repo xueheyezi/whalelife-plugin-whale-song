@@ -468,9 +468,16 @@ function validateAndMigrateVoices(
   const installedRoot = previousBuiltin
     ? installedBuiltinRoot(previousBuiltin)
     : undefined;
+  const mountedId =
+    !installedRoot &&
+    previousBuiltin &&
+    typeof (previousBuiltin as VoiceRecord).externalMountId === "string" &&
+    /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test((previousBuiltin as VoiceRecord).externalMountId!)
+      ? (previousBuiltin as VoiceRecord).externalMountId
+      : undefined;
   const builtin = builtinDfyVoice(
     previousBuiltin?.createdAt ?? timestamp,
-    installedRoot ? { storageRoot: installedRoot } : undefined,
+    installedRoot ? { storageRoot: installedRoot } : mountedId ? { externalMountId: mountedId } : undefined,
   );
   const sourceIndex = voices.findIndex((voice) => voice.id === DEFAULT_VOICE_ID);
   voices.splice(sourceIndex + 1, 0, builtin);

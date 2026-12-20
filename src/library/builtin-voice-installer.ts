@@ -268,6 +268,14 @@ export class BuiltinDfyVoiceInstaller {
     const adopted =
       configuredTarget && (await this.#verifyManagedDirectory(configuredTarget));
     if (adopted && configured) return this.#persistInstalled(configured, false);
+    // 外部引擎宿主机挂载的内置声线不落本机文件，保留检测结果。
+    if (
+      current.status === "ready" &&
+      typeof current.externalMountId === "string" &&
+      /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(current.externalMountId)
+    ) {
+      return current;
+    }
     if (current.status === "ready") return this.#persistMissing();
     return current;
   }

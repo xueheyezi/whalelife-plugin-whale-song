@@ -48,6 +48,7 @@ let stateRequests = 0;
 let externalEngineSavedToken = "";
 let externalEngineSavedUrl = "";
 let failNextVoiceModelUpload = false;
+let failNextExternalAuth = false;
 let state = fixtureState();
 assert.deepEqual(validateMockExternalEngineUrl("https://engine.example.test/"), {
   url: "https://engine.example.test",
@@ -57,12 +58,21 @@ assert.deepEqual(validateMockExternalEngineUrl("http://127.0.0.1:9880/"), {
   url: "http://127.0.0.1:9880",
   mode: "local-docker",
 });
+assert.deepEqual(validateMockExternalEngineUrl("http://engine.example.test:8080/"), {
+  url: "http://engine.example.test:8080",
+  mode: "local-docker",
+});
+assert.deepEqual(validateMockExternalEngineUrl("https://10.0.0.5:9443/"), {
+  url: "https://10.0.0.5:9443",
+  mode: "remote-https",
+});
 for (const invalid of [
   "https://engine.example.test/whale",
   "https://engine.example.test/?token=hidden",
   "https://user:pass@engine.example.test/",
-  "https://127.0.0.1:9880/",
-  "http://engine.example.test/",
+  "ftp://engine.example.test/",
+  "http://engine.example.test:0/",
+  "http://engine.example.test:70000/",
 ]) {
   assert.throws(() => validateMockExternalEngineUrl(invalid));
 }
@@ -264,13 +274,21 @@ try {
   await cdp.value(`document.querySelector('[data-stage-nav="first"]').click()`);
   await cdp.wait(`document.querySelector('[data-view="first"]')`, 5_000);
 
+  assert.equal(await cdp.value(`document.querySelectorAll('[data-local-engine-panel]').length`), 1);
   assert.equal(await cdp.value(`document.querySelectorAll('[data-external-engine-panel]').length`), 1);
   assert.equal(await cdp.value(`document.querySelectorAll('.environment-card').length`), 6);
+  assert.equal(await cdp.value(`document.querySelector('[data-local-engine-panel]').open`), true);
+  assert.equal(await cdp.value(`document.querySelector('[data-external-engine-panel]').open`), false);
+  assert.equal(await cdp.value(`document.querySelector('[data-local-engine-panel] .engine-radio').classList.contains('is-on')`), true);
+  assert.equal(await cdp.value(`document.querySelector('[data-external-engine-panel] .engine-radio').classList.contains('is-on')`), false);
+  assert.equal(await cdp.value(`document.querySelector('[data-local-engine-panel]').dataset.localEngineStatus`), "incomplete");
   assert.equal(await cdp.value(`document.querySelector('[data-external-engine-panel]').dataset.externalEngineStatus`), "unconfigured");
   await cdp.value(`document.querySelector('[data-external-engine-panel] > summary').click()`);
   await cdp.wait(`document.querySelector('[data-external-engine-panel]').open`, 3_000);
+  await cdp.wait(`!document.querySelector('[data-local-engine-panel]').open`, 3_000);
   assert.equal(await cdp.value(`document.querySelector('#externalEngineToken').type`), "password");
   assert.equal(await cdp.value(`document.querySelector('#externalEngineToken').value`), "");
+  assert.equal(await cdp.value(`document.querySelector('#externalEngineProtocol').value`), "http");
   assert.equal(await cdp.value(`document.querySelector('[data-external-engine-test]').disabled`), true);
   assert.equal(await cdp.value(`document.querySelector('[data-external-engine-clear]').disabled`), true);
   assert.equal(await cdp.value(`(() => {
@@ -280,29 +298,42 @@ try {
     const fg = style.color.match(/[\\d.]+/g)?.map(Number) ?? [];
     return bg[0] <= 20 && bg[3] < .7 && fg.slice(0, 3).reduce((sum, value) => sum + value, 0) / 3 > 165;
   })()`), true);
-  assert.equal(await cdp.value(`document.querySelector('#externalEngineUrl').getBoundingClientRect().width >= 280`), true);
+  assert.equal(await cdp.value(`document.querySelector('#externalEngineHost').getBoundingClientRect().width >= 160`), true);
+  assert.equal(await cdp.value(`document.querySelector('#externalEnginePort').getBoundingClientRect().width >= 80`), true);
 
   await cdp.value(`(() => {
-    const url = document.querySelector('#externalEngineUrl');
-    url.value = 'http://127.0.0.1:9880/';
-    url.dispatchEvent(new Event('input', { bubbles: true }));
+    const protocol = document.querySelector('#externalEngineProtocol');
+    const host = document.querySelector('#externalEngineHost');
+    const port = document.querySelector('#externalEnginePort');
+    protocol.value = 'http';
+    protocol.dispatchEvent(new Event('change', { bubbles: true }));
+    host.value = '192.168.1.11';
+    host.dispatchEvent(new Event('input', { bubbles: true }));
+    port.value = '9880';
+    port.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
   assert.equal(await cdp.value(`document.querySelector('[data-external-engine-transfer-note]').dataset.transferMode`), "local-docker");
-  assert.match(await cdp.value(`document.querySelector('[data-external-engine-transfer-note]').textContent`), /只发送给本机 Docker\/回环服务/);
+  assert.match(await cdp.value(`document.querySelector('[data-external-engine-transfer-note]').textContent`), /发送到所配置的外部 HTTP 引擎/);
 
   const beforeValidExternal = actions.filter((item) => item.action === "save-external-engine").length;
   await cdp.value(`(() => {
     const form = document.querySelector('[data-external-engine-form]');
-    const url = form.querySelector('#externalEngineUrl');
+    const protocol = form.querySelector('#externalEngineProtocol');
+    const host = form.querySelector('#externalEngineHost');
+    const port = form.querySelector('#externalEnginePort');
     const token = form.querySelector('#externalEngineToken');
-    url.value = 'https://engine.example.test/';
-    url.dispatchEvent(new Event('input', { bubbles: true }));
+    protocol.value = 'https';
+    protocol.dispatchEvent(new Event('change', { bubbles: true }));
+    host.value = 'engine.example.test';
+    host.dispatchEvent(new Event('input', { bubbles: true }));
+    port.value = '8443';
+    port.dispatchEvent(new Event('input', { bubbles: true }));
     token.value = 'engine-token-very-secret';
     form.requestSubmit();
   })()`);
   await waitFor(() => actions.filter((item) => item.action === "save-external-engine").length > beforeValidExternal, 5_000, "save-external-engine action");
   const saveExternalAction = actions.filter((item) => item.action === "save-external-engine").at(-1);
-  assert.equal(saveExternalAction.url, "https://engine.example.test/");
+  assert.equal(saveExternalAction.url, "https://engine.example.test:8443");
   assert.equal(saveExternalAction.token, "engine-token-very-secret");
   assert.equal(saveExternalAction.clearToken, false);
   assert.equal(externalEngineSavedToken, "engine-token-very-secret");
@@ -310,16 +341,20 @@ try {
   assert.equal(await cdp.value(`document.querySelector('[data-external-engine-panel]').dataset.effectiveBackend`), "external");
   assert.equal(await cdp.value(`document.querySelector('[data-external-engine-panel]').dataset.coverReady`), "true");
   assert.equal(await cdp.value(`document.querySelector('[data-external-engine-effective-backend]').dataset.externalEngineEffectiveBackend`), "external");
+  assert.equal(await cdp.value(`document.querySelector('[data-local-engine-panel]').open`), false);
   assert.equal(await cdp.value(`document.querySelector('#externalEngineToken').value`), "");
+  assert.equal(await cdp.value(`document.querySelector('#externalEngineProtocol').value`), "https");
+  assert.equal(await cdp.value(`document.querySelector('#externalEngineHost').value`), "engine.example.test");
+  assert.equal(await cdp.value(`document.querySelector('#externalEnginePort').value`), "8443");
   assert.equal(await cdp.value(`document.querySelector('[data-external-engine-panel]').outerHTML.includes('engine-token-very-secret')`), false);
-  assert.equal(await cdp.value(`document.querySelector('[data-external-engine-panel]').outerHTML.includes('engine.example.test')`), false);
+  assert.equal(await cdp.value(`document.querySelector('[data-external-engine-panel]').outerHTML.includes('engine.example.test')`), true);
   const externalReadyText = await cdp.value(`document.querySelector('[data-external-engine-panel]').textContent`);
   assert.match(externalReadyText, /外部翻唱可用/);
   assert.match(externalReadyText, /训练本机执行/);
   assert.match(externalReadyText, /版本 2\.4\.1/);
   assert.match(externalReadyText, /最近检测/);
   assert.match(externalReadyText, /外部引擎检测通过：翻唱能力可用，训练仍在本机执行/);
-  assert.match(externalReadyText, /翻唱会上传歌曲以及所选 RVC 模型\/索引；若引擎声明训练能力，人声样本也会上传到该远程 HTTPS 引擎/);
+  assert.match(externalReadyText, /翻唱会上传歌曲以及所选 RVC 模型\/索引；若引擎声明训练能力，人声样本也会上传到该 HTTPS 外部引擎/);
   assert.equal(await cdp.value(`document.querySelector('[data-external-engine-test]').disabled`), false);
   assert.equal(await cdp.value(`document.querySelector('[data-external-engine-clear]').disabled`), false);
   assert.equal(await cdp.value(`(() => {
@@ -348,8 +383,50 @@ try {
   assert.equal(await cdp.value(`document.querySelector('[data-external-engine-test]').disabled`), true);
   assert.equal(externalEngineSavedToken, "");
   assert.equal(await cdp.value(`document.querySelector('[data-external-engine-effective-backend]').dataset.externalEngineEffectiveBackend`), "local");
+  assert.equal(await cdp.value(`document.querySelector('[data-external-engine-panel]').open`), false);
+  assert.equal(await cdp.value(`document.querySelector('[data-local-engine-panel]').open`), true);
+
+  // Clicking the 本机引擎 card while external engine is active switches back to local immediately.
+  const beforeExternalResave = actions.filter((item) => item.action === "save-external-engine").length;
+  await cdp.value(`(() => {
+    const form = document.querySelector('[data-external-engine-form]');
+    form.querySelector('#externalEngineProtocol').value = 'https';
+    form.querySelector('#externalEngineHost').value = 'engine.example.test';
+    form.querySelector('#externalEnginePort').value = '8443';
+    form.requestSubmit();
+  })()`);
+  await waitFor(() => actions.filter((item) => item.action === "save-external-engine").length > beforeExternalResave, 5_000, "resave external engine");
+  await cdp.wait(`document.querySelector('[data-external-engine-panel]').dataset.effectiveBackend === 'external'`, 5_000);
+  assert.equal(await cdp.value(`document.querySelector('[data-local-engine-panel]').open`), false);
+  const beforeLocalSummarySwitch = actions.filter((item) => item.action === "clear-external-engine").length;
+  await cdp.value(`document.querySelector('[data-local-engine-panel] > summary').click()`);
+  await waitFor(() => actions.filter((item) => item.action === "clear-external-engine").length > beforeLocalSummarySwitch, 5_000, "local summary switches backend");
+  await cdp.wait(`document.querySelector('[data-external-engine-panel]').dataset.effectiveBackend === 'local'`, 5_000);
+  assert.equal(await cdp.value(`document.querySelector('[data-local-engine-panel]').open`), true);
+  assert.equal(await cdp.value(`document.querySelector('[data-external-engine-panel]').open`), false);
+  assert.equal(await cdp.value(`document.querySelector('[data-local-engine-panel] .engine-radio').classList.contains('is-on')`), true);
+  assert.equal(await cdp.value(`document.querySelector('[data-local-engine-panel]').textContent.includes('本机引擎当前未启用')`), false);
+
+  // Rejected external credentials keep the typed protocol/host/port so the user can retry directly.
   await cdp.value(`document.querySelector('[data-external-engine-panel] > summary').click()`);
-  await cdp.wait(`!document.querySelector('[data-external-engine-panel]').open`, 3_000);
+  await cdp.wait(`document.querySelector('[data-external-engine-panel]').open`, 3_000);
+  failNextExternalAuth = true;
+  await cdp.value(`(() => {
+    const form = document.querySelector('[data-external-engine-form]');
+    form.querySelector('#externalEngineProtocol').value = 'http';
+    form.querySelector('#externalEngineHost').value = '192.168.1.11';
+    form.querySelector('#externalEnginePort').value = '9880';
+    form.querySelector('#externalEngineToken').value = 'wrong-token';
+    form.requestSubmit();
+  })()`);
+  await cdp.wait(`document.querySelector('[data-external-engine-panel]').dataset.externalEngineStatus === 'error'`, 5_000);
+  assert.match(await cdp.value(`document.querySelector('[data-external-engine-detail]').textContent`), /外部引擎拒绝了身份验证/);
+  assert.equal(await cdp.value(`document.querySelector('#externalEngineProtocol').value`), "http");
+  assert.equal(await cdp.value(`document.querySelector('#externalEngineHost').value`), "192.168.1.11");
+  assert.equal(await cdp.value(`document.querySelector('#externalEnginePort').value`), "9880");
+  assert.equal(await cdp.value(`document.querySelector('#externalEngineToken').value`), "");
+  await cdp.value(`document.querySelector('[data-local-engine-panel] > summary').click()`);
+  await cdp.wait(`document.querySelector('[data-external-engine-panel]').dataset.effectiveBackend === 'local'`, 5_000);
 
   await cdp.value(`document.querySelector('[data-training-mode="train"]').click()`);
   await cdp.wait(`document.querySelector('#trainingSteps')`, 3_000);
@@ -425,7 +502,7 @@ try {
   state.onboarding.installed = true;
   await cdp.send("Page.navigate", { url: `${baseUrl}/plugins/whale-song/?stage=first` });
   await cdp.wait(`document.querySelector('[data-view="first"]') && document.querySelector('[data-external-engine-panel]').dataset.externalEngineStatus === 'error'`, 6_000);
-  assert.match(await cdp.value(`document.querySelector('.env-summary').textContent`), /6 \/ 6 已就绪/);
+  assert.match(await cdp.value(`document.querySelector('.env-summary').textContent`), /外部引擎未就绪/);
   assert.match(await cdp.value(`document.querySelector('[data-cover-backend-banner][data-surface="first"]').textContent`), /当前翻唱后端：外部翻唱引擎不可用/);
   assert.match(await cdp.value(`document.querySelector('[data-cover-backend-banner][data-surface="first"]').textContent`), /在下方外部引擎面板重新检测或修复配置.*停用外部引擎后恢复本机引擎/);
   assert.equal(await cdp.value(`document.querySelector('[data-external-engine-panel]').dataset.effectiveBackend`), "external");
@@ -440,7 +517,7 @@ try {
   assert.doesNotMatch(await cdp.value(`document.querySelector('.create-health').textContent`), /本机环境已就绪|只在本机处理/);
   assert.match(await cdp.value(`document.querySelector('[data-cover-backend-banner][data-surface="create"]').textContent`), /修复外部引擎.*停用外部引擎后恢复本机引擎/);
   assert.equal(await cdp.value(`document.querySelector('[data-cover-backend-banner][data-surface="create"] [data-stage-nav="first"]').textContent.trim()`), "到首次准备页修复");
-  assert.match(await cdp.value(`document.querySelector('.local-import-panel').textContent`), /当前外部翻唱引擎不可用.*开始翻唱前请到首次准备页修复或停用外部引擎/);
+  assert.match(await cdp.value(`document.querySelector('.local-import-panel').textContent`), /当前外部翻唱引擎不可用.*开始翻唱前请到首次准备页修复外部引擎或改用本机引擎/);
   assert.equal(await cdp.value(`document.querySelector('.start-sing').disabled`), true);
   assert.equal(await cdp.value(`document.querySelector('.start-sing').textContent.trim()`), "外部翻唱引擎不可用");
   const beforeBlockedCover = actions.filter((item) => item.action === "start-cover").length;
@@ -740,7 +817,7 @@ try {
   await cdp.value(`document.querySelector('[data-external-engine-panel] > summary').click()`);
   await cdp.wait(`document.querySelector('[data-external-engine-panel]').open`, 3_000);
   assert.equal(await cdp.value(`document.documentElement.scrollWidth <= window.innerWidth + 1`), true);
-  assert.equal(await cdp.value(`[...document.querySelectorAll('.external-engine-form input[type="url"], .external-engine-form input[type="password"]')].every(input => input.getBoundingClientRect().height >= 44)`), true);
+  assert.equal(await cdp.value(`[...document.querySelectorAll('.external-engine-form select, .external-engine-form input[type="text"], .external-engine-form input[type="number"], .external-engine-form input[type="password"]')].every(input => input.getBoundingClientRect().height >= 44)`), true);
   assert.equal(await cdp.value(`document.querySelector('.external-engine-clear-token').getBoundingClientRect().height >= 44`), true);
   assert.equal(await cdp.value(`[...document.querySelectorAll('.external-engine-actions button')].map(button => button.getBoundingClientRect().height).every(height => height >= 44)`), true);
   assert.equal(await cdp.value(`document.querySelector('#externalEngineToken').value`), "");
@@ -752,7 +829,8 @@ try {
     return bg[0] <= 20
       && bg[3] < .7
       && fg.slice(0, 3).reduce((sum, value) => sum + value, 0) / 3 > 165
-      && document.querySelector('#externalEngineUrl').getBoundingClientRect().width >= 280;
+      && document.querySelector('#externalEngineHost').getBoundingClientRect().width >= 280
+      && document.querySelector('#externalEnginePort').getBoundingClientRect().width >= 100;
   })()`), true);
   await cdp.value(`(() => {
     document.querySelector('[data-external-engine-panel]').scrollIntoView({ block: 'start' });
@@ -1042,7 +1120,7 @@ try {
   assert.equal(await cdp.value(`document.querySelector('[data-external-engine-panel]').dataset.effectiveBackend`), "external");
   assert.equal(await cdp.value(`document.querySelector('[data-external-engine-panel]').dataset.coverReady`), "true");
   assert.match(await cdp.value(`document.querySelector('[data-cover-backend-banner][data-surface="first"]').textContent`), /当前翻唱后端：外部翻唱引擎/);
-  assert.match(await cdp.value(`document.querySelector('[data-cover-backend-banner][data-surface="first"]').textContent`), /远程 HTTPS 上传提示.*歌曲以及所选 RVC 模型\/索引会上传到该远程 HTTPS 引擎/);
+  assert.match(await cdp.value(`document.querySelector('[data-cover-backend-banner][data-surface="first"]').textContent`), /HTTPS 外部引擎上传提示.*歌曲以及所选 RVC 模型\/索引会上传到该 HTTPS 外部引擎/);
   assert.equal(await cdp.value(`document.querySelector('.first-next [data-stage-nav="voices"]').disabled`), false);
   assert.match(await cdp.value(`document.querySelector('.first-next-copy').textContent`), /外部翻唱引擎已就绪/);
   await cdp.value(`document.querySelector('[data-training-mode="train"]').click()`);
@@ -1057,9 +1135,9 @@ try {
   assert.equal(await cdp.value(`document.querySelector('[data-view="create"]').dataset.effectiveBackend`), "external");
   assert.equal(await cdp.value(`document.querySelector('[data-view="create"]').dataset.coverReady`), "true");
   assert.equal(await cdp.value(`document.querySelector('[data-view="create"]').dataset.externalMode`), "remote-https");
-  assert.match(await cdp.value(`document.querySelector('[data-create-processing-mode]').textContent`), /远程 HTTPS 上传/);
-  assert.match(await cdp.value(`document.querySelector('[data-cover-backend-banner][data-surface="create"]').textContent`), /歌曲以及所选 RVC 模型\/索引会上传到该远程 HTTPS 引擎/);
-  assert.match(await cdp.value(`document.querySelector('.local-import-panel').textContent`), /歌曲以及所选 RVC 模型\/索引会上传到该远程 HTTPS 引擎/);
+  assert.match(await cdp.value(`document.querySelector('[data-create-processing-mode]').textContent`), /HTTPS 外部引擎上传/);
+  assert.match(await cdp.value(`document.querySelector('[data-cover-backend-banner][data-surface="create"]').textContent`), /歌曲以及所选 RVC 模型\/索引会上传到该 HTTPS 外部引擎/);
+  assert.match(await cdp.value(`document.querySelector('.local-import-panel').textContent`), /歌曲以及所选 RVC 模型\/索引会上传到该 HTTPS 外部引擎/);
   assert.equal(await cdp.value(`document.querySelector('.start-sing').disabled`), false);
 
   rvcComponent.status = "ready";
@@ -1109,16 +1187,27 @@ try {
   assert.equal(await cdp.value(`[...document.querySelectorAll('[data-runtime-remote-disabled]')].every(button => button.disabled && button.textContent.includes('仅主机可安装'))`), true);
   assert.equal(await cdp.value(`document.querySelector('.default-voice-panel').dataset.builtinVoiceState`), "missing");
   assert.equal(await cdp.value(`(() => {
-    const button = document.querySelector('[data-install-builtin-voice]');
-    return Boolean(button) && button.disabled && button.textContent.includes('仅主机可安装');
+    const button = document.querySelector('[data-detect-external-voice]');
+    return Boolean(button) && !button.disabled && button.textContent.includes('检测声线') && !document.querySelector('[data-install-builtin-voice]');
   })()`), true);
+  const beforeDetectVoice = actions.filter((item) => item.action === "detect-external-voice").length;
+  await cdp.value(`document.querySelector('[data-detect-external-voice]').click()`);
+  await waitFor(() => actions.filter((item) => item.action === "detect-external-voice").length > beforeDetectVoice, 5_000, "detect-external-voice action");
+  await cdp.wait(`document.querySelector('.default-voice-panel').dataset.builtinVoiceState === 'ready'`, 5_000);
+  assert.equal(await cdp.value(`document.querySelector('[data-first-use-builtin]')?.textContent.includes('直接使用')`), true);
+  assert.equal(remoteBuiltinVoice.status, "ready");
+  assert.equal(remoteBuiltinVoice.externalMountId, "dfy");
+  assert.match(await cdp.value(`document.querySelector('[data-builtin-install-outcome="success"]').textContent`), /外部引擎检测到大肥鱼声线/);
   assert.equal(await cdp.value(`document.querySelectorAll('[data-external-engine-panel]').length`), 1);
-  assert.equal(await cdp.value(`document.querySelectorAll('[data-external-engine-remote-note]').length`), 1);
-  assert.equal(await cdp.value(`document.querySelectorAll('[data-external-engine-form], #externalEngineUrl, #externalEngineToken, [data-external-engine-save], [data-external-engine-test], [data-external-engine-clear]').length`), 0);
+  assert.equal(await cdp.value(`document.querySelectorAll('[data-external-engine-remote-note]').length`), 0);
+  assert.equal(await cdp.value(`document.querySelectorAll('[data-external-engine-form]').length`), 1);
+  assert.equal(await cdp.value(`Boolean(document.querySelector('#externalEngineHost') && document.querySelector('#externalEnginePort') && document.querySelector('#externalEngineToken'))`), true);
+  assert.equal(await cdp.value(`document.querySelector('#externalEngineProtocol').value`), "https");
+  assert.equal(await cdp.value(`document.querySelector('#externalEngineHost').value`), "secret-engine.example.test");
+  assert.equal(await cdp.value(`document.querySelector('#externalEnginePort').value`), "443");
   const remoteExternalText = await cdp.value(`document.querySelector('[data-external-engine-panel]').textContent`);
-  assert.match(remoteExternalText, /仅显示主机返回的安全状态与说明|当前会话只展示安全状态和说明/);
   assert.match(remoteExternalText, /当前翻唱后端：外部翻唱引擎/);
-  assert.equal(remoteExternalText.includes("secret-engine.example.test"), false);
+  assert.equal(await cdp.value(`document.querySelector('[data-external-engine-panel]').outerHTML.includes('secret-engine.example.test')`), true);
   assert.equal(await cdp.value(`Object.entries(localStorage).map(([key, value]) => key + ':' + value).join('|').includes('secret-engine.example.test')`), false);
   assert.equal(await cdp.value(`document.documentElement.scrollWidth <= window.innerWidth + 1`), true);
 
@@ -1393,6 +1482,15 @@ async function handleApi(request, response, url) {
     const input = JSON.parse(body || "{}");
     actions.push({ ...input, csrf: request.headers["x-whale-song-csrf"] });
     if (request.headers["x-whale-song-csrf"] !== "test-csrf-token") return json(response, 403, { ok: false, error: "bad csrf" });
+    if (input.action === "detect-external-voice") {
+      const voice = state.voices.find((item) => item.id === "builtin-dfy-yu01");
+      voice.status = "ready";
+      voice.externalMountId = "dfy";
+      delete voice.storageRoot;
+      delete voice.modelPath;
+      delete voice.indexPath;
+      return json(response, 200, { ok: true, result: { ...voice } });
+    }
     if (input.action === "save-external-engine") {
       let endpoint;
       try {
@@ -1405,13 +1503,35 @@ async function handleApi(request, response, url) {
       else if (input.token) externalEngineSavedToken = String(input.token);
       else if (url !== externalEngineSavedUrl) externalEngineSavedToken = "";
       externalEngineSavedUrl = url;
+      if (failNextExternalAuth) {
+        failNextExternalAuth = false;
+        state.externalEngine = {
+          configured: true,
+          effectiveBackend: "external",
+          readyForCover: false,
+          readyForTraining: false,
+          trainingBackend: "external",
+          status: "error",
+          mode: endpoint.mode,
+          version: "",
+          detail: "外部引擎拒绝了身份验证，请检查访问令牌。",
+          reasonCode: "unauthorized",
+          checkedAt: "2026-12-18T08:30:00.000Z",
+          busy: false,
+          capabilities: { cover: false, training: false, harmony: false },
+        };
+        return json(response, 200, {
+          ok: true,
+          result: { saved: true, externalEngine: { ...state.externalEngine } },
+        });
+      }
       state.externalEngine = {
         configured: true,
         effectiveBackend: "external",
         readyForCover: true,
         status: "ready",
         mode: endpoint.mode,
-        ...(endpoint.mode === "local-docker" ? { displayUrl: url } : {}),
+        displayUrl: url,
         version: "2.4.1",
         detail: "外部引擎检测通过：翻唱能力可用，训练仍在本机执行。",
         reasonCode: "",
@@ -1818,22 +1938,14 @@ function validateMockExternalEngineUrl(raw) {
   if (parsed.pathname !== "/" && parsed.pathname !== "") {
     throw new Error("url_invalid");
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("url_invalid");
   const hostname = parsed.hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1").replace(/\.$/, "");
-  if (!hostname || hostname.endsWith(".localhost")) throw new Error("url_invalid");
-  const loopback = ["localhost", "127.0.0.1", "::1"].includes(hostname);
-  let mode;
-  if (loopback) {
-    if (parsed.protocol !== "http:") throw new Error("url_invalid");
-    mode = "local-docker";
-  } else {
-    if (parsed.protocol !== "https:") throw new Error("url_invalid");
-    if (mockBlockedExternalLiteral(hostname)) throw new Error("address_blocked");
-    mode = "remote-https";
-  }
+  if (!hostname || hostname.includes("%")) throw new Error("url_invalid");
+  const mode = parsed.protocol === "https:" ? "remote-https" : "local-docker";
   const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("url_invalid");
   const authorityHost = isIP(hostname) === 6 ? `[${hostname}]` : hostname;
-  const defaultPort = mode === "remote-https" ? 443 : 80;
+  const defaultPort = parsed.protocol === "https:" ? 443 : 80;
   const authority = port === defaultPort ? authorityHost : `${authorityHost}:${port}`;
   return { url: `${parsed.protocol}//${authority}`, mode };
 }

@@ -276,6 +276,55 @@ test("external cover uploads RVC assets, polls, verifies artifacts and publishes
   assert.equal(JSON.stringify(saved).includes(f.config.token!), false);
 });
 
+test("external cover with an engine-mounted builtin voice omits model/index uploads and sends mountedId", async (t) => {
+  const f = await fixture(t);
+  const wav = wavBuffer(1);
+  f.transport.wavBytes = wav;
+  f.transport.mp3Bytes = null;
+  f.transport.statusResponses = [
+    runningStatus(),
+    {
+      id: REMOTE_JOB_ID,
+      status: "completed",
+      progress: 100,
+      wav: artifactDescriptor(wav, 1),
+    },
+  ];
+  await f.controller.runCover(
+    coverInput(f, {
+      voice: {
+        kind: "rvc",
+        id: "builtin-dfy-yu01",
+        name: "大肥鱼",
+        modelPath: "",
+        modelSha256: "c".repeat(64),
+        indexPath: "",
+        indexSha256: "d".repeat(64),
+        mountedVoiceId: "dfy",
+        fingerprint: "e".repeat(64),
+      },
+    }),
+    progress(),
+  );
+  assert.equal(f.transport.postCalls.length, 1);
+  const post = f.transport.postCalls[0]!;
+  assert.deepEqual(
+    post.parts.map((part) => part.name),
+    ["request", "source"],
+  );
+  const requestPart = post.parts[0]!;
+  assert.equal(requestPart.kind, "field");
+  if (requestPart.kind === "field") {
+    const sent = JSON.parse(requestPart.bytes.toString("utf8")) as {
+      voice: { kind: string; mountedId?: string; modelSha256?: string; indexSha256?: string };
+    };
+    assert.equal(sent.voice.kind, "rvc");
+    assert.equal(sent.voice.mountedId, "dfy");
+    assert.equal(sent.voice.modelSha256, "c".repeat(64));
+    assert.equal(sent.voice.indexSha256, "d".repeat(64));
+  }
+});
+
 test("external QQ file delivery does not apply WAV voice duration limits", async (t) => {
   const f = await fixture(t);
   const wav = wavBuffer(3);
@@ -875,6 +924,64 @@ test("cancelling an in-flight submission keeps it uncertain instead of claiming 
   assert.equal(job?.request.execution?.submitState, "uncertain");
 });
 
+test("mountedVoices queries /v1/voices and validates protocol entries", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "whale-song-mounted-voices-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const access = new MemoryConfigAccess();
+  const repo = new StateRepository(access);
+  await repo.read();
+  const configs = new ExternalEngineConfigRepository(access);
+  await configs.save({ url: "http://127.0.0.1:8787/", token: "secret" });
+  const transport = new FakeExternalTransport();
+  const modelSha = "1".repeat(64);
+  const indexSha = "2".repeat(64);
+  transport.voicesValue = {
+    protocol: "whale-song-engine/v1",
+    voices: [
+      {
+        id: "dfy",
+        name: "dfy",
+        model: { filename: "yu01.pth", sizeBytes: 55_193_472, sha256: modelSha },
+        index: {
+          filename: "yu01.index",
+          sizeBytes: 111_206_619,
+          sha256: indexSha,
+        },
+      },
+    ],
+  };
+  const controller = new ExternalEngineController({
+    repo,
+    configs,
+    transport,
+    logger: silentLogger,
+  });
+  const voices = await controller.mountedVoices();
+  assert.deepEqual(voices, [
+    {
+      id: "dfy",
+      name: "dfy",
+      model: { filename: "yu01.pth", sizeBytes: 55_193_472, sha256: modelSha },
+      index: { filename: "yu01.index", sizeBytes: 111_206_619, sha256: indexSha },
+    },
+  ]);
+  transport.voicesValue = {
+    voices: [
+      {
+        id: "../escape",
+        model: { filename: "model.pth", sizeBytes: 1, sha256: modelSha },
+      },
+    ],
+  };
+  await assert.rejects(
+    controller.mountedVoices(),
+    (error: unknown) =>
+      error instanceof ExternalEngineError && error.code === "protocol_invalid",
+  );
+  transport.voicesError = new ExternalEngineError("network");
+  await assert.rejects(controller.mountedVoices(), /network|外部引擎/);
+});
+
 test("configuration status derives backend ownership, stays redacted, and blocks mutation while busy", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "whale-song-config-state-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -910,7 +1017,7 @@ test("configuration status derives backend ownership, stays redacted, and blocks
     ),
     false,
   );
-  assert.equal(failed.displayUrl, undefined);
+  assert.equal(failed.displayUrl, "https://engine.example.com");
 
   transport.healthError = undefined;
   const tested = await controller.test();

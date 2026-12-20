@@ -4,7 +4,7 @@
 
 id: whale-song
 name: 鲸鱼歌声
-version: 0.4.6
+version: 0.4.7
 description: 自动寻找歌曲、训练专属音色、完成人声分离与换声混音，并把唱好的声音发回 QQ。
 repository: https://github.com/xueheyezi/whalelife-plugin-whale-song
 apiVersion: "1.0.0"

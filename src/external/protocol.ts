@@ -10,6 +10,8 @@ import {
   type ExternalEngineHealth,
   type ExternalEngineJobStatus,
   type ExternalJobStatus,
+  type ExternalMountedVoice,
+  type ExternalMountedVoiceFile,
   type ExternalTrainingArtifacts,
   type ExternalTrainingJobStatus,
   type ExternalTrainingLimits,
@@ -211,6 +213,45 @@ export function parseExternalHealth(raw: unknown): ExternalEngineHealth {
       ...(trainingLimits ? { training: trainingLimits } : {}),
     },
   };
+}
+
+function mountedVoiceFile(raw: unknown, required: boolean): ExternalMountedVoiceFile | undefined {
+  const entry = object(raw);
+  if (!entry) {
+    if (required) throw new ExternalEngineError("protocol_invalid");
+    return undefined;
+  }
+  const filename =
+    typeof entry.filename === "string" && entry.filename.trim() && entry.filename.length <= 255
+      ? entry.filename.trim()
+      : undefined;
+  const sizeBytes = positiveInteger(entry.sizeBytes ?? entry.size_bytes);
+  const sha256 = normalizeSha(entry.sha256 ?? entry.hash);
+  if (!filename || !sizeBytes || !sha256) throw new ExternalEngineError("protocol_invalid");
+  return { filename, sizeBytes, sha256 };
+}
+
+export function parseExternalMountedVoices(raw: unknown): ExternalMountedVoice[] {
+  const value = object(raw);
+  if (!value || !Array.isArray(value.voices)) throw new ExternalEngineError("protocol_invalid");
+  const voices: ExternalMountedVoice[] = [];
+  for (const item of value.voices) {
+    const entry = object(item);
+    if (!entry) throw new ExternalEngineError("protocol_invalid");
+    const id =
+      typeof entry.id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(entry.id)
+        ? entry.id
+        : undefined;
+    if (!id) throw new ExternalEngineError("protocol_invalid");
+    const model = mountedVoiceFile(entry.model, true)!;
+    const index = mountedVoiceFile(entry.index, false);
+    const name =
+      typeof entry.name === "string" && entry.name.trim() && entry.name.length <= 120
+        ? entry.name.trim()
+        : undefined;
+    voices.push({ id, ...(name ? { name } : {}), model, ...(index ? { index } : {}) });
+  }
+  return voices;
 }
 
 export function parseExternalJobId(raw: unknown): string {

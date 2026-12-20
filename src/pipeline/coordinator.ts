@@ -212,6 +212,12 @@ export class CoverCoordinator implements CoverWorker {
       }
 
       const voice = await this.#voiceChoice(state, job, progress.signal);
+      if (voice.kind === "rvc" && voice.mountedVoiceId && execution.backend !== "external") {
+        throw new JobError(
+          "voice",
+          "内置大肥鱼声线来自外部引擎挂载；当前使用本机引擎，请先在本机下载安装声线或切换到外部引擎。",
+        );
+      }
       if (execution.backend === "external") {
         return await this.#runExternal(
           job,
@@ -922,6 +928,25 @@ export class CoverCoordinator implements CoverWorker {
     if (voice.kind === "builtin-rvc") {
       if (voice.id !== BUILTIN_DFY_VOICE_ID) {
         throw new JobError("voice", "内置音色标识无效，已拒绝使用。");
+      }
+      if (
+        typeof voice.externalMountId === "string" &&
+        /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(voice.externalMountId) &&
+        !voice.storageRoot
+      ) {
+        const modelSha256 = this.#builtinExpectedHashes.modelSha256;
+        const indexSha256 = this.#builtinExpectedHashes.indexSha256;
+        return {
+          kind: "rvc",
+          id: voice.id,
+          name: voice.name,
+          modelPath: "",
+          modelSha256,
+          indexPath: "",
+          indexSha256,
+          mountedVoiceId: voice.externalMountId,
+          fingerprint: sha256(`external-mount:${voice.externalMountId}:${modelSha256}:${indexSha256}`),
+        };
       }
       if (
         typeof voice.storageRoot !== "string" ||

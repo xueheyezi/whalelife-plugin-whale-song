@@ -97,6 +97,45 @@ Docker 或用户自己的远程 HTTPS 歌声引擎。主人也可以在插件页
   导入已有音色前还要求配置 RVC Python，供主机在隔离的 `weights_only=True` 进程中
   验证模型结构、维度与索引兼容性。
 
+## 使用 Docker 外部引擎（推荐）
+
+鲸鱼歌声提供可选的外部歌声引擎镜像 **`youning86/whale-song-engine:cuda12`**：翻唱（MSST 人声分离、RVC 换声、混音、MP3 导出）与音色训练在 GPU 容器内完成，WhaleLife/插件只负责页面、任务队列与上传下载。
+
+> **声明：镜像不包含任何模型权重和声色（声线）文件，需要单独下载后放到宿主机挂载的 `/models` 目录。**
+>
+> - **内置大肥鱼声线**（CC BY-NC-SA 4.0，非商业使用）：[ModelScope `seed200/MYSIR_DFY_YU1`](https://modelscope.cn/models/seed200/MYSIR_DFY_YU1)
+>   - 模型：[yu01.pth](https://modelscope.cn/models/seed200/MYSIR_DFY_YU1/resolve/d2315a3b91719c0b6086b974ca440c25db258bc0/yu01.pth)（55,193,472 字节）
+>   - 索引：[yu01_added_IVF902_Flat_nprobe_4_yu01_v2.index](https://modelscope.cn/models/seed200/MYSIR_DFY_YU1/resolve/d2315a3b91719c0b6086b974ca440c25db258bc0/yu01_added_IVF902_Flat_nprobe_4_yu01_v2.index)（111,206,619 字节）
+> - **MSST 人声分离权重**：[KimberleyJSN/melbandroformer · MelBandRoformer.ckpt](https://huggingface.co/KimberleyJSN/melbandroformer/resolve/main/MelBandRoformer.ckpt)（放到 `msst/MelBandRoformer_kim.ckpt`）
+> - **RVC 基础权重（预训练 / HuBERT / RMVPE）**：[lj1995/VoiceConversionWebUI](https://huggingface.co/lj1995/VoiceConversionWebUI/tree/main)（取 `pretrained_v2/f0G40k.pth`、`f0D40k.pth`、`hubert_base/`、`rmvpe.pt`）
+> - 自定义声线可放在 `models/voices/<id>/`（一个 `.pth` + 可选 `.index`）；大肥鱼请按固定文件名放到 `models/voices/dfy/yu01.pth` 与同名 index。
+
+```bash
+docker pull youning86/whale-song-engine:cuda12
+
+docker run -d --name whale-song-engine \
+  --restart unless-stopped \
+  --gpus all --shm-size 2g \
+  -p 9880:9880 \
+  -p 127.0.0.1:9881:9881 \
+  -v /宿主机/models:/models:ro \
+  -v /宿主机/engine-data:/data \
+  youning86/whale-song-engine:cuda12
+```
+
+- **模型目录 `/models`（只读）**：
+  - `msst/`：人声分离权重（如 `MelBandRoformer_kim.ckpt`）
+  - `rvc/`：RVC 预训练、`hubert_base/`、`rmvpe/`
+  - `voices/dfy/`：内置大肥鱼声线的 `yu01.pth` 与 `yu01_added_IVF902_Flat_nprobe_4_yu01_v2.index`；也可按 `voices/<id>/` 放其他声线（一个 `.pth` + 可选 `.index`）
+- **运行数据 `/data`**：任务、上传与产物，需可写并持久化。
+- **端口**：
+  - `9880`：主口，跨机器访问（例如 WhaleLife 在 NAS、引擎有 GPU 的 Windows/另一台 Linux），地址填 `http://<宿主机IP>:9880`；如设置环境变量 `WHALE_SONG_TOKEN=<令牌>` 则需在插件里填相同访问令牌，不设置则无需令牌。
+  - `127.0.0.1:9881`：同机免令牌口（只绑定宿主机回环；同一 Docker 网络 `whale-net` 内也可通过 `http://whale-song-engine:9881` 访问），适合 WhaleLife 与引擎在同一台机器。
+- **插件配置**：首次准备页 →「外部引擎」→ 协议/地址/端口填上面地址，点「保存并启用」。连接成功后标题显示「外部翻唱可用 / 外部声音训练可用」。
+- **使用挂载声线**：外部引擎模式下，大肥鱼卡片不显示「仅主机可安装」而显示「检测声线」；点击后插件调用引擎 `GET /v1/voices` 核对宿主机挂载的 `yu01.pth` 与 index 的固定 SHA-256，通过后即标记可用，翻唱任务直接引用引擎挂载声线（不再上传模型/索引）。在引擎宿主机把大肥鱼文件放进 `models/voices/dfy/` 即可。
+- **切换回本机**：外部引擎面板点「改用本机引擎」会清空外部配置并恢复本机环境检查；本机与外部引擎二选一，健康检查失败时不会静默切回本机。
+- 镜像与协议说明、宿主机权重布局和排错见引擎仓库 README（若使用本机源码构建，镜像名同样可打成 `youning86/whale-song-engine:cuda12`）。
+
 ### 本地开发检查
 
 仓库使用 Node 24、原生 TypeScript 执行与 `node:test`。开发检查前需先按 `package.json`

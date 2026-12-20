@@ -135,6 +135,8 @@ export interface VoiceRecord {
   modelSha256?: string;
   indexPath?: string;
   indexSha256?: string;
+  /** 内置大肥鱼声线经外部引擎检测为已挂载在引擎宿主时记录挂载标识（/models/voices/<id>）。 */
+  externalMountId?: string;
   previewPath?: string;
   previewTrackId?: string;
   author?: string;
@@ -501,14 +503,16 @@ export function builtinVoice(now: string): VoiceRecord {
 
 export function builtinDfyVoice(
   now: string,
-  installed?: { storageRoot: string },
+  installed?: { storageRoot?: string; externalMountId?: string },
 ): VoiceRecord {
+  const hasLocal = typeof installed?.storageRoot === "string" && installed.storageRoot.trim() !== "";
+  const hasMounted = typeof installed?.externalMountId === "string" && installed.externalMountId.trim() !== "";
   const record: VoiceRecord = {
     id: BUILTIN_DFY_METADATA.id,
     name: BUILTIN_DFY_METADATA.name,
     kind: "builtin-rvc",
     origin: "builtin",
-    status: installed ? "ready" : "missing",
+    status: hasLocal || hasMounted ? "ready" : "missing",
     stepCount: null,
     sourceDurationSec: null,
     clipCount: null,
@@ -528,12 +532,14 @@ export function builtinDfyVoice(
     speakerId: BUILTIN_DFY_METADATA.speakerId,
     epochCount: BUILTIN_DFY_METADATA.epochCount,
   };
-  if (installed) {
-    const root = resolve(installed.storageRoot);
+  if (hasLocal) {
+    const root = resolve(installed!.storageRoot!);
     const paths = resolveBuiltinDfyPaths(root);
     record.storageRoot = root;
     record.modelPath = paths.modelPath;
     record.indexPath = paths.indexPath;
+  } else if (hasMounted) {
+    record.externalMountId = installed!.externalMountId!.trim();
   }
   return record;
 }

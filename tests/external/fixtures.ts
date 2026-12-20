@@ -57,6 +57,8 @@ export function artifactDescriptor(bytes: Buffer, durationSec?: number) {
 export class FakeExternalTransport implements ExternalEngineTransport {
   healthValue: unknown = structuredClone(READY_HEALTH);
   healthError: unknown;
+  voicesValue: unknown = { voices: [] };
+  voicesError: unknown;
   statusResponses: Array<unknown | Error> = [];
   submitResponse: unknown = { id: REMOTE_JOB_ID };
   submitError: unknown;
@@ -96,6 +98,14 @@ export class FakeExternalTransport implements ExternalEngineTransport {
         statusCode: 200,
         headers: { "content-type": "application/json" },
         value: structuredClone(this.healthValue),
+      };
+    }
+    if (path === "/v1/voices") {
+      if (this.voicesError !== undefined) throw this.voicesError;
+      return {
+        statusCode: 200,
+        headers: { "content-type": "application/json" },
+        value: structuredClone(this.voicesValue),
       };
     }
     this.pollCalls.push(path);

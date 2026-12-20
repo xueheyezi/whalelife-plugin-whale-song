@@ -29,6 +29,7 @@ import {
   parseExternalHealth,
   parseExternalJobId,
   parseExternalJobStatus,
+  parseExternalMountedVoices,
 } from "./protocol.ts";
 import { ExternalEngineConfigRepository } from "./repository.ts";
 import {
@@ -43,6 +44,7 @@ import {
   type ExternalEngineConfig,
   type ExternalEngineHealth,
   type ExternalEnginePublicState,
+  type ExternalMountedVoice,
 } from "./types.ts";
 import { validateExternalEngineUrl } from "./url.ts";
 
@@ -373,6 +375,17 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
     return unknownSubmission ? unknownSubmissionState(current) : current;
   }
 
+  async mountedVoices(signal?: AbortSignal): Promise<ExternalMountedVoice[]> {
+    const config = await this.#configForExecution();
+    const timeout = AbortSignal.timeout(15_000);
+    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const response = await this.#transport.getJson(config, "/v1/voices", {
+      signal: requestSignal,
+      timeoutMs: 15_000,
+    });
+    return parseExternalMountedVoices(response.value);
+  }
+
   async save(
     input: { url: string; token?: string; clearToken?: boolean },
     signal?: AbortSignal,
@@ -687,6 +700,13 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
         id: input.voice.id,
         name: input.voice.name,
         fingerprint: input.voice.fingerprint,
+        ...(input.voice.kind === "rvc" && input.voice.mountedVoiceId
+          ? {
+              mountedId: input.voice.mountedVoiceId,
+              modelSha256: input.voice.modelSha256,
+              ...(input.voice.indexSha256 ? { indexSha256: input.voice.indexSha256 } : {}),
+            }
+          : {}),
       },
       processing: {
         keySemitones:
@@ -715,7 +735,7 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
         path: input.sourcePath,
       },
     ];
-    if (input.voice.kind === "rvc") {
+    if (input.voice.kind === "rvc" && !input.voice.mountedVoiceId) {
       parts.push({
         kind: "file",
         name: "model",
@@ -1067,7 +1087,7 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
         trainingBackend: health.capabilities.training ? "external" : "local",
         status: "ready",
         mode: endpoint.mode,
-        ...(endpoint.mode === "local-docker" ? { displayUrl: endpoint.url } : {}),
+        displayUrl: endpoint.url,
         version: health.version,
         detail: health.capabilities.training
           ? "外部引擎已就绪，可处理翻唱与声音训练。"
@@ -1098,14 +1118,17 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
         error instanceof ExternalEngineError
           ? error
           : new ExternalEngineError("network");
-      const state = quotaState(
-        true,
-        endpoint?.mode ?? null,
-        externalErrorDetail(safe.code),
-        safe.code,
-        checkedAt,
-        false,
-      );
+      const state: ExternalEnginePublicState = {
+        ...quotaState(
+          true,
+          endpoint?.mode ?? null,
+          externalErrorDetail(safe.code),
+          safe.code,
+          checkedAt,
+          false,
+        ),
+        ...(endpoint ? { displayUrl: endpoint.url } : {}),
+      };
       this.#cache = {
         configId: config.id,
         url: config.url,

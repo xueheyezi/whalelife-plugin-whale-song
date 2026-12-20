@@ -330,7 +330,7 @@ test("real actions, external controller and queue keep backend ownership aligned
   }
 });
 
-test("host-only external actions return controller status and reject changes during active jobs", async (t) => {
+test("external actions work from local and remote sessions and reject changes during active jobs", async (t) => {
   const h = await harness(t, { mode: "unconfigured", localReady: true });
 
   const localBefore = await h.actions.state(LOCAL);
@@ -356,27 +356,28 @@ test("host-only external actions return controller status and reject changes dur
   assert.equal(saved.externalEngine.effectiveBackend, "external");
   assert.equal(saved.externalEngine.readyForCover, true);
 
-  await assert.rejects(
-    h.actions.action(
-      "save-external-engine",
-      { url: "https://engine.example.com/" },
-      REMOTE,
-    ),
-    /只能在主机页面/,
-  );
+  const remoteSaved = (await h.actions.action(
+    "save-external-engine",
+    { url: "https://engine.example.com/" },
+    REMOTE,
+  )) as {
+    saved: boolean;
+    externalEngine: { effectiveBackend: string; readyForCover: boolean };
+  };
+  assert.equal(remoteSaved.saved, true);
+  assert.equal(remoteSaved.externalEngine.effectiveBackend, "external");
 
   const remoteState = await h.actions.state(REMOTE);
   assert.equal(remoteState.remote, true);
-  assert.equal(remoteState.externalEngine.displayUrl, undefined);
+  assert.equal(remoteState.externalEngine.displayUrl, "https://engine.example.com");
   assert.equal(remoteState.externalEngine.effectiveBackend, "external");
   assert.equal(remoteState.externalEngine.readyForCover, true);
   assert.equal(JSON.stringify(remoteState).includes("integration-secret-token"), false);
-  assert.equal(JSON.stringify(remoteState).includes("engine.example.com"), false);
 
   const tested = (await h.actions.action(
     "test-external-engine",
     {},
-    LOCAL,
+    REMOTE,
   )) as {
     externalEngine: { effectiveBackend: string; readyForCover: boolean };
   };

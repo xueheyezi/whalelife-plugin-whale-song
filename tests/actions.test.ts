@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  BUILTIN_DFY_METADATA,
   BUILTIN_DFY_VOICE_ID,
   builtinDfyVoice,
   type CoverRequest,
@@ -617,6 +618,96 @@ test("install-builtin-voice fails clearly when the host installer is unavailable
   await assert.rejects(
     actions.action("install-builtin-voice", {}, LOCAL),
     /内置大肥鱼音色安装服务尚未就绪/,
+  );
+});
+
+test("detect-external-voice detects mounted builtin voice from engine and persists externalMountId (even remote)", async () => {
+  const access = new MemoryConfigAccess();
+  const repo = new StateRepository(access);
+  const h = harness({ repo });
+  let calls = 0;
+  const mounted = {
+    id: "dfy",
+    name: "dfy",
+    model: {
+      filename: "yu01.pth",
+      sizeBytes: BUILTIN_DFY_METADATA.modelSizeBytes,
+      sha256: BUILTIN_DFY_METADATA.modelSha256,
+    },
+    index: {
+      filename: "yu01_added_IVF902_Flat_nprobe_4_yu01_v2.index",
+      sizeBytes: BUILTIN_DFY_METADATA.indexSizeBytes,
+      sha256: BUILTIN_DFY_METADATA.indexSha256,
+    },
+  };
+  const actions = new WhaleSongActions({
+    repo,
+    uploads: h.uploads,
+    queue: h.queue,
+    coordinator: h.coordinator,
+    externalEngine: {
+      async mountedVoices() {
+        calls += 1;
+        return [mounted];
+      },
+    } as any,
+    health: async () => ({
+      components: [],
+      onboardingComplete: true,
+      qq: { available: false, voiceApi: false, fileApi: false, detail: "offline" },
+    }),
+  });
+  const result = (await actions.action("detect-external-voice", {}, REMOTE)) as Record<string, any>;
+  assert.equal(calls, 1);
+  assert.equal(result.id, BUILTIN_DFY_VOICE_ID);
+  assert.equal(result.status, "ready");
+  assert.equal(result.externalMountId, "dfy");
+  for (const key of ["storageRoot", "modelPath", "indexPath", "previewPath"]) {
+    assert.equal(key in result, false);
+  }
+  const reloaded = new StateRepository(access);
+  const state = await reloaded.read();
+  const voice = state.voices.find((item) => item.id === BUILTIN_DFY_VOICE_ID)!;
+  assert.equal(voice.status, "ready");
+  assert.equal(voice.externalMountId, "dfy");
+  assert.equal(voice.storageRoot, undefined);
+  assert.equal(state.settings.defaultVoiceId, BUILTIN_DFY_VOICE_ID);
+
+  // Hash mismatch or missing adapter rejects clearly.
+  const mismatch = new WhaleSongActions({
+    repo: harness().repo,
+    uploads: h.uploads,
+    queue: h.queue,
+    coordinator: h.coordinator,
+    externalEngine: {
+      async mountedVoices() {
+        return [{ ...mounted, model: { ...mounted.model, sha256: "0".repeat(64) } }];
+      },
+    } as any,
+    health: async () => ({
+      components: [],
+      onboardingComplete: true,
+      qq: { available: false, voiceApi: false, fileApi: false, detail: "offline" },
+    }),
+  });
+  await assert.rejects(
+    mismatch.action("detect-external-voice", {}, LOCAL),
+    /未检测到大肥鱼声线/,
+  );
+  const without = new WhaleSongActions({
+    repo: harness().repo,
+    uploads: h.uploads,
+    queue: h.queue,
+    coordinator: h.coordinator,
+    health: async () => ({
+      components: [],
+      onboardingComplete: true,
+      qq: { available: false, voiceApi: false, fileApi: false, detail: "offline" },
+    }),
+  });
+  await assert.rejects(
+    without.action("detect-external-voice", {}, LOCAL),
+    /外部引擎服务尚未就绪/,
   );
 });
 

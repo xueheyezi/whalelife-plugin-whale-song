@@ -143,6 +143,19 @@ export interface ExternalTrainingJobStatus {
   errorCode?: string;
 }
 
+export interface ExternalMountedVoiceFile {
+  filename: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
+export interface ExternalMountedVoice {
+  id: string;
+  name?: string;
+  model: ExternalMountedVoiceFile;
+  index?: ExternalMountedVoiceFile;
+}
+
 export interface ExternalEngineActionAdapter {
   state(signal?: AbortSignal): Promise<ExternalEnginePublicState>;
   save(
@@ -151,4 +164,5 @@ export interface ExternalEngineActionAdapter {
   ): Promise<ExternalEnginePublicState>;
   test(signal?: AbortSignal): Promise<ExternalEnginePublicState>;
   clear(signal?: AbortSignal): Promise<ExternalEnginePublicState>;
+  mountedVoices?(signal?: AbortSignal): Promise<ExternalMountedVoice[]>;
 }

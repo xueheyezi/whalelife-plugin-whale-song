@@ -160,17 +160,40 @@ export function isLoopbackExternalAddress(address: string): boolean {
   return cleaned === "127.0.0.1" || cleaned === "::1";
 }
 
-function assertRemoteLiteralAllowed(hostname: string): void {
-  const family = isIP(hostname);
-  if (family && isBlockedExternalAddress(hostname)) {
-    throw new ExternalEngineError("address_blocked");
+/**
+ * Local patch (whale-song LAN build): private LAN / Docker-network addresses
+ * (RFC1918, CGNAT/Tailscale, IPv6 ULA/link-local). They are allowed over plain
+ * HTTP so a engine in another container or on the local network can be used;
+ * hostnames are checked after DNS resolution.
+ */
+export function isPrivateLanAddress(address: string): boolean {
+  const cleaned = stripBrackets(address).split("%")[0]!;
+  const v4 = parseIpv4(cleaned);
+  if (v4) {
+    const [a, b] = v4 as [number, number, number, number];
+    return (
+      a === 10 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    );
   }
+  const v6 = parseIpv6(cleaned);
+  if (v6) {
+    return ipv6InPrefix(v6, "fc00::", 7) || ipv6InPrefix(v6, "fe80::", 10);
+  }
+  return false;
+}
+
+export function isLanAllowedAddress(address: string): boolean {
+  return isLoopbackExternalAddress(address) || isPrivateLanAddress(address);
 }
 
 /**
- * Returns a canonical origin. Loopback engines are deliberately restricted to
- * plain HTTP and remote engines to HTTPS, preventing accidental credential
- * leakage and mixed-mode downgrade mistakes.
+ * Local patch (whale-song external-engine build): external engines are free-form
+ * address + port entries. Any http/https origin is accepted as long as it is a
+ * bare origin (no credentials, path, query or fragment); no loopback/private/
+ * public address restrictions are applied here or during DNS resolution.
  */
 export function validateExternalEngineUrl(raw: unknown): ValidatedExternalEngineUrl {
   if (
@@ -195,31 +218,21 @@ export function validateExternalEngineUrl(raw: unknown): ValidatedExternalEngine
   if (parsed.pathname !== "/" && parsed.pathname !== "") {
     throw new ExternalEngineError("url_invalid");
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ExternalEngineError("url_invalid");
+  }
   const hostname = normalizeHostname(parsed.hostname);
-  if (!hostname) throw new ExternalEngineError("url_invalid");
-  const localhost = hostname === "localhost";
-  const loopbackLiteral = isLoopbackExternalAddress(hostname);
-  if (hostname.endsWith(".localhost")) {
-    throw new ExternalEngineError("address_blocked");
+  if (!hostname || hostname.includes("%")) {
+    throw new ExternalEngineError("url_invalid");
   }
-  const loopback = localhost || loopbackLiteral;
-
-  let mode: ValidatedExternalEngineUrl["mode"];
-  if (loopback) {
-    if (parsed.protocol !== "http:") throw new ExternalEngineError("url_invalid");
-    mode = "local-docker";
-  } else {
-    if (parsed.protocol !== "https:") throw new ExternalEngineError("url_invalid");
-    assertRemoteLiteralAllowed(hostname);
-    mode = "remote-https";
-  }
-
-  const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+  const defaultPort = parsed.protocol === "https:" ? 443 : 80;
+  const port = parsed.port ? Number(parsed.port) : defaultPort;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new ExternalEngineError("url_invalid");
   }
+  const mode: ValidatedExternalEngineUrl["mode"] =
+    parsed.protocol === "https:" ? "remote-https" : "local-docker";
   const authorityHost = isIP(hostname) === 6 ? `[${hostname}]` : hostname;
-  const defaultPort = mode === "remote-https" ? 443 : 80;
   const authority = port === defaultPort ? authorityHost : `${authorityHost}:${port}`;
   const url = `${parsed.protocol}//${authority}`;
   return {
@@ -240,18 +253,6 @@ export async function resolveExternalEngineAddress(
 ): Promise<ResolvedAddress> {
   if (endpoint.isIpLiteral) {
     const literalFamily = isIP(endpoint.hostname);
-    if (endpoint.mode === "local-docker") {
-      if (!isLoopbackExternalAddress(endpoint.hostname)) {
-        throw new ExternalEngineError("address_blocked");
-      }
-      return {
-        address: endpoint.hostname,
-        family: literalFamily === 6 ? 6 : 4,
-      };
-    }
-    if (isBlockedExternalAddress(endpoint.hostname)) {
-      throw new ExternalEngineError("address_blocked");
-    }
     return {
       address: endpoint.hostname,
       family: literalFamily === 6 ? 6 : 4,
@@ -265,19 +266,6 @@ export async function resolveExternalEngineAddress(
     throw new ExternalEngineError("network");
   }
   if (!records.length) throw new ExternalEngineError("network");
-  if (endpoint.mode === "local-docker") {
-    if (
-      endpoint.hostname !== "localhost" ||
-      records.some((record) => !isLoopbackExternalAddress(record.address))
-    ) {
-      throw new ExternalEngineError("address_blocked");
-    }
-    const selected = [...records].sort((left, right) => left.family - right.family)[0]!;
-    return { address: selected.address, family: isIP(selected.address) === 6 ? 6 : 4 };
-  }
-  if (records.some((record) => isBlockedExternalAddress(record.address))) {
-    throw new ExternalEngineError("address_blocked");
-  }
   const selected = [...records].sort((left, right) => left.family - right.family)[0]!;
   return { address: selected.address, family: isIP(selected.address) === 6 ? 6 : 4 };
 }

@@ -75,6 +75,8 @@ export type VoiceChoice =
       modelSha256: string;
       indexPath?: string;
       indexSha256?: string;
+      /** 外部引擎宿主机挂载声线（/models/voices/<mountedVoiceId>/）时的标识；此时 modelPath/indexPath 不使用。 */
+      mountedVoiceId?: string;
       fingerprint: string;
     };
 

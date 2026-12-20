@@ -36,7 +36,7 @@ async function listen(
   return { server, origin: `http://127.0.0.1:${address.port}` };
 }
 
-test("safe transport sends bearer auth, never follows redirects, and blocks private DNS", async (t) => {
+test("safe transport sends bearer auth, never follows redirects, and resolves arbitrary engine hosts", async (t) => {
   const calls: Array<{ path: string; authorization: string | undefined }> = [];
   let redirectedTargetHits = 0;
   const { server, origin } = await listen((req, res) => {
@@ -98,22 +98,26 @@ test("safe transport sends bearer auth, never follows redirects, and blocks priv
   );
   assert.equal(redirectedTargetHits, 0);
 
-  const remote = new ExternalHttpTransport({
-    addressResolver: async () => [{ address: "10.0.0.8", family: 4 }],
+  // Local patch: external engines may use any address/port/hostname. DNS answers
+  // are no longer blocked, so a hostname mapped to loopback must reach the engine.
+  const mappedPort = new URL(origin).port;
+  const mappedTransport = new ExternalHttpTransport({
+    addressResolver: async () => [{ address: "127.0.0.1", family: 4 }],
   });
-  await assert.rejects(
-    remote.getJson(
-      {
-        version: 1,
-        id: "config-remote-1",
-        url: "https://engine.example.com",
-        token: "never-sent",
-      },
-      "/v1/health",
-    ),
-    (error: unknown) =>
-      error instanceof ExternalEngineError && error.code === "address_blocked",
+  const mapped = await mappedTransport.getJson(
+    {
+      version: 1,
+      id: "config-mapped-1",
+      url: `http://engine.example.com:${mappedPort}`,
+      token: "mapped-token",
+    },
+    "/v1/health",
   );
+  assert.equal(
+    (mapped.value as { protocol: string }).protocol,
+    "whale-song-engine/v1",
+  );
+  assert.equal(calls.at(-1)?.authorization, "Bearer mapped-token");
 });
 
 test("multipart cover submission streams named parts and releases uncertainty on response loss", async (t) => {
