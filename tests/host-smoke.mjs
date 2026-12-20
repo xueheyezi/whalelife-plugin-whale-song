@@ -208,12 +208,31 @@ export function apply(ctx) {
 async function seedReadyQQVoice(root) {
   // The real host smoke must not depend on the 158.7 MiB optional voice
   // assets or on ModelScope availability. Seed one schema-valid managed voice
-  // so QQ can queue a job; the worker still fails honestly because its files
-  // and audio tools are intentionally absent in this smoke fixture.
+  // and one matching local WAV so QQ can queue a job offline; the worker still
+  // fails honestly because the RVC/MSST tools are intentionally absent.
   const state = initialiseState("2026-12-20T01:02:03.000Z");
   const voicesRoot = join(root, "plugin-data", "workspace", "voices");
+  const songsRoot = join(root, "plugin-data", "workspace", "songs");
   const voiceId = "smoke-ready-voice";
   const directory = join(voicesRoot, voiceId);
+  const wavSamples = 16_000;
+  const wavDataBytes = wavSamples * 2;
+  const wav = Buffer.alloc(44 + wavDataBytes);
+  wav.write("RIFF", 0, "ascii");
+  wav.writeUInt32LE(36 + wavDataBytes, 4);
+  wav.write("WAVE", 8, "ascii");
+  wav.write("fmt ", 12, "ascii");
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(16_000, 24);
+  wav.writeUInt32LE(32_000, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write("data", 36, "ascii");
+  wav.writeUInt32LE(wavDataBytes, 40);
+  await mkdir(songsRoot, { recursive: true });
+  await writeFile(join(songsRoot, "夜航.wav"), wav);
   state.voices.push({
     id: voiceId,
     name: "宿主烟测音色",
