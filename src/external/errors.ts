@@ -7,6 +7,8 @@ export type ExternalEngineErrorCode =
   | "config_missing"
   | "config_invalid"
   | "config_busy"
+  | "upgrade_invalid"
+  | "upgrade_unverified"
   | "config_changed"
   | "url_invalid"
   | "address_blocked"
@@ -50,6 +52,8 @@ const DETAILS: Record<ExternalEngineErrorCode, string> = {
   config_missing: "尚未配置外部引擎。",
   config_invalid: "外部引擎配置损坏或无效；已停止使用外部引擎。",
   config_busy: "仍有未结束或待恢复的外部任务，暂时不能修改或清除外部引擎配置。",
+  upgrade_invalid: "只能将被阻止的旧 HTTP 地址迁移到同一主机的 HTTPS 服务，请刷新后重试。",
+  upgrade_unverified: "HTTPS 服务未能确认原有任务编号，已保留原配置。",
   config_changed: "任务排队后外部引擎配置已变化，已拒绝继续执行。",
   url_invalid: "外部引擎地址无效，请检查协议、主机和端口。",
   address_blocked: "外部引擎地址没有通过本机网络安全检查。",

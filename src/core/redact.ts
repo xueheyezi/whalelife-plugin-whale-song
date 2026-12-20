@@ -51,6 +51,7 @@ export function publicVoice(
 ): RedactedState["voices"][number] {
   const {
     storageRoot: _root,
+    externalMountConfigId: _configId,
     modelPath: _model,
     indexPath: _index,
     previewPath: _preview,
@@ -108,9 +109,8 @@ function sanitizeExternalEngine(
     !Number.isNaN(Date.parse(value.checkedAt))
       ? value.checkedAt
       : undefined;
-  // External engine address/port is shown (and editable) in remote sessions too;
-  // only the bearer token stays host-private and is never part of public state.
   const displayUrl =
+    !remote &&
     typeof value.displayUrl === "string" &&
     value.displayUrl.length <= 2048 &&
     !/[\u0000-\u001f\u007f]/.test(value.displayUrl)

@@ -3,6 +3,8 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 
+import type { StateRoot } from "../core/model.ts";
+
 export const EXTERNAL_ENGINE_PROTOCOL = "whale-song-engine/v1" as const;
 export const EXTERNAL_ENGINE_CONFIG_FILE = "external-engine.json" as const;
 
@@ -156,13 +158,24 @@ export interface ExternalMountedVoice {
   index?: ExternalMountedVoiceFile;
 }
 
+export interface HttpsUpgradeInput {
+  sourceUrl: string;
+  url: string;
+  token?: string;
+}
+
 export interface ExternalEngineActionAdapter {
+  upgradeToHttps?(input: HttpsUpgradeInput, signal?: AbortSignal): Promise<void>;
   state(signal?: AbortSignal): Promise<ExternalEnginePublicState>;
+  stateWithSnapshot?(signal?: AbortSignal): Promise<{ engine: ExternalEnginePublicState; state: StateRoot }>;
   save(
     input: { url: string; token?: string; clearToken?: boolean },
     signal?: AbortSignal,
   ): Promise<ExternalEnginePublicState>;
   test(signal?: AbortSignal): Promise<ExternalEnginePublicState>;
   clear(signal?: AbortSignal): Promise<ExternalEnginePublicState>;
-  mountedVoices?(signal?: AbortSignal): Promise<ExternalMountedVoice[]>;
+  withMountedVoices?<T>(
+    apply: (voices: ExternalMountedVoice[], configId: string) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T>;
 }

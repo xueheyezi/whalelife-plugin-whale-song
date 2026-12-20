@@ -362,6 +362,33 @@ test("built-in installer rolls back activation when saving state fails", async (
   assert.equal((await lstat(join(f.voices, ".whale-song-builtin-dfy-staging"))).isDirectory(), true);
 });
 
+test("local installation and loss of local files both preserve a verified engine mount", async (t) => {
+  const f = await fixture(t);
+  await f.repo.update((state) => {
+    const index = state.voices.findIndex(v => v.id === BUILTIN_DFY_VOICE_ID);
+    state.voices[index] = builtinDfyVoice(state.updatedAt, {
+      externalMountId: "dfy",
+      externalMountConfigId: "config-engine-a",
+    });
+  });
+  const installer = new BuiltinDfyVoiceInstaller({
+    repo: f.repo,
+    voicesRoot: () => f.voices,
+    fetchImpl: downloadFetch(f.assets, [f.model, f.index]),
+    freeBytes: async () => BigInt(1024 ** 3),
+    assets: f.assets,
+  });
+  const installed = await installer.install();
+  assert.equal(installed.externalMountId, "dfy");
+  assert.equal(installed.storageRoot, f.voices);
+  await rm(installed.modelPath!);
+  const reconciled = await installer.reconcile();
+  assert.equal(reconciled.externalMountId, "dfy");
+  assert.equal(reconciled.externalMountConfigId, "config-engine-a");
+  assert.equal(reconciled.storageRoot, undefined);
+  assert.equal(reconciled.status, "ready");
+});
+
 test("reconcile adopts a complete managed directory without network access", async (t) => {
   const f = await fixture(t);
   await new BuiltinDfyVoiceInstaller({

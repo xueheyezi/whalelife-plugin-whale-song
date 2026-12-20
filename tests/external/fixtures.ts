@@ -59,6 +59,7 @@ export class FakeExternalTransport implements ExternalEngineTransport {
   healthError: unknown;
   voicesValue: unknown = { voices: [] };
   voicesError: unknown;
+  voicesHook?: () => Promise<void>;
   statusResponses: Array<unknown | Error> = [];
   submitResponse: unknown = { id: REMOTE_JOB_ID };
   submitError: unknown;
@@ -72,7 +73,9 @@ export class FakeExternalTransport implements ExternalEngineTransport {
   wavHeaders: IncomingHttpHeaders = {};
   mp3Headers: IncomingHttpHeaders = {};
   deleteError: unknown;
+  getConfigs: ExternalEngineConfig[] = [];
   healthCalls = 0;
+  healthHook?: () => Promise<void>;
   postCalls: Array<{
     path: string;
     parts: MultipartPart[];
@@ -91,8 +94,10 @@ export class FakeExternalTransport implements ExternalEngineTransport {
     if (options.signal?.aborted) {
       throw new ExternalEngineError("request_cancelled");
     }
+    this.getConfigs.push({ ..._config });
     if (path === "/v1/health") {
       this.healthCalls += 1;
+      await this.healthHook?.();
       if (this.healthError !== undefined) throw this.healthError;
       return {
         statusCode: 200,
@@ -101,6 +106,7 @@ export class FakeExternalTransport implements ExternalEngineTransport {
       };
     }
     if (path === "/v1/voices") {
+      await this.voicesHook?.();
       if (this.voicesError !== undefined) throw this.voicesError;
       return {
         statusCode: 200,

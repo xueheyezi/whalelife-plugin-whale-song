@@ -36,7 +36,7 @@ async function listen(
   return { server, origin: `http://127.0.0.1:${address.port}` };
 }
 
-test("safe transport sends bearer auth, never follows redirects, and resolves arbitrary engine hosts", async (t) => {
+test("safe transport sends bearer auth, never follows redirects, and rechecks DNS before each connection", async (t) => {
   const calls: Array<{ path: string; authorization: string | undefined }> = [];
   let redirectedTargetHits = 0;
   const { server, origin } = await listen((req, res) => {
@@ -98,26 +98,20 @@ test("safe transport sends bearer auth, never follows redirects, and resolves ar
   );
   assert.equal(redirectedTargetHits, 0);
 
-  // Local patch: external engines may use any address/port/hostname. DNS answers
-  // are no longer blocked, so a hostname mapped to loopback must reach the engine.
-  const mappedPort = new URL(origin).port;
-  const mappedTransport = new ExternalHttpTransport({
-    addressResolver: async () => [{ address: "127.0.0.1", family: 4 }],
+  // The first answer is reachable. The second request must reject the entire
+  // mixed response before sending credentials, even when IPv4 is preferred.
+  let second = false;
+  const changingDns = new ExternalHttpTransport({
+    addressResolver: async () => second
+      ? [{ address: "127.0.0.1", family: 4 }, { address: "2606:4700:4700::1111", family: 6 }]
+      : [{ address: "127.0.0.1", family: 4 }],
   });
-  const mapped = await mappedTransport.getJson(
-    {
-      version: 1,
-      id: "config-mapped-1",
-      url: `http://engine.example.com:${mappedPort}`,
-      token: "mapped-token",
-    },
-    "/v1/health",
-  );
-  assert.equal(
-    (mapped.value as { protocol: string }).protocol,
-    "whale-song-engine/v1",
-  );
-  assert.equal(calls.at(-1)?.authorization, "Bearer mapped-token");
+  const local = { ...config, url: `http://localhost:${new URL(origin).port}` };
+  await changingDns.getJson(local, "/v1/health");
+  second = true;
+  const before = calls.length;
+  await assert.rejects(changingDns.getJson(local, "/v1/health"), { code: "address_blocked" });
+  assert.equal(calls.length, before);
 });
 
 test("multipart cover submission streams named parts and releases uncertainty on response loss", async (t) => {

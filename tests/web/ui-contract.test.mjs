@@ -421,7 +421,7 @@ test("engine choice groups local engine in one card and external engine accepts 
   assert.match(js, /const effectiveBackend = item\.effectiveBackend === "external" \|\| item\.effectiveBackend === "local"/);
   assert.match(js, /const readyForCover = typeof item\.readyForCover === "boolean"[\s\S]*: false;/);
   assert.match(js, /const externalEngineRaw = value\.externalEngine \?\? config\.externalEngine/);
-  assert.match(js, /const externalEngine = normalizeExternalEngine\(externalEngineRaw, false\)/);
+  assert.match(js, /const externalEngine = normalizeExternalEngine\(externalEngineRaw, remote\)/);
   assert.match(js, /externalEngine\.readyForCover = externalEngine\.effectiveBackend === "external"[\s\S]*: Boolean\(onboardingInstalled\)/);
   assert.match(js, /training: capabilitiesTraining/);
   assert.match(js, /training: capabilitiesTraining[\s\S]*harmony: Boolean\(capabilities\.harmony\)/);
@@ -437,7 +437,7 @@ test("engine choice groups local engine in one card and external engine accepts 
   assert.match(js, /引擎二选一/);
   assert.match(js, /renderLocalEnginePanel\(\)[\s\S]*renderExternalEnginePanel\(\)/);
 
-  // External engine card: free protocol + host + port inputs (and token), editable in remote sessions too.
+  // External engine card: free protocol + host + port inputs (and token), editable only on the host.
   assert.match(js, /class="first-drawer engine-panel external-engine-panel" data-external-engine-panel/);
   assert.match(js, /<b>外部引擎<\/b>/);
   assert.match(js, /data-external-engine-capability="cover"[\s\S]*外部翻唱可用[\s\S]*外部翻唱未就绪[\s\S]*外部翻唱未启用/);
@@ -447,7 +447,7 @@ test("engine choice groups local engine in one card and external engine accepts 
   assert.match(js, /id="externalEngineHost"[^>]*name="host"/);
   assert.match(js, /id="externalEnginePort"[^>]*name="port"[^>]*min="1" max="65535"/);
   assert.match(js, /function splitExternalEngineUrl\(value\)/);
-  assert.match(js, /function externalEngineDraftUrl\(draft\)/);
+  assert.match(js, /function parseExternalEngineDraft\(draft\)/);
   assert.match(js, /function externalEngineFormDraft\(engine\)/);
   assert.match(js, /function externalEngineFormDraftFromInputs\(\)/);
   assert.match(js, /ui\.externalEngineDraft = draft/);
@@ -463,10 +463,7 @@ test("engine choice groups local engine in one card and external engine accepts 
   assert.match(js, /data-external-engine-docker-help[\s\S]*docker pull youning86\/whale-song-engine:cuda12/);
   assert.match(js, /\/models\/msst\/MelBandRoformer_kim\.ckpt[\s\S]*\/models\/rvc\/hubert_base\/[\s\S]*\/models\/voices\/dfy\/yu01\.pth/);
   assert.match(js, /modelscope\.cn\/models\/seed200\/MYSIR_DFY_YU1[\s\S]*KimberleyJSN\/melbandroformer[\s\S]*lj1995\/VoiceConversionWebUI/);
-  assert.doesNotMatch(js, /const host = !state\.remote/);
-  assert.doesNotMatch(js, /只能在 WhaleLife 主机本地页面配置外部引擎/);
-  assert.doesNotMatch(js, /只能在 WhaleLife 主机本地页面重新检测外部引擎/);
-  assert.doesNotMatch(js, /只能在 WhaleLife 主机本地页面停用外部引擎/);
+  assert.match(js, /data-external-engine-remote-note/);
 
   // Exactly one engine is active: external configuration selects external; clearing selects local.
   assert.match(js, /localEngineOpen: null/);
@@ -475,7 +472,6 @@ test("engine choice groups local engine in one card and external engine accepts 
   assert.match(js, /ui\.externalEngineOpen = false;\s*ui\.localEngineOpen = true;/);
   assert.match(js, /localEnginePanel\.open && externalEnginePanel[\s\S]*externalEnginePanel\.open = false/);
   assert.match(js, /externalEnginePanel\.open && localEnginePanel[\s\S]*localEnginePanel\.open = false/);
-  assert.match(js, /localEnginePanel\?\.querySelector\(":scope > summary"\)\?\.addEventListener\("click"[\s\S]*coverBackendMeta\(viewState\)\.external[\s\S]*event\.preventDefault\(\)[\s\S]*clearExternalEngine\(\)/);
   assert.match(js, /ui\.externalEngineDraft = viewState\.externalEngine\.status === "ready" \? null : draft;/);
   assert.match(js, /function newClientId\(\)/);
   assert.match(js, /typeof globalThis\.crypto\.randomUUID === "function"/);

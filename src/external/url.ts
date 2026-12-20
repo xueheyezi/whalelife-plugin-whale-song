@@ -160,12 +160,7 @@ export function isLoopbackExternalAddress(address: string): boolean {
   return cleaned === "127.0.0.1" || cleaned === "::1";
 }
 
-/**
- * Local patch (whale-song LAN build): private LAN / Docker-network addresses
- * (RFC1918, CGNAT/Tailscale, IPv6 ULA/link-local). They are allowed over plain
- * HTTP so a engine in another container or on the local network can be used;
- * hostnames are checked after DNS resolution.
- */
+// Only RFC 1918 and IPv6 ULA networks qualify for private LAN access.
 export function isPrivateLanAddress(address: string): boolean {
   const cleaned = stripBrackets(address).split("%")[0]!;
   const v4 = parseIpv4(cleaned);
@@ -174,13 +169,12 @@ export function isPrivateLanAddress(address: string): boolean {
     return (
       a === 10 ||
       (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127)
+      (a === 192 && b === 168)
     );
   }
   const v6 = parseIpv6(cleaned);
   if (v6) {
-    return ipv6InPrefix(v6, "fc00::", 7) || ipv6InPrefix(v6, "fe80::", 10);
+    return ipv6InPrefix(v6, "fc00::", 7);
   }
   return false;
 }
@@ -189,13 +183,25 @@ export function isLanAllowedAddress(address: string): boolean {
   return isLoopbackExternalAddress(address) || isPrivateLanAddress(address);
 }
 
-/**
- * Local patch (whale-song external-engine build): external engines are free-form
- * address + port entries. Any http/https origin is accepted as long as it is a
- * bare origin (no credentials, path, query or fragment); no loopback/private/
- * public address restrictions are applied here or during DNS resolution.
- */
-export function validateExternalEngineUrl(raw: unknown): ValidatedExternalEngineUrl {
+function assertEngineAddress(protocol: string, hostname: string, address: string): void {
+  const literal = isIP(hostname) !== 0;
+  let allowed: boolean;
+  if (protocol === "http:") {
+    // A named Docker service may resolve to a LAN address, never to the host itself.
+    allowed = literal ? isLanAllowedAddress(address)
+      : hostname === "localhost" ? isLoopbackExternalAddress(address)
+      : isPrivateLanAddress(address);
+  } else {
+    // Allow an explicitly entered LAN IP with TLS, but never let a remote
+    // HTTPS name silently resolve to a private destination.
+    allowed = !isBlockedExternalAddress(address) || (literal && isPrivateLanAddress(address));
+  }
+  if (!isIP(address) || !allowed) throw new ExternalEngineError("address_blocked");
+}
+
+// Parsing is also used to identify a legacy origin for migration. Never connect
+// using this result without applying validateExternalEngineUrl first.
+export function parseExternalEngineOrigin(raw: unknown): ValidatedExternalEngineUrl {
   if (
     typeof raw !== "string" ||
     !raw ||
@@ -225,6 +231,9 @@ export function validateExternalEngineUrl(raw: unknown): ValidatedExternalEngine
   if (!hostname || hostname.includes("%")) {
     throw new ExternalEngineError("url_invalid");
   }
+  if (hostname.endsWith(".localhost") || (hostname === "localhost" && parsed.protocol !== "http:")) {
+    throw new ExternalEngineError("address_blocked");
+  }
   const defaultPort = parsed.protocol === "https:" ? 443 : 80;
   const port = parsed.port ? Number(parsed.port) : defaultPort;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -247,11 +256,18 @@ export function validateExternalEngineUrl(raw: unknown): ValidatedExternalEngine
   };
 }
 
+export function validateExternalEngineUrl(raw: unknown): ValidatedExternalEngineUrl {
+  const endpoint = parseExternalEngineOrigin(raw);
+  if (endpoint.isIpLiteral) assertEngineAddress(endpoint.protocol, endpoint.hostname, endpoint.hostname);
+  return endpoint;
+}
+
 export async function resolveExternalEngineAddress(
   endpoint: ValidatedExternalEngineUrl,
   resolver: AddressLookup = DEFAULT_LOOKUP,
 ): Promise<ResolvedAddress> {
   if (endpoint.isIpLiteral) {
+    assertEngineAddress(endpoint.protocol, endpoint.hostname, endpoint.hostname);
     const literalFamily = isIP(endpoint.hostname);
     return {
       address: endpoint.hostname,
@@ -266,6 +282,9 @@ export async function resolveExternalEngineAddress(
     throw new ExternalEngineError("network");
   }
   if (!records.length) throw new ExternalEngineError("network");
+  for (const record of records) {
+    assertEngineAddress(endpoint.protocol, endpoint.hostname, record.address);
+  }
   const selected = [...records].sort((left, right) => left.family - right.family)[0]!;
   return { address: selected.address, family: isIP(selected.address) === 6 ? 6 : 4 };
 }

@@ -9,8 +9,9 @@ import {
   EXTERNAL_ENGINE_CONFIG_FILE,
   type ExternalEngineConfig,
   type ValidatedExternalEngineUrl,
+  type HttpsUpgradeInput,
 } from "./types.ts";
-import { validateExternalEngineUrl } from "./url.ts";
+import { isLanAllowedAddress, parseExternalEngineOrigin, validateExternalEngineUrl } from "./url.ts";
 
 type StoredExternalEngineConfig = {
   version: 1;
@@ -52,7 +53,7 @@ function validateConfigId(value: unknown, endpoint: ValidatedExternalEngineUrl):
   return value;
 }
 
-function parseStored(raw: unknown): ExternalEngineConfig | null {
+function parseStored(raw: unknown, inspectOnly = false): ExternalEngineConfig | null {
   if (!isObject(raw)) {
     throw new ExternalEngineError("config_invalid");
   }
@@ -69,7 +70,7 @@ function parseStored(raw: unknown): ExternalEngineConfig | null {
   if (!("token" in raw)) throw new ExternalEngineError("config_invalid");
   let endpoint: ValidatedExternalEngineUrl;
   try {
-    endpoint = validateExternalEngineUrl(raw.url);
+    endpoint = inspectOnly ? parseExternalEngineOrigin(raw.url) : validateExternalEngineUrl(raw.url);
   } catch {
     throw new ExternalEngineError("config_invalid");
   }
@@ -101,15 +102,49 @@ export class ExternalEngineConfigRepository {
     this.#file = file;
   }
 
+  async #readStored(inspectOnly = false): Promise<ExternalEngineConfig | null> {
+    let raw: unknown;
+    try {
+      raw = await this.#access.read<unknown>(this.#file);
+    } catch {
+      throw new ExternalEngineError("config_invalid");
+    }
+    return parseStored(raw, inspectOnly);
+  }
+
   async read(): Promise<ExternalEngineConfig | null> {
+    return this.#serial(() => this.#readStored());
+  }
+
+  // Includes canonical legacy HTTP origins. The inspection path validates
+  // the current address policy before it makes any request.
+  async readForInspection(): Promise<ExternalEngineConfig | null> {
+    return this.#serial(() => this.#readStored(true));
+  }
+
+  async upgradeToHttps(
+    input: HttpsUpgradeInput,
+    verify: (candidate: ExternalEngineConfig) => Promise<void>,
+  ): Promise<void> {
     return this.#serial(async () => {
-      let raw: unknown;
+      const previous = await this.#readStored(true);
+      if (!previous || previous.url !== input.sourceUrl) throw new ExternalEngineError("upgrade_invalid");
+      const old = parseExternalEngineOrigin(previous.url);
+      const target = validateExternalEngineUrl(input.url);
+      if (
+        old.protocol !== "http:" || target.protocol !== "https:" ||
+        old.hostname !== target.hostname || isLanAllowedAddress(old.hostname)
+      ) {
+        throw new ExternalEngineError("upgrade_invalid");
+      }
+      // Keep the job binding, never forward a stored token to a different port.
+      const candidate = { ...previous, url: target.url, token: validateToken(input.token) };
+      await verify(candidate);
       try {
-        raw = await this.#access.read<unknown>(this.#file);
+        await this.#access.save(this.#file, candidate);
       } catch {
         throw new ExternalEngineError("config_invalid");
       }
-      return parseStored(raw);
     });
   }
 

@@ -646,9 +646,9 @@ test("detect-external-voice detects mounted builtin voice from engine and persis
     queue: h.queue,
     coordinator: h.coordinator,
     externalEngine: {
-      async mountedVoices() {
+      async withMountedVoices(apply: (voices: typeof mounted[], id: string) => Promise<unknown>) {
         calls += 1;
-        return [mounted];
+        return apply([mounted], "config-voice-1");
       },
     } as any,
     health: async () => ({
@@ -662,6 +662,7 @@ test("detect-external-voice detects mounted builtin voice from engine and persis
   assert.equal(result.id, BUILTIN_DFY_VOICE_ID);
   assert.equal(result.status, "ready");
   assert.equal(result.externalMountId, "dfy");
+  assert.equal("externalMountConfigId" in result, false);
   for (const key of ["storageRoot", "modelPath", "indexPath", "previewPath"]) {
     assert.equal(key in result, false);
   }
@@ -670,6 +671,7 @@ test("detect-external-voice detects mounted builtin voice from engine and persis
   const voice = state.voices.find((item) => item.id === BUILTIN_DFY_VOICE_ID)!;
   assert.equal(voice.status, "ready");
   assert.equal(voice.externalMountId, "dfy");
+  assert.equal(voice.externalMountConfigId, "config-voice-1");
   assert.equal(voice.storageRoot, undefined);
   assert.equal(state.settings.defaultVoiceId, BUILTIN_DFY_VOICE_ID);
 
@@ -680,8 +682,8 @@ test("detect-external-voice detects mounted builtin voice from engine and persis
     queue: h.queue,
     coordinator: h.coordinator,
     externalEngine: {
-      async mountedVoices() {
-        return [{ ...mounted, model: { ...mounted.model, sha256: "0".repeat(64) } }];
+      async withMountedVoices(apply: (voices: typeof mounted[], id: string) => Promise<unknown>) {
+        return apply([{ ...mounted, model: { ...mounted.model, sha256: "0".repeat(64) } }], "config-voice-1");
       },
     } as any,
     health: async () => ({

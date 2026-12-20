@@ -442,8 +442,8 @@ test("public engine state carries local and external training readiness without 
   assert.equal(remote.externalEngine.capabilities.training, true);
   assert.equal(remote.externalEngine.readyForTraining, true);
   assert.equal(remote.externalEngine.trainingBackend, "external");
-  assert.equal(remote.externalEngine.displayUrl, "https://private-engine.example.com");
-  assert.equal(JSON.stringify(remote).includes("private-engine.example.com"), true);
+  assert.equal(remote.externalEngine.displayUrl, undefined);
+  assert.equal(JSON.stringify(remote).includes("private-engine.example.com"), false);
   assert.equal(JSON.stringify(remote).includes("never-leak-this-token"), false);
 
   const local = redactedState(state, {

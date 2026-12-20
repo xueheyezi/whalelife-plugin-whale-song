@@ -306,6 +306,10 @@ test("external cover with an engine-mounted builtin voice omits model/index uplo
     }),
     progress(),
   );
+  await f.repo.reload();
+  const saved = (await f.repo.read()).jobs.find((job) => job.id === "job-00000001");
+  assert.deepEqual(saved?.execution?.submittedVoice, { name: "大肥鱼", fingerprint: "e".repeat(64) });
+  assert.equal(saved?.execution?.submittedClipStartSec, 0);
   assert.equal(f.transport.postCalls.length, 1);
   const post = f.transport.postCalls[0]!;
   assert.deepEqual(

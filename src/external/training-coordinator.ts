@@ -589,6 +589,13 @@ export class ExternalTrainingCoordinator {
     };
   }
 
+  migrationJobs(): Array<{ configId: string; externalJobId?: string }> {
+    if (!this.#loaded) throw new ExternalEngineError("config_busy");
+    return [...this.#jobs.values()]
+      .filter((job) => this.#jobBusy(job))
+      .map(({ configId, externalJobId }) => ({ configId, externalJobId }));
+  }
+
   async activity(): Promise<{
     busy: boolean;
     unknownSubmission: boolean;

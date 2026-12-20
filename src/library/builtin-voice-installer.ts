@@ -268,15 +268,10 @@ export class BuiltinDfyVoiceInstaller {
     const adopted =
       configuredTarget && (await this.#verifyManagedDirectory(configuredTarget));
     if (adopted && configured) return this.#persistInstalled(configured, false);
-    // 外部引擎宿主机挂载的内置声线不落本机文件，保留检测结果。
-    if (
-      current.status === "ready" &&
-      typeof current.externalMountId === "string" &&
-      /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(current.externalMountId)
-    ) {
-      return current;
+    // Losing local files must not invalidate a separately verified engine mount.
+    if (current.storageRoot || (current.status === "ready" && !current.externalMountId)) {
+      return this.#persistMissing();
     }
-    if (current.status === "ready") return this.#persistMissing();
     return current;
   }
 
@@ -655,6 +650,8 @@ export class BuiltinDfyVoiceInstaller {
         const now = this.#now().toISOString();
         const installed = builtinDfyVoice(current.createdAt, {
           storageRoot: savedRoot,
+          externalMountId: current.externalMountId,
+          externalMountConfigId: current.externalMountConfigId,
         });
         installed.updatedAt = now;
         replaceBuiltinRecord(state, installed);
@@ -675,7 +672,10 @@ export class BuiltinDfyVoiceInstaller {
     try {
       return await this.#repo.update((state) => {
         const current = builtinRecord(state);
-        const missing = builtinDfyVoice(current.createdAt);
+        const missing = builtinDfyVoice(current.createdAt, {
+          externalMountId: current.externalMountId,
+          externalMountConfigId: current.externalMountConfigId,
+        });
         missing.updatedAt = this.#now().toISOString();
         replaceBuiltinRecord(state, missing);
         return missing;
