@@ -192,7 +192,7 @@ test("settings reject relative paths and invalid default voices", async () => {
   assert.equal(next.siteUrl, "https://music.example.com/search");
 });
 
-test("selected host directories are validated and redacted from API state", async () => {
+test("selected host directories are validated locally and redacted remotely", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "whale-song-dir-"));
   const selected = await ensureWritableDirectory(path.join(root, "songs"));
   const state = initialiseState("2026-12-18T00:00:00.000Z");
@@ -206,6 +206,8 @@ test("selected host directories are validated and redacted from API state", asyn
     configured: true,
     displayName: "songs",
   });
+  assert.equal(redacted.paths.downloads, selected.path);
+  assert.equal(JSON.stringify(redacted.config).includes(root), false);
   assert.equal(
     redacted.voices.some(
       (voice) =>
@@ -214,7 +216,6 @@ test("selected host directories are validated and redacted from API state", asyn
     ),
     false,
   );
-  assert.equal(JSON.stringify(redacted).includes(root), false);
   const remote = redactedState(
     {
       ...state,
