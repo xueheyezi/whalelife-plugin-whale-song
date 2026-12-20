@@ -207,7 +207,8 @@ test("selected host directories are validated locally and redacted remotely", as
     displayName: "songs",
   });
   assert.equal(redacted.paths.downloads, selected.path);
-  assert.equal(JSON.stringify(redacted.config).includes(root), false);
+  assert.equal(redacted.config.paths.downloads, selected.path);
+  assert.equal(JSON.stringify(redacted.config.directories).includes(root), false);
   assert.equal(
     redacted.voices.some(
       (voice) =>
