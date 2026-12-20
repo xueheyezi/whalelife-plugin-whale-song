@@ -460,6 +460,9 @@ test("engine choice groups local engine in one card and external engine accepts 
   assert.match(js, /runAction\("test-external-engine", \{\}\)/);
   assert.match(js, /runAction\("clear-external-engine", \{\}\)/);
   assert.match(js, /data-external-engine-form[\s\S]*data-external-engine-save[\s\S]*data-external-engine-test[\s\S]*data-external-engine-clear/);
+  assert.match(js, /data-external-engine-docker-help[\s\S]*docker pull youning86\/whale-song-engine:cuda12/);
+  assert.match(js, /\/models\/msst\/MelBandRoformer_kim\.ckpt[\s\S]*\/models\/rvc\/hubert_base\/[\s\S]*\/models\/voices\/dfy\/yu01\.pth/);
+  assert.match(js, /modelscope\.cn\/models\/seed200\/MYSIR_DFY_YU1[\s\S]*KimberleyJSN\/melbandroformer[\s\S]*lj1995\/VoiceConversionWebUI/);
   assert.doesNotMatch(js, /const host = !state\.remote/);
   assert.doesNotMatch(js, /只能在 WhaleLife 主机本地页面配置外部引擎/);
   assert.doesNotMatch(js, /只能在 WhaleLife 主机本地页面重新检测外部引擎/);

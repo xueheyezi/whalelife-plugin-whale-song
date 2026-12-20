@@ -108,7 +108,7 @@ Docker 或用户自己的远程 HTTPS 歌声引擎。主人也可以在插件页
 >   - 索引：[yu01_added_IVF902_Flat_nprobe_4_yu01_v2.index](https://modelscope.cn/models/seed200/MYSIR_DFY_YU1/resolve/d2315a3b91719c0b6086b974ca440c25db258bc0/yu01_added_IVF902_Flat_nprobe_4_yu01_v2.index)（111,206,619 字节）
 > - **MSST 人声分离权重**：[KimberleyJSN/melbandroformer · MelBandRoformer.ckpt](https://huggingface.co/KimberleyJSN/melbandroformer/resolve/main/MelBandRoformer.ckpt)（放到 `msst/MelBandRoformer_kim.ckpt`）
 > - **RVC 基础权重（预训练 / HuBERT / RMVPE）**：[lj1995/VoiceConversionWebUI](https://huggingface.co/lj1995/VoiceConversionWebUI/tree/main)（取 `pretrained_v2/f0G40k.pth`、`f0D40k.pth`、`hubert_base/`、`rmvpe.pt`）
-> - 自定义声线可放在 `models/voices/<id>/`（一个 `.pth` + 可选 `.index`）；大肥鱼请按固定文件名放到 `models/voices/dfy/yu01.pth` 与同名 index。
+> - 自定义声线：外部引擎模式下插件任务会自行上传所选 RVC 模型/索引；也可手动放到 `models/voices/<id>/`（一个 `.pth` + 可选 `.index`）；目前插件固定自动识别的是内置大肥鱼声线。
 
 部署时直接从 Docker Hub 拉取镜像即可：
 
@@ -124,6 +124,81 @@ docker run -d --name whale-song-engine \
   -v /宿主机/engine-data:/data \
   youning86/whale-song-engine:cuda12
 ```
+
+### 下载并挂载模型权重与声线
+
+镜像只含运行环境，**模型权重与声线需要单独下载**。先在宿主机准备目录（Linux/macOS 示例，Windows 把路径换成盘符目录即可）：
+
+```bash
+mkdir -p whale-song-models/{msst,rvc/pretrained_v2,rvc/hubert_base,rvc/rmvpe,voices/dfy}
+mkdir -p whale-song-data
+```
+
+目录结构必须为：
+
+```text
+whale-song-models/                     # 挂载到容器 /models（只读）
+├── msst/
+│   └── MelBandRoformer_kim.ckpt       # 913,106,900 字节
+├── rvc/
+│   ├── pretrained_v2/
+│   │   ├── f0G40k.pth                 # 73,106,273 字节
+│   │   └── f0D40k.pth                 # 142,875,703 字节
+│   ├── hubert_base/
+│   │   ├── config.json
+│   │   ├── preprocessor_config.json
+│   │   └── pytorch_model.bin          # 189,206,711 字节
+│   └── rmvpe/
+│       └── rmvpe.pt                   # 181,184,272 字节
+└── voices/
+    └── dfy/                           # 内置大肥鱼（插件自动识别）
+        ├── yu01.pth                   # 55,193,472 字节
+        └── yu01_added_IVF902_Flat_nprobe_4_yu01_v2.index  # 111,206,619 字节
+whale-song-data/                       # 挂载到容器 /data（可写）
+```
+
+下载命令（`curl -L` 会跟随重定向；也可用浏览器打开链接另存并改成上述文件名）：
+
+```bash
+# 大肥鱼声线（ModelScope）
+curl -L -o whale-song-models/voices/dfy/yu01.pth \
+  "https://modelscope.cn/models/seed200/MYSIR_DFY_YU1/resolve/d2315a3b91719c0b6086b974ca440c25db258bc0/yu01.pth"
+curl -L -o whale-song-models/voices/dfy/yu01_added_IVF902_Flat_nprobe_4_yu01_v2.index \
+  "https://modelscope.cn/models/seed200/MYSIR_DFY_YU1/resolve/d2315a3b91719c0b6086b974ca440c25db258bc0/yu01_added_IVF902_Flat_nprobe_4_yu01_v2.index"
+# MSST 人声分离（Hugging Face）
+curl -L -o whale-song-models/msst/MelBandRoformer_kim.ckpt \
+  "https://huggingface.co/KimberleyJSN/melbandroformer/resolve/main/MelBandRoformer.ckpt"
+# RVC 基础权重（Hugging Face）
+curl -L -o whale-song-models/rvc/pretrained_v2/f0G40k.pth \
+  "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/pretrained_v2/f0G40k.pth"
+curl -L -o whale-song-models/rvc/pretrained_v2/f0D40k.pth \
+  "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/pretrained_v2/f0D40k.pth"
+for f in config.json preprocessor_config.json pytorch_model.bin; do
+  curl -L -o "whale-song-models/rvc/hubert_base/$f" \
+    "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/hubert_base/$f"
+done
+curl -L -o whale-song-models/rvc/rmvpe/rmvpe.pt \
+  "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/rmvpe.pt"
+```
+
+固定 SHA-256（可用 `sha256sum` 核对）：
+
+- `yu01.pth`：`736cf9b393e3bd98e1829d443debc678a23c527e18c87104964917e7d790b391`
+- index：`be36478d2e4e6f821f5e72aa4baa4d09faae2378b7dfcebf52b90f87407bf9e6`
+- `MelBandRoformer_kim.ckpt`：`87201f4d31afb5bc79993230fc49446918425574db48c01c405e44f365c7559e`
+
+挂载到容器（`-v` 左边是刚才的宿主机目录）：
+
+```bash
+docker run -d --name whale-song-engine --restart unless-stopped \
+  --gpus all --shm-size 2g \
+  -p 9880:9880 -p 127.0.0.1:9881:9881 \
+  -v "$(pwd)/whale-song-models:/models:ro" \
+  -v "$(pwd)/whale-song-data:/data" \
+  youning86/whale-song-engine:cuda12
+```
+
+注意 `-v` 挂载源必须是包含 `msst/`、`rvc/`、`voices/` 的那一层目录，不能只挂 `/models/msst`。Windows Docker Desktop 可写成 `-v <盘符>:/whale-song/models:/models:ro -v <盘符>:/whale-song/data:/data`。启动后可在插件里点「保存并启用」，再到首次准备页大肥鱼卡片点「检测声线」。
 
 - **模型目录 `/models`（只读）**：
   - `msst/`：人声分离权重（如 `MelBandRoformer_kim.ckpt`）
