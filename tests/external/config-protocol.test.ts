@@ -1,0 +1,303 @@
+/*! Copyright (c) 2026 Whale Song contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+import assert from "node:assert/strict";
+import test from "node:test";
+import { MemoryConfigAccess, StateRepository } from "../../src/core/store.ts";
+import { ExternalEngineError } from "../../src/external/errors.ts";
+import {
+  artifactFromResponseHeaders,
+  parseExternalHealth,
+  parseExternalJobId,
+  parseExternalJobStatus,
+} from "../../src/external/protocol.ts";
+import { ExternalEngineConfigRepository } from "../../src/external/repository.ts";
+import { EXTERNAL_ENGINE_PROTOCOL } from "../../src/external/types.ts";
+import {
+  isBlockedExternalAddress,
+  isLoopbackExternalAddress,
+  resolveExternalEngineAddress,
+  validateExternalEngineUrl,
+} from "../../src/external/url.ts";
+
+test("external URLs allow only loopback HTTP or public HTTPS origins", () => {
+  assert.equal(validateExternalEngineUrl("http://127.0.0.1:8787/").mode, "local-docker");
+  assert.equal(validateExternalEngineUrl("http://localhost:8787").url, "http://localhost:8787");
+  assert.equal(validateExternalEngineUrl("http://[::1]:8787/").mode, "local-docker");
+  assert.equal(
+    validateExternalEngineUrl("https://engine.example.com/").mode,
+    "remote-https",
+  );
+
+  for (const value of [
+    "http://engine.example.com",
+    "https://127.0.0.1",
+    "https://localhost",
+    "http://user:pass@localhost:8787",
+    "http://localhost:8787/?token=secret",
+    "http://localhost:8787/#fragment",
+    "http://localhost:8787/api",
+    "file:///tmp/socket",
+    "https://10.0.0.1",
+    "https://172.16.0.1",
+    "https://169.254.1.1",
+    "https://[::1]",
+    "https://[::127.0.0.1]",
+    "https://[fc00::1]",
+    "https://[fe80::1]",
+    "https://[::ffff:127.0.0.1]",
+    "https://foo.localhost",
+  ]) {
+    assert.throws(
+      () => validateExternalEngineUrl(value),
+      (error: unknown) => error instanceof ExternalEngineError,
+      value,
+    );
+  }
+});
+
+test("DNS validation rejects private, loopback, link-local, ULA and mapped answers", async () => {
+  for (const address of [
+    "127.0.0.1",
+    "10.0.0.3",
+    "172.31.4.2",
+    "192.168.1.5",
+    "169.254.10.7",
+    "100.64.0.1",
+    "::1",
+    "::127.0.0.1",
+    "::7f00:1",
+    "fe80::1",
+    "fc00::1",
+    "fd12::1",
+    "::ffff:127.0.0.1",
+    "::ffff:10.0.0.1",
+    "2001:db8::1",
+  ]) {
+    assert.equal(isBlockedExternalAddress(address), true, address);
+  }
+  assert.equal(isLoopbackExternalAddress("127.0.0.1"), true);
+  assert.equal(isLoopbackExternalAddress("::1"), true);
+  assert.equal(isBlockedExternalAddress("93.184.216.34"), false);
+  assert.equal(isBlockedExternalAddress("2606:4700:4700::1111"), false);
+
+  const remote = validateExternalEngineUrl("https://engine.example.com");
+  await assert.rejects(
+    resolveExternalEngineAddress(remote, async () => [
+      { address: "10.0.0.2", family: 4 },
+    ]),
+    (error: unknown) =>
+      error instanceof ExternalEngineError && error.code === "address_blocked",
+  );
+  await assert.rejects(
+    resolveExternalEngineAddress(remote, async () => [
+      { address: "93.184.216.34", family: 4 },
+      { address: "fd00::1", family: 6 },
+    ]),
+    (error: unknown) =>
+      error instanceof ExternalEngineError && error.code === "address_blocked",
+  );
+  const local = validateExternalEngineUrl("http://localhost:8787");
+  await assert.rejects(
+    resolveExternalEngineAddress(local, async () => [
+      { address: "93.184.216.34", family: 4 },
+    ]),
+    (error: unknown) =>
+      error instanceof ExternalEngineError && error.code === "address_blocked",
+  );
+  const selected = await resolveExternalEngineAddress(local, async () => [
+    { address: "::1", family: 6 },
+    { address: "127.0.0.1", family: 4 },
+  ]);
+  assert.deepEqual(selected, { address: "127.0.0.1", family: 4 });
+});
+
+test("external config is isolated, preserves or clears tokens by URL change, and fails closed", async () => {
+  const access = new MemoryConfigAccess();
+  const configs = new ExternalEngineConfigRepository(access);
+  const stateRepo = new StateRepository(access);
+  await stateRepo.read();
+
+  const first = await configs.save({
+    url: "http://localhost:8787/",
+    token: "secret-token-value",
+  });
+  assert.equal(first.url, "http://localhost:8787");
+  assert.equal(first.token, "secret-token-value");
+  assert.deepEqual(await access.read("state.json"), await stateRepo.read());
+  assert.equal(
+    JSON.stringify(await access.read("state.json")).includes("secret-token-value"),
+    false,
+  );
+  assert.equal(
+    (await access.read<{ token: string }>("external-engine.json")).token,
+    "secret-token-value",
+  );
+
+  const preserved = await configs.save({ url: "http://localhost:8787" });
+  assert.equal(preserved.token, "secret-token-value");
+  assert.equal(preserved.id, first.id);
+
+  const changed = await configs.save({ url: "http://127.0.0.1:8788" });
+  assert.equal(changed.token, null);
+  assert.notEqual(changed.id, first.id);
+
+  const rewritten = await configs.save({
+    url: "http://127.0.0.1:8788",
+    token: "next-token",
+  });
+  assert.equal(rewritten.token, "next-token");
+  const cleared = await configs.save({
+    url: "http://127.0.0.1:8788",
+    clearToken: true,
+  });
+  assert.equal(cleared.token, null);
+
+  await assert.rejects(
+    configs.save({
+      url: "http://localhost:8787?token=leak",
+      token: "never-print-this-token",
+    }),
+    (error: unknown) => {
+      assert.equal(error instanceof ExternalEngineError, true);
+      assert.equal(String(error).includes("never-print-this-token"), false);
+      return true;
+    },
+  );
+
+  for (const damaged of [
+    {
+      version: 1,
+      id: "broken-config-id",
+      url: "http://localhost:8787",
+      token: 123,
+    },
+    "damaged-config",
+    [],
+  ]) {
+    await access.save("external-engine.json", damaged);
+    await assert.rejects(
+      configs.read(),
+      (error: unknown) =>
+        error instanceof ExternalEngineError && error.code === "config_invalid",
+    );
+  }
+  const nullConfig = new ExternalEngineConfigRepository({
+    async read<T>() {
+      return null as T;
+    },
+    async save() {},
+  });
+  await assert.rejects(
+    nullConfig.read(),
+    (error: unknown) =>
+      error instanceof ExternalEngineError && error.code === "config_invalid",
+  );
+  await access.save("external-engine.json", {
+    version: 1,
+    id: "broken-config-id",
+    url: "http://localhost:8787",
+    token: 123,
+  });
+  await assert.rejects(
+    configs.save({
+      url: "http://localhost:8787",
+      token: "replacement",
+      clearToken: true,
+    }),
+    (error: unknown) =>
+      error instanceof ExternalEngineError && error.code === "config_invalid",
+  );
+});
+
+test("protocol parsers reject wrong protocol, private capabilities and malformed artifacts", () => {
+  const health = parseExternalHealth({
+    protocol: EXTERNAL_ENGINE_PROTOCOL,
+    status: "ready",
+    version: "1.2.3",
+    capabilities: { cover: true, harmony: true },
+    limits: { maxUploadBytes: 1024, maxDurationSec: 30 },
+  });
+  assert.equal(health.capabilities.training, false);
+  assert.equal(health.capabilities.harmony, true);
+  assert.equal(health.limits.maxUploadBytes, 1024);
+
+  for (const invalid of [
+    { ...health, protocol: "wrong" },
+    { ...health, status: "degraded" },
+    { ...health, capabilities: { cover: true, training: true } },
+    { ...health, limits: { maxUploadBytes: 0 } },
+    { ...health, version: "" },
+  ]) {
+    assert.throws(
+      () => parseExternalHealth(invalid),
+      (error: unknown) =>
+        error instanceof ExternalEngineError && error.code === "protocol_invalid",
+    );
+  }
+
+  assert.equal(parseExternalJobId({ jobId: "remote-job-1" }), "remote-job-1");
+  assert.throws(() => parseExternalJobId({ id: "../escape" }));
+  const status = parseExternalJobStatus(
+    {
+      id: "remote-job-1",
+      status: "completed",
+      progress: 100,
+      result: {
+        wav: {
+          sizeBytes: 100,
+          sha256: "a".repeat(64),
+          durationSec: 2,
+        },
+      },
+    },
+    "remote-job-1",
+  );
+  assert.equal(status.wav?.sizeBytes, 100);
+  assert.throws(
+    () =>
+      parseExternalJobStatus(
+        { id: "other", status: "running", progress: 10 },
+        "remote-job-1",
+      ),
+    (error: unknown) =>
+      error instanceof ExternalEngineError && error.code === "protocol_invalid",
+  );
+  assert.throws(
+    () => parseExternalJobStatus({ status: "running", progress: 101 }),
+    (error: unknown) =>
+      error instanceof ExternalEngineError && error.code === "protocol_invalid",
+  );
+});
+
+test("artifact response headers accept decimal sizes and content length metadata", () => {
+  const sha = "b".repeat(64);
+  assert.deepEqual(
+    artifactFromResponseHeaders(
+      {
+        "x-whale-size-bytes": "12345",
+        "x-whale-sha256": sha,
+        "x-whale-duration-sec": "12.5",
+      },
+      { includeDuration: true },
+    ),
+    { sizeBytes: 12_345, sha256: sha, durationSec: 12.5 },
+  );
+  assert.deepEqual(
+    artifactFromResponseHeaders(
+      {
+        "content-length": "99",
+        digest: `sha-256=:${Buffer.alloc(32, 7).toString("base64")}:`,
+      },
+      { includeDuration: false },
+    ),
+    { sizeBytes: 99, sha256: "07".repeat(32) },
+  );
+  assert.equal(
+    artifactFromResponseHeaders(
+      { "x-whale-size-bytes": "not-a-number", "x-whale-sha256": sha },
+      { includeDuration: false },
+    ),
+    undefined,
+  );
+});

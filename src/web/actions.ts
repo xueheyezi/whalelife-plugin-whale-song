@@ -1,0 +1,965 @@
+/*! Copyright (c) 2026 Whale Song contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import { randomUUID } from "node:crypto";
+import {
+  TRAINING_SELECTION_MAX,
+  TRAINING_SELECTION_MIN,
+} from "../audio/training.ts";
+import {
+  applySettingsPatch,
+  ensureWritableDirectory,
+  sanitizeVoiceName,
+} from "../core/settings.ts";
+import {
+  DEFAULT_VOICE_ID,
+  type CoverRequest,
+  type OutputKind,
+  type QQDeliveryFormat,
+  type RedactedState,
+  type StateRoot,
+  type VoiceRecord,
+} from "../core/model.ts";
+import {
+  QQ_FILE_SAFE_MAX_BYTES,
+  deliveryFormatOf,
+  isQQDeliveryFormat,
+  resolveTrustedMP3Delivery,
+} from "../core/delivery.ts";
+import {
+  publicVoice,
+  redactedState,
+  type ComponentHealth,
+} from "../core/redact.ts";
+import type { StateRepository } from "../core/store.ts";
+import { ExternalEngineError } from "../external/errors.ts";
+import {
+  unconfiguredExternalState,
+  type ExternalEngineController,
+} from "../external/controller.ts";
+import type {
+  ExternalEngineActionAdapter,
+  ExternalEnginePublicState,
+} from "../external/types.ts";
+import type { JobQueue } from "../jobs/queue.ts";
+import { PlaylistService } from "../library/playlists.ts";
+import { TrackService } from "../library/tracks.ts";
+import type { VoiceImportService } from "../library/voice-import.ts";
+import { VoiceService } from "../library/voices.ts";
+import type { CoverCoordinator } from "../pipeline/coordinator.ts";
+import type { MusicProvider, RemoteSong } from "../sources/index.ts";
+import type { UploadStore } from "./uploads.ts";
+import { HttpError, type WebActions, type WebRequestContext } from "./server.ts";
+
+const PROVIDERS = new Set<MusicProvider>(["netease", "qq", "kugou", "kuwo"]);
+const OUTPUTS = new Set<OutputKind>(["full", "clip", "voice"]);
+
+export interface WebTrainingAdapter {
+  start(
+    input: {
+      name: string;
+      steps: number;
+      uploadIds: string[];
+      collectionId: string;
+      outputDirectory: string;
+      externalUploadConfirmed?: boolean;
+    },
+    signal: AbortSignal,
+  ): Promise<unknown>;
+  cancel(jobId: string): Promise<unknown>;
+  resume(jobId: string): Promise<unknown>;
+  listJobs(): Promise<unknown[]>;
+  estimate(steps: number): Promise<{
+    minutesFor100Steps: number;
+    measured: boolean;
+  }>;
+}
+
+export interface RuntimeActionAdapter {
+  prepare(
+    input: {
+      components: string[];
+      directory: string;
+      downloadDirectory: string;
+      mode: "install" | "repair";
+    },
+    signal: AbortSignal,
+  ): Promise<unknown>;
+}
+
+export type VoiceImportAdapter = Pick<VoiceImportService, "importVoice">;
+
+export interface BuiltinVoiceInstallAdapter {
+  install(signal?: AbortSignal): Promise<VoiceRecord>;
+}
+
+export interface WhaleSongActionOptions {
+  repo: StateRepository;
+  uploads: UploadStore;
+  queue: JobQueue;
+  coordinator: CoverCoordinator;
+  playlists?: PlaylistService;
+  tracks?: TrackService;
+  voices?: VoiceService;
+  voiceImports?: VoiceImportAdapter;
+  builtinVoiceInstaller?: BuiltinVoiceInstallAdapter;
+  training?: WebTrainingAdapter;
+  runtime?: RuntimeActionAdapter;
+  externalEngine?: ExternalEngineActionAdapter | ExternalEngineController;
+  health: (refresh?: boolean) => Promise<{
+    components: ComponentHealth[];
+    onboardingComplete: boolean;
+    qq: Omit<RedactedState["qq"], "fileApi"> & { fileApi?: boolean };
+  }>;
+}
+
+type SearchEntry = {
+  song: RemoteSong;
+  query: string;
+  provider: MusicProvider;
+  siteUrl: string;
+  expiresAt: number;
+};
+
+function object(value: unknown, name: string): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${name}必须是对象。`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function array(value: unknown, name: string, maximum: number): unknown[] {
+  if (!Array.isArray(value) || value.length > maximum) {
+    throw new Error(`${name}无效。`);
+  }
+  return value;
+}
+
+function bool(value: unknown, name: string, fallback?: boolean): boolean {
+  if (value === undefined && fallback !== undefined) return fallback;
+  if (typeof value !== "boolean") throw new Error(`${name}必须是布尔值。`);
+  return value;
+}
+
+function finite(
+  value: unknown,
+  name: string,
+  minimum: number,
+  maximum: number,
+  fallback?: number,
+): number {
+  if (value === undefined && fallback !== undefined) return fallback;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < minimum || value > maximum) {
+    throw new Error(`${name}必须在 ${minimum}–${maximum} 之间。`);
+  }
+  return value;
+}
+
+function identifier(value: unknown, name: string): string {
+  if (typeof value !== "string" || !/^[a-f0-9-]{16,64}$/i.test(value)) {
+    throw new Error(`${name}无效。`);
+  }
+  return value;
+}
+
+function voiceIdentifier(value: unknown): string {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]{2,80}$/.test(value)) {
+    throw new Error("音色 ID 无效。");
+  }
+  return value;
+}
+
+function queryText(value: unknown, name: string, maximum: number): string {
+  if (typeof value !== "string") throw new Error(`${name}必须是文字。`);
+  const cleaned = value.trim().replace(/[\u0000-\u001f\u007f]/g, "");
+  if (!cleaned || Array.from(cleaned).length > maximum) throw new Error(`${name}无效或过长。`);
+  return cleaned;
+}
+
+function publicSong(song: StateRoot["songs"][number]): Record<string, unknown> {
+  return {
+    id: song.id,
+    title: song.title,
+    artist: song.artist,
+    source: song.source,
+    sourceSite: song.sourceSite,
+    durationSec: song.durationSec,
+    sizeBytes: song.sizeBytes,
+    sha256: song.sha256,
+    createdAt: song.createdAt,
+  };
+}
+
+function publicJob(job: StateRoot["jobs"][number]): Record<string, unknown> {
+  return {
+    id: job.id,
+    status: job.status,
+    progress: job.progress,
+    outputKind: job.request.outputKind,
+    createdAt: job.createdAt,
+  };
+}
+
+export class WhaleSongActions implements WebActions {
+  readonly #repo: StateRepository;
+  readonly #uploads: UploadStore;
+  readonly #queue: JobQueue;
+  readonly #coordinator: CoverCoordinator;
+  readonly #playlists: PlaylistService;
+  readonly #tracks: TrackService;
+  readonly #voices: VoiceService;
+  readonly #voiceImports?: VoiceImportAdapter;
+  readonly #builtinVoiceInstaller?: BuiltinVoiceInstallAdapter;
+  readonly #training?: WebTrainingAdapter;
+  readonly #runtime?: RuntimeActionAdapter;
+  readonly #external?: ExternalEngineActionAdapter;
+  readonly #health: WhaleSongActionOptions["health"];
+  readonly #search = new Map<string, SearchEntry>();
+  readonly #searchOrder: string[] = [];
+
+  constructor(options: WhaleSongActionOptions) {
+    this.#repo = options.repo;
+    this.#uploads = options.uploads;
+    this.#queue = options.queue;
+    this.#coordinator = options.coordinator;
+    this.#playlists = options.playlists ?? new PlaylistService(options.repo);
+    const queue = options.queue as JobQueue & {
+      isBusy?: (jobId: string) => boolean;
+    };
+    this.#tracks =
+      options.tracks ??
+      new TrackService(options.repo, {
+        isJobBusy: (jobId) =>
+          typeof queue.isBusy === "function" ? queue.isBusy(jobId) : false,
+      });
+    this.#voices = options.voices ?? new VoiceService(options.repo);
+    this.#voiceImports = options.voiceImports;
+    this.#builtinVoiceInstaller = options.builtinVoiceInstaller;
+    this.#training = options.training;
+    this.#runtime = options.runtime;
+    this.#external = options.externalEngine;
+    this.#health = options.health;
+  }
+
+  async state(context: WebRequestContext): Promise<RedactedState> {
+    const state = await this.#repo.read();
+    const health = await this.#health();
+    let externalEngine: ExternalEnginePublicState;
+    try {
+      externalEngine = this.#external
+        ? await this.#external.state(context.signal)
+        : unconfiguredExternalState(false);
+    } catch (error) {
+      if (context.signal?.aborted) throw error;
+      externalEngine = {
+        configured: true,
+        effectiveBackend: "external",
+        readyForCover: false,
+        readyForTraining: false,
+        trainingBackend: "external",
+        status: "error",
+        mode: null,
+        detail: "外部引擎状态检查失败。",
+        reasonCode: "unavailable",
+        busy: true,
+        capabilities: { cover: false, training: false },
+      };
+    }
+    const externalReady =
+      externalEngine.effectiveBackend === "external" &&
+      externalEngine.readyForCover;
+    const directoriesReady = Boolean(
+      state.settings.directories.tools &&
+      state.settings.directories.songs &&
+      state.settings.directories.exports &&
+      state.settings.directories.voices,
+    );
+    const localReady = health.onboardingComplete && directoriesReady;
+    const readyForCover =
+      externalEngine.effectiveBackend === "external"
+        ? externalReady
+        : localReady;
+    const rendered = redactedState(
+      state,
+      {
+        ...health,
+        onboardingComplete: readyForCover,
+        externalEngine: {
+          ...externalEngine,
+          readyForCover,
+        },
+      },
+      context,
+    );
+    if (this.#training) {
+      rendered.jobs = [...rendered.jobs, ...(await this.#training.listJobs())] as typeof rendered.jobs;
+      (rendered as RedactedState & {
+        trainingEstimate?: { minutesFor100Steps: number; measured: boolean };
+      }).trainingEstimate = await this.#training.estimate(100);
+    }
+    return rendered;
+  }
+
+  async action(
+    action: string,
+    payload: Record<string, unknown>,
+    context: WebRequestContext,
+  ): Promise<unknown> {
+    switch (action) {
+      case "refresh-state":
+        await this.#health(true);
+        return { refreshed: true };
+      case "save-config":
+      case "choose-dir":
+        return this.#saveConfig(payload, context);
+      case "search-jbsou":
+        return this.#searchJbsou(payload);
+      case "import-song":
+        return this.#importSearchResult(payload);
+      case "import-local-song":
+        return this.#importLocalSongs(payload);
+      case "start-cover":
+        return this.#startCover(payload);
+      case "cancel-job":
+        return publicJob(await this.#queue.cancel(identifier(payload.jobId, "任务 ID")));
+      case "resume-job":
+        return publicJob(await this.#queue.resume(identifier(payload.jobId, "任务 ID")));
+      case "retry-delivery":
+        return publicJob(
+          await this.#queue.retryDelivery(
+            identifier(payload.jobId, "任务 ID"),
+            payload.format === undefined
+              ? undefined
+              : this.#deliveryFormat(payload.format),
+          ),
+        );
+      case "send-track":
+        return this.#sendTrack(payload);
+      case "set-default-voice":
+        return publicVoice(await this.#voices.setDefault(payload));
+      case "rename-voice":
+        return publicVoice(await this.#voices.rename(payload));
+      case "delete-voice":
+        return this.#voices.remove(payload);
+      case "import-voice":
+        if (!this.#voiceImports) throw new Error("已有音色导入服务尚未就绪。");
+        return publicVoice(
+          await this.#voiceImports.importVoice(payload, context.signal),
+        );
+      case "install-builtin-voice":
+        return this.#installBuiltinVoice(payload, context);
+      case "create-playlist":
+        return this.#playlists.create(payload);
+      case "edit-playlist":
+        return this.#editPlaylist(payload);
+      case "delete-playlist":
+        return this.#playlists.remove(payload);
+      case "delete-track":
+        return this.#tracks.remove(payload);
+      case "start-training":
+        return this.#startTraining(payload);
+      case "cancel-training":
+        return this.#cancelTraining(payload);
+      case "resume-training":
+        return this.#resumeTraining(payload);
+      case "pair-lan":
+        return this.#lanStatus(context);
+      case "prepare-runtime":
+        return this.#prepareRuntime(payload, context);
+      case "save-external-engine":
+        return this.#saveExternalEngine(payload, context);
+      case "test-external-engine":
+        return this.#testExternalEngine(context);
+      case "clear-external-engine":
+        return this.#clearExternalEngine(context);
+      default:
+        throw new Error("不支持的操作。");
+    }
+  }
+
+  async #saveConfig(payload: Record<string, unknown>, context: WebRequestContext): Promise<unknown> {
+    const rawPatch = payload.patch === undefined ? {} : object(payload.patch, "设置补丁");
+    const patch: Record<string, unknown> = {};
+    const allowed = new Set([
+      "directories",
+      "runtime",
+      "defaultVoiceId",
+      "defaultKeySemitones",
+      "defaultOutputKind",
+      "defaultClipSeconds",
+      "voiceClipSeconds",
+      "keepHarmony",
+      "eqAndDeartifact",
+      "loudnessTarget",
+      "siteUrl",
+      "randomSearchTerms",
+    ]);
+    for (const key of Object.keys(rawPatch)) {
+      if (!allowed.has(key)) throw new Error("设置包含未知字段。");
+      patch[key] = rawPatch[key];
+    }
+    const pathKey = payload.pathKey;
+    const rawPath = payload.path;
+    if (pathKey !== undefined || rawPath !== undefined) {
+      if (typeof pathKey !== "string" || typeof rawPath !== "string") {
+        throw new Error("目录设置需要 pathKey 与 path。");
+      }
+      const mapped =
+        pathKey === "downloads" || pathKey === "songs"
+          ? "songs"
+          : pathKey === "tools" || pathKey === "exports" || pathKey === "voices"
+            ? pathKey
+            : "";
+      if (!mapped) throw new Error("目录用途无效。");
+      patch.directories = {
+        ...(patch.directories && typeof patch.directories === "object"
+          ? (patch.directories as Record<string, unknown>)
+          : {}),
+        [mapped]: rawPath,
+      };
+    }
+    const rawPaths = rawPatch.paths ?? rawPatch.dirs;
+    if (rawPaths !== undefined) {
+      const paths = object(rawPaths, "目录设置");
+      const directories: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(paths)) {
+        const mapped =
+          key === "downloads" || key === "songs"
+            ? "songs"
+            : key === "tools" || key === "exports" || key === "voices"
+              ? key
+              : "";
+        if (!mapped) throw new Error("目录用途无效。");
+        directories[mapped] = value;
+      }
+      patch.directories = {
+        ...(patch.directories && typeof patch.directories === "object"
+          ? (patch.directories as Record<string, unknown>)
+          : {}),
+        ...directories,
+      };
+    }
+    if (payload.siteUrl !== undefined && patch.siteUrl === undefined) {
+      patch.siteUrl = payload.siteUrl;
+    }
+    const hostOnly =
+      patch.directories !== undefined ||
+      patch.runtime !== undefined ||
+      payload.path !== undefined;
+    if (hostOnly && context.remote) {
+      throw new HttpError(403, "手机或局域网会话不能查看或修改主机目录。");
+    }
+    if (Object.keys(patch).length === 0) throw new Error("没有可保存的设置。");
+
+    const current = await this.#repo.read();
+    const proposed = applySettingsPatch(current, patch);
+    for (const key of ["tools", "songs", "exports", "voices"] as const) {
+      if (proposed.directories[key] && proposed.directories[key] !== current.settings.directories[key]) {
+        await ensureWritableDirectory(proposed.directories[key]);
+      }
+    }
+    await this.#repo.update((state) => {
+      state.settings = applySettingsPatch(state, patch);
+    });
+    await this.#health(true);
+    return { saved: true };
+  }
+
+  async #searchJbsou(payload: Record<string, unknown>): Promise<unknown> {
+    const query = queryText(payload.query, "搜索词", 120);
+    const provider = this.#provider(payload.provider ?? "netease");
+    const page = Math.round(finite(payload.page, "页码", 1, 20, 1));
+    const state = await this.#repo.read();
+    const siteUrl =
+      typeof payload.siteUrl === "string" && payload.siteUrl.trim()
+        ? payload.siteUrl.trim()
+        : state.settings.siteUrl;
+    const response = await this.#coordinator.searchSite(query, {
+      siteUrl,
+      provider,
+      page,
+    });
+    this.#expireSearch();
+    const results = response.songs.map((song) => {
+      const id = randomUUID();
+      this.#search.set(id, {
+        song,
+        query,
+        provider,
+        siteUrl,
+        expiresAt: Date.now() + 10 * 60_000,
+      });
+      this.#searchOrder.push(id);
+      return {
+        id,
+        resultKey: id,
+        title: song.title,
+        artist: song.artist,
+        provider: song.provider,
+        providerName:
+          { netease: "网易云", qq: "QQ 音乐", kugou: "酷狗", kuwo: "酷我" }[song.provider],
+        ...(song.durationSec === undefined ? {} : { durationSec: song.durationSec }),
+        ...(song.quality === undefined ? {} : { quality: song.quality }),
+      };
+    });
+    while (this.#searchOrder.length > 1000) {
+      const oldest = this.#searchOrder.shift();
+      if (oldest) this.#search.delete(oldest);
+    }
+    return { adapter: response.adapter, results };
+  }
+
+  async #importSearchResult(payload: Record<string, unknown>): Promise<unknown> {
+    const id =
+      typeof payload.resultId === "string"
+        ? payload.resultId
+        : typeof payload.resultKey === "string"
+          ? payload.resultKey
+          : "";
+    const entry = this.#search.get(id);
+    this.#expireSearch();
+    if (!entry || entry.expiresAt < Date.now()) {
+      throw new Error("搜索结果已经失效，请重新搜索。");
+    }
+    if (
+      payload.siteUrl !== undefined &&
+      (typeof payload.siteUrl !== "string" ||
+        !this.#sameSupportedSite(payload.siteUrl, entry.siteUrl))
+    ) {
+      throw new Error("网站地址与搜索结果不一致，请重新搜索。");
+    }
+    const asset = await this.#coordinator.importRemoteSong(
+      entry.song,
+      { siteUrl: entry.siteUrl },
+      AbortSignal.timeout(5 * 60_000),
+    );
+    this.#search.delete(id);
+    return {
+      id: asset.id,
+      title: asset.title,
+      artist: asset.artist,
+      durationSec: asset.durationSec ?? null,
+      sizeBytes: asset.bytes,
+      sha256: asset.sha256,
+    };
+  }
+
+  async #importLocalSongs(payload: Record<string, unknown>): Promise<unknown> {
+    const ids = [...new Set(array(payload.uploadIds, "上传列表", 100).map((id) => identifier(id, "上传 ID")))];
+    if (!ids.length) throw new Error("请至少上传一首原曲。");
+    const imported: Record<string, unknown>[] = [];
+    const signal = AbortSignal.timeout(5 * 60_000);
+    for (const id of ids) {
+      const asset = await this.#coordinator.importUploadedSong(id, signal);
+      await this.#uploads.remove(id);
+      imported.push({
+        id: asset.id,
+        title: asset.title,
+        artist: asset.artist,
+        durationSec: asset.durationSec ?? null,
+        sizeBytes: asset.bytes,
+        sha256: asset.sha256,
+      });
+    }
+    return { imported };
+  }
+
+  async #startCover(payload: Record<string, unknown>): Promise<unknown> {
+    const state = await this.#repo.read();
+    const songId = identifier(payload.songId, "原曲 ID");
+    const voiceId = voiceIdentifier(payload.voiceId);
+    if (!state.songs.some((song) => song.id === songId)) throw new Error("找不到选择的本机原曲。");
+    const selectedVoice = state.voices.find(
+      (voice) => voice.id === voiceId && voice.status === "ready",
+    );
+    if (!selectedVoice) {
+      throw new Error("所选音色尚未就绪。");
+    }
+    if (
+      selectedVoice.id === DEFAULT_VOICE_ID ||
+      selectedVoice.kind === "source-passthrough"
+    ) {
+      throw new Error("原声伴唱已停用，请选择大肥鱼或自定义音色。");
+    }
+    const outputFlags = object(payload.outputs, "成品选项");
+    const full = bool(outputFlags.full, "整首选项", false);
+    const clip = bool(outputFlags.clip, "片段选项", false);
+    const voice = bool(outputFlags.voice, "语音条选项", false);
+    if (!full && !clip && !voice) throw new Error("请至少选择一种成品。");
+
+    const clipOptions = object(payload.clip ?? {}, "片段设置");
+    const voiceOptions = object(payload.voice ?? {}, "语音条设置");
+    const processing = object(payload.processing ?? {}, "音频处理设置");
+    const clipStart = Math.round(finite(clipOptions.startSec, "片段起点", 0, 86_400, 0));
+    const clipSeconds = Math.round(finite(clipOptions.seconds, "片段长度", 5, 600, 30));
+    const voiceMode = voiceOptions.mode ?? "clip";
+    if (voiceMode !== "clip" && voiceMode !== "full") throw new Error("语音条范围无效。");
+    const voiceSeconds = Math.round(finite(voiceOptions.seconds, "语音条长度", 5, 600, 30));
+    const pitch = Math.round(finite(processing.pitch, "升降调", -12, 12, 0));
+    const keepHarmony = bool(processing.keepHarmony, "保留和声", state.settings.keepHarmony);
+    const eqAndDeartifact = bool(
+      processing.eqDeblur,
+      "EQ 与去伪影",
+      state.settings.eqAndDeartifact,
+    );
+    const loudnessTarget = bool(
+      processing.loudnessMatch,
+      "响度平衡",
+      state.settings.loudnessTarget,
+    );
+    const instrumental = bool(processing.instrumental, "混入伴奏", true);
+
+    const base = {
+      songId,
+      voiceId,
+      voiceMode: "rvc" as const,
+      keySemitones: pitch,
+      keepHarmony,
+      eqAndDeartifact,
+      loudnessTarget,
+      instrumental,
+      deliverToQQ: false,
+    } satisfies Omit<CoverRequest, "outputKind">;
+    const requests: CoverRequest[] = [];
+    if (full) requests.push({ ...base, outputKind: "full" });
+    if (clip) {
+      requests.push({
+        ...base,
+        outputKind: "clip",
+        clipStartSec: clipStart,
+        clipDurationSec: clipSeconds,
+      });
+    }
+    if (voice) {
+      requests.push({
+        ...base,
+        outputKind: "voice",
+        ...(voiceMode === "clip"
+          ? { clipStartSec: clipStart, clipDurationSec: voiceSeconds }
+          : {}),
+      });
+    }
+    const jobs = [];
+    for (const request of requests) jobs.push(publicJob(await this.#queue.enqueue(request)));
+    return { jobs };
+  }
+
+  async #sendTrack(payload: Record<string, unknown>): Promise<unknown> {
+    const format: QQDeliveryFormat =
+      payload.format === undefined
+        ? "voice"
+        : this.#deliveryFormat(payload.format);
+    const health = await this.#health(true);
+    if (!health.qq.available) {
+      throw new Error(health.qq.detail || "官方 QQ 插件当前离线。");
+    }
+    if (format === "file" && health.qq.fileApi !== true) {
+      throw new Error(
+        "当前官方 QQ 插件不支持公开音频文件接口，需要 0.32.0 或更新版本。",
+      );
+    }
+    if (format === "voice" && health.qq.voiceApi !== true) {
+      throw new Error("当前官方 QQ 插件不支持 WAV 语音条公开接口。");
+    }
+    const trackId = identifier(payload.trackId, "成品 ID");
+    const state = await this.#repo.read();
+    const track = state.tracks.find((entry) => entry.id === trackId);
+    if (!track) throw new Error("找不到这首歌的成品。");
+    const job = state.jobs.find(
+      (entry) => entry.trackId === trackId && entry.request.qqTarget && entry.request.deliverToQQ,
+    );
+    if (!job) {
+      throw new Error("这首歌没有可信的 QQ 私聊来源；请从主人 QQ 私聊里点歌发送。");
+    }
+    const deliveries = {
+      ...(job.deliveries ?? {}),
+      ...(job.delivery
+        ? { [deliveryFormatOf(job.delivery)]: job.delivery }
+        : {}),
+    };
+    const targetDelivery = deliveries[format];
+    if (targetDelivery?.state === "sent") {
+      throw new Error("这项 QQ 投递已经确认发送，不会重复提交。");
+    }
+    if (
+      Object.values(deliveries).some(
+        (delivery) => delivery?.state === "uncertain",
+      ) ||
+      targetDelivery?.state === "submitting"
+    ) {
+      throw new Error("这首歌没有待发送结果，或发送结果未知；禁止重复提交。");
+    }
+    if (
+      targetDelivery &&
+      !["pending", "not_sent"].includes(targetDelivery.state)
+    ) {
+      throw new Error("这首歌当前投递状态不允许重新提交。");
+    }
+    if (format === "file") {
+      const verified = await resolveTrustedMP3Delivery(
+        track,
+        QQ_FILE_SAFE_MAX_BYTES,
+        state.settings.directories.exports,
+      );
+      if (!verified.ok) throw new Error(verified.error);
+    } else if (
+      track.mimeType !== "audio/wav" ||
+      track.sizeBytes > state.settings.maxQQVoiceBytes
+    ) {
+      throw new Error("这件成品不符合 QQ WAV 语音条发送条件。");
+    }
+    // Client-provided action IDs are intentionally ignored: the queue derives
+    // the stable server-side action ID from the trusted job and format.
+    return publicJob(await this.#queue.retryDelivery(job.id, format));
+  }
+
+  async #editPlaylist(payload: Record<string, unknown>): Promise<unknown> {
+    const playlistId = queryText(payload.playlistId, "歌单 ID", 80);
+    const state = await this.#repo.read();
+    const current = state.playlists.find((entry) => entry.id === playlistId);
+    if (!current) throw new Error("找不到这个歌单。");
+    if (!Array.isArray(payload.trackIds)) {
+      return this.#playlists.edit(payload);
+    }
+    const next = array(payload.trackIds, "成品列表", 1000).map((id) => identifier(id, "成品 ID"));
+    const nextSet = new Set(next);
+    const currentSet = new Set(current.trackIds);
+    return this.#playlists.edit({
+      playlistId,
+      ...(payload.name !== undefined ? { name: payload.name } : {}),
+      addTrackIds: next.filter((id) => !currentSet.has(id)),
+      removeTrackIds: current.trackIds.filter((id) => !nextSet.has(id)),
+      order: next,
+    });
+  }
+
+  async #startTraining(payload: Record<string, unknown>): Promise<unknown> {
+    if (!this.#training) throw new Error("自动训练服务尚未就绪。");
+    const state = await this.#repo.read();
+    const name = sanitizeVoiceName(
+      payload.name,
+      state.voices.map((voice) => voice.name),
+    );
+    const steps = Math.round(
+      finite(
+        payload.steps,
+        "训练步数",
+        TRAINING_SELECTION_MIN,
+        TRAINING_SELECTION_MAX,
+      ),
+    );
+    const uploadIds = array(payload.uploadIds ?? [], "训练上传列表", 1000).map((id) =>
+      identifier(id, "上传 ID"),
+    );
+    const collectionId =
+      typeof payload.collectionId === "string" && payload.collectionId
+        ? payload.collectionId
+        : "";
+    if (!uploadIds.length && !collectionId) throw new Error("请选择长音频或一组训练样本。");
+    const outputDirectory = state.settings.directories.voices
+      ? (await ensureWritableDirectory(state.settings.directories.voices)).path
+      : "";
+    if (!outputDirectory) throw new Error("请先在设置中选择音色模型目录。");
+    return this.#training.start(
+      {
+        name,
+        steps,
+        uploadIds,
+        collectionId,
+        outputDirectory,
+        ...(payload.externalUploadConfirmed === true
+          ? { externalUploadConfirmed: true }
+          : {}),
+      },
+      AbortSignal.timeout(30_000),
+    );
+  }
+
+  async #cancelTraining(payload: Record<string, unknown>): Promise<unknown> {
+    if (!this.#training) throw new Error("自动训练服务尚未就绪。");
+    return this.#training.cancel(queryText(payload.jobId, "训练任务 ID", 100));
+  }
+
+  async #installBuiltinVoice(
+    payload: Record<string, unknown>,
+    context: WebRequestContext,
+  ): Promise<unknown> {
+    if (context.remote) {
+      throw new HttpError(403, "内置大肥鱼音色只能在主机页面下载并安装。");
+    }
+    if (Object.keys(payload).length) {
+      throw new Error("安装内置大肥鱼音色不接受下载地址、安装目录或其他参数。");
+    }
+    if (!this.#builtinVoiceInstaller) {
+      throw new Error("内置大肥鱼音色安装服务尚未就绪。");
+    }
+    return publicVoice(
+      await this.#builtinVoiceInstaller.install(
+        context.signal ?? new AbortController().signal,
+      ),
+    );
+  }
+
+  async #resumeTraining(payload: Record<string, unknown>): Promise<unknown> {
+    if (!this.#training) throw new Error("自动训练服务尚未就绪。");
+    return this.#training.resume(
+      queryText(payload.jobId, "训练任务 ID", 100),
+    );
+  }
+
+  async #prepareRuntime(
+    payload: Record<string, unknown>,
+    context: WebRequestContext,
+  ): Promise<unknown> {
+    if (!this.#runtime) throw new Error("受控工具安装服务尚未就绪。");
+    if (context.remote) throw new Error("只能在主机页面选择和安装工具。");
+    const state = await this.#repo.read();
+    if (!state.settings.directories.tools) throw new Error("请先选择工具安装目录。");
+    if (!state.settings.directories.songs) {
+      throw new Error("请先选择原曲下载目录，安装包会先下载到那里。");
+    }
+    const mode = payload.mode ?? "install";
+    if (mode !== "install" && mode !== "repair") {
+      throw new Error("工具安装模式无效。");
+    }
+    const components = Array.isArray(payload.components)
+      ? payload.components
+          .filter((item): item is string => typeof item === "string")
+          .filter((item) => /^[a-z][a-z0-9_-]{1,30}$/.test(item))
+          .slice(0, 16)
+      : [];
+    if (!components.length) throw new Error("请选择需要安装或修复的工具。");
+    return this.#runtime.prepare(
+      {
+        components: [...new Set(components)],
+        directory: (await ensureWritableDirectory(state.settings.directories.tools)).path,
+        downloadDirectory: (await ensureWritableDirectory(state.settings.directories.songs)).path,
+        mode,
+      },
+      context.signal ?? new AbortController().signal,
+    );
+  }
+
+  async #saveExternalEngine(
+    payload: Record<string, unknown>,
+    context: WebRequestContext,
+  ): Promise<unknown> {
+    if (context.remote) {
+      throw new HttpError(403, "外部引擎只能在主机页面配置。");
+    }
+    if (!this.#external) throw new Error("外部引擎服务尚未就绪。");
+    if (typeof payload.url !== "string") throw new Error("外部引擎地址无效。");
+    if (
+      payload.token !== undefined &&
+      typeof payload.token !== "string"
+    ) {
+      throw new Error("外部引擎访问令牌格式无效。");
+    }
+    if (
+      payload.clearToken !== undefined &&
+      typeof payload.clearToken !== "boolean"
+    ) {
+      throw new Error("清除令牌选项无效。");
+    }
+    const status = await this.#runExternalAction(() =>
+      this.#external!.save(
+        {
+          url: payload.url as string,
+          ...(payload.token !== undefined
+            ? { token: payload.token as string }
+            : {}),
+          ...(payload.clearToken !== undefined
+            ? { clearToken: payload.clearToken as boolean }
+            : {}),
+        },
+        context.signal,
+      ),
+    );
+    return { saved: true, externalEngine: status };
+  }
+
+  async #testExternalEngine(context: WebRequestContext): Promise<unknown> {
+    if (context.remote) {
+      throw new HttpError(403, "外部引擎只能在主机页面测试。");
+    }
+    if (!this.#external) throw new Error("外部引擎服务尚未就绪。");
+    const status = await this.#runExternalAction(() =>
+      this.#external!.test(context.signal),
+    );
+    return { externalEngine: status };
+  }
+
+  async #clearExternalEngine(context: WebRequestContext): Promise<unknown> {
+    if (context.remote) {
+      throw new HttpError(403, "外部引擎只能在主机页面清除。");
+    }
+    if (!this.#external) throw new Error("外部引擎服务尚未就绪。");
+    const status = await this.#runExternalAction(() =>
+      this.#external!.clear(context.signal),
+    );
+    return { cleared: true, externalEngine: status };
+  }
+
+  async #runExternalAction<T>(work: () => Promise<T>): Promise<T> {
+    try {
+      return await work();
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      if (error instanceof ExternalEngineError) throw new Error(error.message);
+      throw new Error("外部引擎操作失败；未输出凭据或底层错误详情。");
+    }
+  }
+
+  #lanStatus(context: WebRequestContext): Record<string, unknown> {
+    return {
+      managedByHost: true,
+      remote: context.remote,
+      ...(context.address ? { address: context.address } : {}),
+      message:
+        "局域网监听和访问密码由 WhaleLife 主机统一管理；本插件不会另开网络端口、UPnP 或公网隧道。",
+    };
+  }
+
+  #provider(value: unknown): MusicProvider {
+    if (typeof value !== "string" || !PROVIDERS.has(value as MusicProvider)) {
+      throw new Error("音乐平台无效。");
+    }
+    return value as MusicProvider;
+  }
+
+  #deliveryFormat(value: unknown): QQDeliveryFormat {
+    if (!isQQDeliveryFormat(value)) {
+      throw new Error("QQ 投递格式必须是 voice 或 file。");
+    }
+    return value;
+  }
+
+  #expireSearch(): void {
+    const current = Date.now();
+    for (const [id, entry] of this.#search) {
+      if (entry.expiresAt <= current) this.#search.delete(id);
+    }
+  }
+
+  #sameSupportedSite(left: string, right: string): boolean {
+    try {
+      const a = new URL(left);
+      const b = new URL(right);
+      return (
+        a.protocol === "https:" &&
+        b.protocol === "https:" &&
+        !a.username &&
+        !a.password &&
+        !b.username &&
+        !b.password &&
+        !a.port &&
+        !b.port &&
+        ["www.jbsou.cn", "jbsou.cn"].includes(a.hostname) &&
+        ["www.jbsou.cn", "jbsou.cn"].includes(b.hostname)
+      );
+    } catch {
+      return false;
+    }
+  }
+}

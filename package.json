@@ -1,0 +1,23 @@
+{
+  "name": "whalelife-plugin-whale-song",
+  "version": "0.4.6",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=4 tests/*.test.ts tests/*/*.test.ts tests/web/ui-contract.test.mjs",
+    "test:host": "node tests/host-smoke.mjs",
+    "test:browser": "node tests/web/browser-smoke.mjs",
+    "check": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "verify-dist": "node scripts/verify-dist.mjs",
+    "verify-package": "node scripts/verify-package.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.3"
+  }
+}

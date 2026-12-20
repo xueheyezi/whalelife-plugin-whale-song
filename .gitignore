@@ -1,0 +1,12 @@
+data/
+dist/
+coverage/
+tmp/
+release-preview/
+.host-smoke-*/
+*.log
+node_modules/
+prototype/
+assets/voices/dfy/model.pth
+assets/voices/dfy/voice.index
+*.wlpkg.gz

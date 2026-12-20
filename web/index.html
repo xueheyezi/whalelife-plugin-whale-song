@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#071a33">
+  <title>鲸鱼歌声</title>
+  <link rel="icon" type="image/png" href="/plugins/whale-song/assets/dafeiyu-chibi-avatar.png">
+  <link rel="stylesheet" href="/plugins/whale-song/styles.css">
+  <script src="/plugins/whale-song/app.js" defer></script>
+</head>
+<body data-stage="first">
+  <a class="skip-link" href="#app">跳到主要内容</a>
+
+  <svg class="icon-sprite" aria-hidden="true" focusable="false">
+    <symbol id="i-whale" viewBox="0 0 24 24"><path d="M4 13.5c2.5-2.7 6.1-3.8 9.7-2.8 1.5.4 2.7 1.2 3.5 2.1l3.1-2.1-1 3.3 2.3 2.1-3.4.3c-.9 2.7-3.6 4.2-7 4.2-4.2 0-7.2-2.4-7.2-5.7 0-.5.1-1 .3-1.4"/><circle cx="7.2" cy="13" r=".8" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-gpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/><rect x="9.5" y="9.5" width="5" height="5" rx=".8"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9m4 0h3M4 17h3m4 0h9M4 12h2m4 0h10"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/><circle cx="8" cy="12" r="2"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="12" rx="4"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3m-4 0h8"/></symbol>
+    <symbol id="i-tracks" viewBox="0 0 24 24"><path d="M4 7h10M4 12h16M4 17h10"/><circle cx="18" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 8-4 4 4 4m8-8 4 4-4 4m-2-11-4 14"/></symbol>
+    <symbol id="i-audio-lines" viewBox="0 0 24 24"><path d="M4 10v4m4-8v12m4-15v18m4-14v10m4-6v2"/></symbol>
+    <symbol id="i-voice-pulse" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M6 11a6 6 0 0 0 12 0M12 17v4M8 21h8m-11-9H3m2 0 1-3h1m13 3h2m-2 0-1-3h-1"/></symbol>
+    <symbol id="i-split" viewBox="0 0 24 24"><path d="M4 7h5l3 5h8M4 17h5l3-5M15 4l3 3-3 3m0 4 3 3-3 3"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4V5Z"/><path d="M8 9h8m-8 3h5"/></symbol>
+    <symbol id="i-home" viewBox="0 0 24 24"><path d="m3 11 9-8 9 8v9H8v-6h8v6"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 2 1.7 5.3L19 9l-5.3 1.7L12 16l-1.7-5.3L5 9l5.3-1.7L12 2Zm6 12 .8 2.2L21 17l-2.2.8L18 20l-.8-2.2L15 17l2.2-.8L18 14Z"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7V5Z"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14"/></symbol>
+    <symbol id="i-prev" viewBox="0 0 24 24"><path d="M6 5v14m12-13-9 6 9 6V6Z"/></symbol>
+    <symbol id="i-next" viewBox="0 0 24 24"><path d="M18 5v14M6 6l9 6-9 6V6Z"/></symbol>
+    <symbol id="i-shuffle" viewBox="0 0 24 24"><path d="M4 7h3c5 0 5 10 10 10h3m-3-4 3 4-3 4M4 17h3c2 0 3-1 4-2m2-6c1-1 2-2 4-2h3M18 3l3 4-3 4"/></symbol>
+    <symbol id="i-repeat" viewBox="0 0 24 24"><path d="m17 2 4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4m14-3v2a3 3 0 0 1-3 3H3"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 10v4h4l5 4V6l-5 4H4Zm12-2a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v11H3V6Z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6V3Zm8 0v5h4M9 13h6m-6 4h6"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5M5 19h14"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1m2 5a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1"/></symbol>
+    <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18h10a4 4 0 0 0 .8-7.9A6 6 0 0 0 6.3 8.6 4.8 4.8 0 0 0 7 18Z"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 8.1A7 7 0 0 1 18.6 7M17.9 15.9A7 7 0 0 1 5.4 17"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v12m-5-5 5 5 5-5M5 20h14"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></symbol>
+    <symbol id="i-list-plus" viewBox="0 0 24 24"><path d="M4 6h12M4 12h8M4 18h8m5-3v6m-3-3h6"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="m4 20 4-1 11-11-3-3L5 16l-1 4Zm10-13 3 3"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16m-10 4v6m4-6v6M7 7l1 13h8l1-13m-8-3 1-2h6l1 2"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4 10-10"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="m12 3 9 17H3L12 3Zm0 6v6m0 3h.01"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v6l4 2"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="m3 11 18-8-7 18-3-7-8-3Zm8 3 5-5"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10h.01"/></symbol>
+    <symbol id="i-wave" viewBox="0 0 24 24"><path d="M3 12h2l2-7 3 14 3-12 3 9 2-4h3"/></symbol>
+    <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 19h14"/></symbol>
+  </svg>
+
+  <div class="app-shell-a">
+    <aside class="rail-a" aria-label="鲸鱼歌声主导航">
+      <div class="brand-a" aria-label="鲸鱼歌声">
+        <img src="/plugins/whale-song/assets/dafeiyu-chibi-avatar.png" alt="">
+        <div><strong>鲸鱼歌声</strong><span>WHALE SONG</span></div>
+      </div>
+      <img class="rail-mascot-a" src="/plugins/whale-song/assets/dafeiyu-chibi-transparent.png" alt="Q 版大肥鱼角色">
+      <div class="rail-current-a">
+        <span class="rail-label"><span>内置音色</span><b>开箱可用</b></span>
+        <div class="voice-current">
+          <img src="/plugins/whale-song/assets/dafeiyu-chibi-avatar.png" alt="">
+          <div><strong>大肥鱼</strong><span>下载完成后可直接创作</span></div>
+        </div>
+      </div>
+      <nav class="side-nav-a" aria-label="使用阶段">
+        <button class="nav-btn-a" type="button" data-stage-nav="first"><span class="nav-num">1</span><span>首次准备</span></button>
+        <button class="nav-btn-a" type="button" data-stage-nav="voices"><span class="nav-num">2</span><span>音色库</span></button>
+        <button class="nav-btn-a" type="button" data-stage-nav="create"><span class="nav-num">3</span><span>创作室</span></button>
+        <button class="nav-btn-a" type="button" data-stage-nav="player"><span class="nav-num">4</span><span>成品播放器</span></button>
+      </nav>
+      <div class="rail-foot-a">
+        <button class="rail-task-a" type="button" data-open-jobs>
+          <svg class="icon"><use href="#i-tracks"/></svg>
+          <span>任务中心</span>
+          <i data-task-count hidden>0</i>
+        </button>
+        <a class="rail-source-a" href="https://modelscope.cn/models/seed200/MYSIR_DFY_YU1" target="_blank" rel="noopener noreferrer">
+          <svg class="icon"><use href="#i-link"/></svg>
+          <span>大肥鱼模型原始来源</span>
+        </a>
+      </div>
+    </aside>
+
+    <div class="workspace-a">
+      <header class="flow-header">
+        <div class="brand" aria-label="鲸鱼歌声">
+          <span class="whale-mark"><img src="/plugins/whale-song/assets/dafeiyu-chibi-avatar.png" alt=""></span>
+          <span class="brand-copy"><b>鲸鱼歌声</b><small>WHALE SONG</small></span>
+        </div>
+        <nav class="journey" aria-label="使用阶段">
+          <button type="button" class="journey-step" data-stage-nav="first"><span class="num">1</span><span class="step-name">首次准备</span></button>
+          <button type="button" class="journey-step" data-stage-nav="voices"><span class="num">2</span><span class="step-name">音色库</span></button>
+          <button type="button" class="journey-step" data-stage-nav="create"><span class="num">3</span><span class="step-name">创作室</span></button>
+          <button type="button" class="journey-step" data-stage-nav="player"><span class="num">4</span><span class="step-name">成品播放器</span></button>
+        </nav>
+        <button class="env-pill task-button" type="button" data-open-jobs aria-label="打开环境与任务状态">
+          <span class="env-dot"></span>
+          <span id="headerEnv">检查环境中</span>
+          <span class="task-label">任务</span>
+          <i id="taskCount" hidden>0</i>
+        </button>
+      </header>
+
+      <div id="globalNotice" class="global-notice" role="status" hidden></div>
+      <main id="app" tabindex="-1">
+        <section class="loading-shell" aria-live="polite">
+          <span class="loading-mark"><svg class="icon"><use href="#i-whale"/></svg></span>
+          <h1>正在查看鲸鱼歌声的工作区</h1>
+          <p>读取本机环境、音色和任务状态…</p>
+        </section>
+      </main>
+
+      <nav class="mobile-nav" aria-label="手机主导航">
+        <button type="button" data-stage-nav="first"><span class="nav-num">1</span><svg class="icon"><use href="#i-home"/></svg><span>首次准备</span></button>
+        <button type="button" data-stage-nav="voices"><span class="nav-num">2</span><svg class="icon"><use href="#i-mic"/></svg><span>音色库</span></button>
+        <button type="button" data-stage-nav="create"><span class="nav-num">3</span><svg class="icon"><use href="#i-spark"/></svg><span>创作室</span></button>
+        <button type="button" data-stage-nav="player"><span class="nav-num">4</span><svg class="icon"><use href="#i-play"/></svg><span>成品播放器</span></button>
+      </nav>
+    </div>
+  </div>
+
+  <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+  <dialog id="jobsDialog" class="sheet-dialog" aria-labelledby="jobsTitle">
+    <div class="dialog-head">
+      <div><p class="eyebrow">后台执行</p><h2 id="jobsTitle">任务中心</h2></div>
+      <button class="icon-button" type="button" data-close-dialog="jobsDialog" aria-label="关闭任务中心"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <div id="jobsContent" class="jobs-list"></div>
+  </dialog>
+
+  <dialog id="playlistDialog" class="sheet-dialog" aria-labelledby="playlistDialogTitle">
+    <div class="dialog-head">
+      <div><p class="eyebrow">作品整理</p><h2 id="playlistDialogTitle">自定义歌单</h2></div>
+      <button class="icon-button" type="button" data-close-dialog="playlistDialog" aria-label="关闭歌单窗口"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <form id="playlistForm" class="stack-form">
+      <label for="playlistName">歌单名称</label>
+      <input id="playlistName" name="name" maxlength="40" autocomplete="off" placeholder="例如：夜航循环">
+      <fieldset id="playlistMembers" class="member-list">
+        <legend>包含的作品</legend>
+      </fieldset>
+      <div class="dialog-actions">
+        <button id="playlistDelete" class="button danger" type="button" hidden><svg class="icon"><use href="#i-trash"/></svg>删除歌单</button>
+        <span></span>
+        <button class="button ghost" type="button" data-close-dialog="playlistDialog">取消</button>
+        <button class="button primary" type="submit">保存歌单</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="voiceDialog" class="sheet-dialog" aria-labelledby="voiceDialogTitle">
+    <div class="dialog-head">
+      <div><p class="eyebrow">音色管理</p><h2 id="voiceDialogTitle">重命名音色</h2></div>
+      <button class="icon-button" type="button" data-close-dialog="voiceDialog" aria-label="关闭音色窗口"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <form id="voiceForm" class="stack-form">
+      <label for="voiceRenameInput">显示名称</label>
+      <input id="voiceRenameInput" maxlength="20" autocomplete="off" required>
+      <p class="help">名称只用于显示，不会移动模型文件。</p>
+      <div class="dialog-actions"><span></span><span></span>
+        <button class="button ghost" type="button" data-close-dialog="voiceDialog">取消</button>
+        <button class="button primary" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="voiceImportDialog" class="sheet-dialog voice-import-dialog" aria-labelledby="voiceImportDialogTitle">
+    <div class="dialog-head">
+      <div>
+        <p class="eyebrow">音色库 · 本机导入</p>
+        <h2 id="voiceImportDialogTitle">导入已有 RVC 音色</h2>
+      </div>
+      <button class="icon-button" type="button" data-close-dialog="voiceImportDialog" data-voice-import-close aria-label="关闭导入音色窗口"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <form id="voiceImportForm" class="stack-form voice-import-form" data-voice-import-form>
+      <div class="voice-import-intro">
+        <span class="voice-import-mark"><svg class="icon"><use href="#i-mic"/></svg></span>
+        <div>
+          <strong>把已经训练好的声音带进鲸鱼歌声</strong>
+          <span>选择 RVC 模型；如果原目录里有配套索引，也可以一起导入。模型只保存在这台主机。</span>
+        </div>
+      </div>
+
+      <label for="voiceImportName">显示名称</label>
+      <input id="voiceImportName" name="name" type="text" maxlength="20" autocomplete="off" required placeholder="例如：我的专属音色">
+      <p class="help">名称仅用于界面显示，最多 20 个字符，导入后可修改。</p>
+
+      <div class="voice-import-file" data-voice-import-file="model">
+        <div class="voice-import-file-head"><label for="voiceImportModel">RVC 模型文件</label><span>必选 · .pth</span></div>
+        <label class="file-picker" for="voiceImportModel">
+          <span class="file-picker-icon"><svg class="icon"><use href="#i-upload"/></svg></span>
+          <span class="file-picker-copy"><b data-voice-import-file-label="model">选择 .pth 模型文件</b><small data-voice-import-file-meta="model">文件会先上传到主机临时目录，校验成功后才会保存。</small></span>
+          <span class="file-picker-action">浏览文件</span>
+        </label>
+        <input id="voiceImportModel" class="visually-hidden" name="model" type="file" accept=".pth,application/octet-stream" required data-voice-import-input="model">
+      </div>
+
+      <div class="voice-import-file" data-voice-import-file="index">
+        <div class="voice-import-file-head"><label for="voiceImportIndex">RVC 索引文件</label><span>可选 · .index</span></div>
+        <label class="file-picker" for="voiceImportIndex">
+          <span class="file-picker-icon"><svg class="icon"><use href="#i-list"/></svg></span>
+          <span class="file-picker-copy"><b data-voice-import-file-label="index">选择配套 .index 文件</b><small data-voice-import-file-meta="index">不确定时可以留空；主机仍会校验模型本身。</small></span>
+          <span class="file-picker-action">选择文件</span>
+        </label>
+        <input id="voiceImportIndex" class="visually-hidden" name="index" type="file" accept=".index,application/octet-stream" data-voice-import-input="index">
+      </div>
+
+      <div class="voice-import-checks">
+        <span><svg class="icon"><use href="#i-check"/></svg>安全读取模型结构与音色索引，不执行模型代码</span>
+        <span><svg class="icon"><use href="#i-check"/></svg>复制到受管目录，原模型文件保持不动</span>
+        <span><svg class="icon"><use href="#i-check"/></svg>模型路径不会发送给局域网或手机页面</span>
+      </div>
+
+      <div class="voice-import-validation-note" data-voice-import-validation-note><svg class="icon"><use href="#i-info"/></svg><span>保存时，主机需要使用已配置的 RVC Python 完成只读校验。</span></div>
+      <div class="error-box voice-import-error" data-voice-import-error role="alert" hidden></div>
+      <div class="summary-note voice-import-progress" data-voice-import-progress hidden>
+        <div><b data-voice-import-progress-label>正在上传音色模型 0%</b><span data-voice-import-progress-detail>请保持页面打开</span></div>
+        <progress class="progress-track" max="100" value="0" aria-label="音色导入进度"></progress>
+      </div>
+
+      <div class="dialog-actions">
+        <span></span><span></span>
+        <button class="button ghost" type="button" data-close-dialog="voiceImportDialog" data-voice-import-close>取消</button>
+        <button id="voiceImportSubmit" class="button primary" type="submit"><svg class="icon"><use href="#i-upload"/></svg>校验并导入</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="confirmDialog" class="sheet-dialog narrow" aria-labelledby="confirmTitle">
+    <div class="dialog-head">
+      <div><p class="eyebrow">需要确认</p><h2 id="confirmTitle">确认操作</h2></div>
+      <button class="icon-button" type="button" data-confirm-value="cancel" aria-label="关闭确认窗口"><svg class="icon"><use href="#i-x"/></svg></button>
+    </div>
+    <p id="confirmMessage"></p>
+    <div class="dialog-actions"><span></span><span></span>
+      <button class="button ghost" type="button" data-confirm-value="cancel">取消</button>
+      <button id="confirmAccept" class="button danger" type="button" data-confirm-value="accept">确认</button>
+    </div>
+  </dialog>
+
+  <input id="localSongInput" type="file" class="visually-hidden" accept=".mp3,.wav,.flac,.m4a,.ogg,.aac,.opus">
+  <input id="localSongFolderInput" type="file" class="visually-hidden" accept=".mp3,.wav,.flac,.m4a,.ogg,.aac,.opus" multiple>
+  <input id="trainingAudioInput" type="file" class="visually-hidden">
+  <input id="trainingFolderInput" type="file" class="visually-hidden" multiple>
+
+  <audio id="audioEngine" preload="metadata" playsinline></audio>
+</body>
+</html>

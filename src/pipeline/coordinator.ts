@@ -1,0 +1,1459 @@
+/*! Copyright (c) 2026 Whale Song contributors.
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+ */
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { access, lstat, mkdir, rm, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  AudioPipelineError,
+  COVER_PIPELINE_VERSION,
+  CoverPipeline,
+  ProcessRunner,
+  computeRecipeHash,
+  ffprobeDurationCommand,
+  parseDuration,
+  planVoiceDelivery,
+  type CoverInput,
+  type CoverOutput,
+  type RuntimeToolchain,
+  type VoiceChoice,
+} from "../audio/index.ts";
+import {
+  BUILTIN_DFY_METADATA,
+  BUILTIN_DFY_VOICE_ID,
+  DEFAULT_SETTINGS,
+  resolveBuiltinDfyPaths,
+  type CoverRequest,
+  type PluginSettings,
+  type SongRecord,
+  type StateRoot,
+  type TrackRecord,
+  type UploadRecord,
+  type VoiceRecord,
+} from "../core/model.ts";
+import { ensureWritableDirectory } from "../core/settings.ts";
+import type { StateRepository } from "../core/store.ts";
+import {
+  anyDeliveryUncertain,
+  deliveryActionId,
+} from "../core/delivery.ts";
+import {
+  JobError,
+  type CoverWorker,
+  type CoverWorkerResult,
+  type WorkerProgress,
+} from "../jobs/queue.ts";
+import {
+  JbsouClient,
+  SongSource,
+  SourceError,
+  type AcquireResult,
+  type MusicProvider,
+  type RemoteSong,
+  type SongAsset,
+} from "../sources/index.ts";
+import {
+  ExternalEngineError,
+  externalErrorDetail,
+} from "../external/errors.ts";
+import type {
+  ExternalCoverExecutionInput,
+  ExternalCoverExecutionOutput,
+  ExternalCoverProgress,
+} from "../external/controller.ts";
+import { prepareWorkRootForAudioTools } from "./work-root.ts";
+
+export interface ExternalCoverRunner {
+  runCover(
+    input: ExternalCoverExecutionInput,
+    progress: ExternalCoverProgress,
+  ): Promise<ExternalCoverExecutionOutput>;
+  cancelCover?(
+    input: { configId?: string; externalJobId: string },
+    signal?: AbortSignal,
+  ): Promise<void>;
+}
+
+export type CoverCoordinatorOptions = {
+  repo: StateRepository;
+  dataRoot: string;
+  pipeline?: CoverPipeline;
+  source?: SongSource;
+  runner?: ProcessRunner;
+  random?: () => number;
+  external?: ExternalCoverRunner;
+  builtinExpectedHashes?: {
+    modelSha256: string;
+    indexSha256: string;
+  };
+  prepareWorkRoot?: (workRoot: string) => Promise<void>;
+};
+
+type ResolvedTools = {
+  toolchain: RuntimeToolchain;
+  fingerprint: string;
+  msstModelSha256: string;
+  karaokeModelSha256?: string;
+  rvcCliSha256?: string;
+};
+
+type FileIdentity = {
+  path: string;
+  size: number;
+  mtimeMs: number;
+  sha256?: string;
+};
+
+/**
+ * Turns one persisted cover request into a published track. It owns song
+ * acquisition, exact-byte cache reuse, runtime wiring and artifact cleanup.
+ */
+export class CoverCoordinator implements CoverWorker {
+  readonly #repo: StateRepository;
+  readonly #dataRoot: string;
+  readonly #pipeline: CoverPipeline;
+  readonly #source: SongSource;
+  readonly #runner: ProcessRunner;
+  readonly #random: () => number;
+  readonly #external: ExternalCoverRunner | undefined;
+  readonly #hashCache = new Map<string, { size: number; mtimeMs: number; hash: Promise<string> }>();
+  readonly #uploadsRoot: string;
+  readonly #workRoot: string;
+  readonly #builtinExpectedHashes: {
+    modelSha256: string;
+    indexSha256: string;
+  };
+  readonly #prepareWorkRoot: (workRoot: string) => Promise<void>;
+  #workRootReady: Promise<void> | undefined;
+
+  constructor(options: CoverCoordinatorOptions) {
+    this.#repo = options.repo;
+    this.#dataRoot = resolve(options.dataRoot);
+    this.#pipeline = options.pipeline ?? new CoverPipeline();
+    this.#runner = options.runner ?? new ProcessRunner();
+    this.#random = options.random ?? Math.random;
+    this.#external = options.external;
+    this.#uploadsRoot = resolve(this.#dataRoot, "uploads");
+    this.#workRoot = resolve(this.#dataRoot, "work");
+    this.#prepareWorkRoot = options.prepareWorkRoot ?? prepareWorkRootForAudioTools;
+    this.#builtinExpectedHashes = options.builtinExpectedHashes ?? {
+      modelSha256: BUILTIN_DFY_METADATA.modelSha256,
+      indexSha256: BUILTIN_DFY_METADATA.indexSha256,
+    };
+    this.#source =
+      options.source ??
+      new SongSource({
+        jbsou: new JbsouClient(),
+        maxLocalBytes: DEFAULT_SETTINGS.maxUploadBytes,
+      });
+  }
+
+  async run(job: Parameters<CoverWorker["run"]>[0], progress: WorkerProgress): Promise<CoverWorkerResult> {
+    const state = await this.#repo.read();
+    const settings = state.settings;
+    const execution = job.execution ?? job.request.execution ?? { backend: "local" as const };
+    const workDir = resolve(this.#workRoot, job.id);
+    assertChild(this.#workRoot, workDir);
+    try {
+      await this.#ensureWorkRoot();
+      if (!settings.directories.songs || !settings.directories.exports) {
+        throw new JobError("directories", "请先在鲸鱼歌声设置中选择原曲保存目录和成品导出目录。");
+      }
+      const songsDir = (await ensureWritableDirectory(settings.directories.songs)).path;
+      const exportsDir = (await ensureWritableDirectory(settings.directories.exports)).path;
+
+      await progress.stage("resolving", "正在寻找并检查歌曲", 3, "resolving");
+      let acquired: AcquireResult;
+      if (
+        execution.backend === "external" &&
+        execution.externalJobId &&
+        execution.sourceSongId
+      ) {
+        const song = state.songs.find(
+          (entry) => entry.id === execution.sourceSongId,
+        );
+        if (!song) {
+          throw new JobError(
+            "song",
+            "恢复外部引擎任务时找不到已记录的原曲；不会重新选歌或重复提交。",
+          );
+        }
+        acquired = {
+          asset: this.#assetFromSong(song),
+          matched: song.source === "jbsou" ? "jbsou" : "local",
+          reused: true,
+        };
+      } else {
+        acquired = await this.#acquireSong(
+          job.request,
+          settings,
+          state,
+          songsDir,
+          progress.signal,
+        );
+      }
+      const asset = acquired.asset;
+      await this.#recordSong(
+        asset,
+        job.request,
+        settings,
+        job.request.uploadIds?.length ? "upload" : undefined,
+      );
+      const sourceSha = await this.#sha256(asset.hostPath);
+      if (
+        sourceSha !== asset.sha256 ||
+        (execution.sourceSha256 !== undefined &&
+          sourceSha !== execution.sourceSha256)
+      ) {
+        throw new JobError("source_changed", "导入后的原曲内容发生变化，已停止制作。");
+      }
+
+      const voice = await this.#voiceChoice(state, job, progress.signal);
+      if (execution.backend === "external") {
+        return await this.#runExternal(
+          job,
+          progress,
+          asset,
+          sourceSha,
+          voice,
+          settings,
+          exportsDir,
+          workDir,
+          execution.configId,
+          execution.externalJobId,
+          asset.id,
+        );
+      }
+
+      const tools = await this.#resolveTools(
+        settings,
+        state,
+        job.request.keepHarmony ?? settings.keepHarmony,
+      );
+      await progress.stage("probe", "正在读取原曲时长", 7);
+      const duration = await this.#probeDuration(tools.toolchain, asset.hostPath, progress.signal);
+      if (!duration || duration <= 0) {
+        throw new JobError("probe", "无法读取这首歌曲的有效时长。");
+      }
+      const selection = this.#selectRange(job.request, duration);
+      const plannedDuration =
+        selection.kind === "clip" ? selection.durationSec : duration;
+      const voiceDelivery =
+        job.request.outputKind === "voice" ||
+        (job.request.deliverToQQ &&
+          (job.request.deliveryFormat ?? "voice") === "voice");
+      const deliveryPlan = planVoiceDelivery(plannedDuration, {
+        maxBytes: settings.maxQQVoiceBytes,
+      });
+      if (
+        voiceDelivery &&
+        !deliveryPlan.deliverable
+      ) {
+        throw new JobError(
+          "voice_too_long",
+          deliveryPlan.reason ?? "成品太长，无法作为当前 QQ 语音条发送。",
+        );
+      }
+      const rangeStartSec = selection.kind === "clip" ? selection.startSec : 0;
+      const rangeDurationSec = plannedDuration;
+      const mixEncoding =
+        voiceDelivery &&
+        deliveryPlan.encoding
+          ? deliveryPlan.encoding
+          : { sampleRate: 44100, channels: 2 as const, bitsPerSample: 16 as const };
+      const selectedVoiceRecord = state.voices.find(
+        (entry) => entry.id === job.request.voiceId,
+      );
+      const coverInput: CoverInput = {
+        sourcePath: asset.hostPath,
+        sourceSha256: sourceSha,
+        toolFingerprint: tools.fingerprint,
+        workDir,
+        finalRoot: exportsDir,
+        artifactId: job.id,
+        selection,
+        voice,
+        voiceOptions: {
+          pitchSemitones: job.request.keySemitones ?? settings.defaultKeySemitones,
+          speakerId: selectedVoiceRecord?.speakerId ?? 0,
+          indexRate:
+            voice.kind === "rvc" &&
+            selectedVoiceRecord?.origin !== "trained"
+              ? 0.75
+              : 0.33,
+          protect: 0.33,
+          rmsMixRate:
+            voice.kind === "rvc" &&
+            selectedVoiceRecord?.origin !== "trained"
+              ? 0.25
+              : 1,
+          preset: job.request.eqAndDeartifact === false ? "none" : "clean",
+        },
+        mix: {
+          leadGain: 1,
+          instrumentalGain: job.request.instrumental === false ? 0 : 1,
+          harmonyGain: 0.95,
+          preserveHarmony: job.request.keepHarmony ?? settings.keepHarmony,
+          alignLeadToOriginal: job.request.loudnessTarget ?? settings.loudnessTarget,
+          limiterLimit: 0.95,
+          sampleRate: mixEncoding.sampleRate,
+          channels: mixEncoding.channels === 1 ? 1 : 2,
+        },
+        toolchain: tools.toolchain,
+        exportMp3: true,
+      };
+      const recipeHash = computeRecipeHash(coverInput);
+      const cached = await this.#cachedTrack(state, recipeHash);
+      let output: CoverOutput;
+      if (cached) {
+        await progress.stage("cached", "已复用相同原曲与音色的成品", 96);
+        output = {
+          id: job.id,
+          recipeHash,
+          recipe: structuredClone(cached.recipe as unknown as CoverOutput["recipe"]),
+          wavPath: cached.filePath,
+          mp3Path: cached.mp3Path ?? null,
+          wavBytes: cached.sizeBytes,
+          mp3Bytes: cached.mp3SizeBytes ?? null,
+          wavSha256: cached.sha256,
+          mp3Sha256: cached.mp3Sha256 ?? null,
+          durationSec: cached.durationSec,
+          workDir,
+        };
+      } else {
+        let progressTail = Promise.resolve();
+        let lastPercent = 7;
+        output = await this.#pipeline.run(coverInput, {
+          signal: progress.signal,
+          onProgress: (event) => {
+            const percent = 8 + Math.round(Math.max(0, Math.min(100, event.percent)) * 0.87);
+            const mapped = Math.max(lastPercent, percent);
+            lastPercent = mapped;
+            progressTail = progressTail.then(() =>
+              progress.stage(stageName(event.stage), stageLabel(event.stage), mapped),
+            );
+          },
+        });
+        await progressTail;
+      }
+
+      return {
+        track: this.#trackFor({
+          job,
+          asset,
+          voice,
+          rangeStartSec,
+          rangeDurationSec,
+          durationSec: output.durationSec ?? rangeDurationSec,
+          wavPath: output.wavPath,
+          mp3Path: output.mp3Path ?? undefined,
+          mp3Bytes: output.mp3Bytes ?? undefined,
+          mp3Sha256: output.mp3Sha256 ?? undefined,
+          wavBytes: output.wavBytes,
+          wavSha256: output.wavSha256,
+          recipe: {
+            ...output.recipe,
+            recipeHash: output.recipeHash,
+            cacheReused: Boolean(cached),
+          },
+        }),
+      };
+    } catch (error) {
+      throw mapError(error);
+    } finally {
+      await this.#cleanupWork(workDir);
+    }
+  }
+
+  async #ensureWorkRoot(): Promise<void> {
+    if (!this.#workRootReady) {
+      this.#workRootReady = (async () => {
+        await mkdir(this.#workRoot, { recursive: true });
+        await this.#prepareWorkRoot(this.#workRoot);
+      })().catch(() => {
+        this.#workRootReady = undefined;
+        throw new JobError(
+          "work_permissions",
+          "音频工具无法访问临时工作目录，请检查插件目录权限。",
+          true,
+        );
+      });
+    }
+    await this.#workRootReady;
+  }
+
+  async cancel(
+    job: Parameters<NonNullable<CoverWorker["cancel"]>>[0],
+    progress: Parameters<NonNullable<CoverWorker["cancel"]>>[1],
+  ): Promise<void> {
+    const execution =
+      job.execution ?? job.request.execution ?? { backend: "local" as const };
+    if (
+      execution.backend !== "external" ||
+      !execution.externalJobId ||
+      !this.#external?.cancelCover
+    ) {
+      throw new JobError(
+        "external_cancel_unavailable",
+        "没有可取消的外部任务编号或远端接口。",
+        false,
+      );
+    }
+    try {
+      await this.#external.cancelCover(
+        {
+          ...(execution.configId ? { configId: execution.configId } : {}),
+          externalJobId: execution.externalJobId,
+        },
+        progress.signal,
+      );
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  async #runExternal(
+    job: Parameters<CoverWorker["run"]>[0],
+    progress: WorkerProgress,
+    asset: SongAsset,
+    sourceSha: string,
+    voice: VoiceChoice,
+    settings: PluginSettings,
+    exportsDir: string,
+    workDir: string,
+    configId?: string,
+    externalJobId?: string,
+    sourceSongId?: string,
+  ): Promise<CoverWorkerResult> {
+    if (!this.#external) {
+      throw new JobError("external_unavailable", "外部翻唱服务尚未就绪。");
+    }
+    const duration =
+      asset.durationSec !== undefined &&
+      Number.isFinite(asset.durationSec) &&
+      asset.durationSec > 0
+        ? asset.durationSec
+        : undefined;
+    let selection: CoverInput["selection"];
+    let plannedDuration: number | undefined;
+    if (duration !== undefined) {
+      selection = this.#selectRange(job.request, duration);
+      plannedDuration =
+        selection.kind === "clip" ? selection.durationSec : duration;
+    } else if (job.request.outputKind === "full") {
+      selection = { kind: "full" };
+    } else {
+      const requested = Math.max(
+        5,
+        Math.min(600, job.request.clipDurationSec ?? 30),
+      );
+      const start = job.request.clipStartSec ?? 0;
+      if (!Number.isFinite(start) || start < 0) {
+        throw new JobError("clip_range", "片段起点无效。");
+      }
+      selection = {
+        kind: "clip",
+        startSec: start,
+        durationSec: requested,
+      };
+      plannedDuration = requested;
+    }
+    if (
+      plannedDuration !== undefined &&
+      (job.request.outputKind === "voice" ||
+        (job.request.deliverToQQ &&
+          (job.request.deliveryFormat ?? "voice") === "voice"))
+    ) {
+      const delivery = planVoiceDelivery(plannedDuration, {
+        maxBytes: settings.maxQQVoiceBytes,
+      });
+      if (!delivery.deliverable) {
+        throw new JobError(
+          "voice_too_long",
+          delivery.reason ?? "成品太长，无法作为当前 QQ 语音条发送。",
+        );
+      }
+    }
+
+    const externalProgress: ExternalCoverProgress = {
+      signal: progress.signal,
+      stage: (name, label, value, status) =>
+        progress.stage(name, label, value, status),
+      ...(progress.isUserCancellation
+        ? { isUserCancellation: progress.isUserCancellation }
+        : {}),
+    };
+    const output = await this.#external.runCover(
+      {
+        jobId: job.id,
+        ...(configId ? { configId } : {}),
+        ...(externalJobId ? { externalJobId } : {}),
+        ...(sourceSongId ? { sourceSongId } : {}),
+        request: job.request,
+        sourcePath: asset.hostPath,
+        sourceName: asset.filename,
+        sourceMime: asset.mime,
+        sourceSha256: sourceSha,
+        ...(duration !== undefined ? { sourceDurationSec: duration } : {}),
+        selection,
+        voice,
+        settings,
+        exportsDir,
+        workDir,
+        maxResultBytes: settings.maxDownloadBytes,
+      },
+      externalProgress,
+    );
+    const fallbackDuration =
+      plannedDuration ?? output.audio.durationSec;
+    return {
+      track: this.#trackFor({
+        job,
+        asset,
+        voice,
+        rangeStartSec: selection.kind === "clip" ? selection.startSec : 0,
+        rangeDurationSec: fallbackDuration,
+        durationSec: output.audio.durationSec,
+        wavPath: output.audio.wavPath,
+        mp3Path: output.audio.mp3Path,
+        mp3Bytes: output.audio.mp3Bytes,
+        mp3Sha256: output.audio.mp3Sha256,
+        wavBytes: output.audio.wavBytes,
+        wavSha256: output.audio.wavSha256,
+        recipe: {
+          ...output.recipe,
+          recipeHash: output.recipeHash,
+          cacheReused: false,
+        },
+      }),
+    };
+  }
+
+  #trackFor(options: {
+    job: Parameters<CoverWorker["run"]>[0];
+    asset: SongAsset;
+    voice: VoiceChoice;
+    rangeStartSec: number;
+    rangeDurationSec: number;
+    durationSec: number;
+    wavPath: string;
+    mp3Path?: string;
+    mp3Bytes?: number;
+    mp3Sha256?: string;
+    wavBytes: number;
+    wavSha256: string;
+    recipe: Record<string, unknown>;
+  }): TrackRecord {
+    const now = new Date().toISOString();
+    const deliveryFormat = options.job.request.deliveryFormat ?? "voice";
+    const mp3Ready =
+      Boolean(options.mp3Path) &&
+      Number.isSafeInteger(options.mp3Bytes) &&
+      (options.mp3Bytes ?? 0) > 0 &&
+      typeof options.mp3Sha256 === "string" &&
+      /^[a-f0-9]{64}$/.test(options.mp3Sha256);
+    return {
+      id: options.job.id,
+      title: options.asset.title,
+      artist: options.asset.artist,
+      songId: options.asset.id,
+      voiceId: options.voice.id,
+      voiceName: options.voice.name,
+      outputKind: options.job.request.outputKind,
+      rangeStartSec: options.rangeStartSec,
+      rangeDurationSec: options.rangeDurationSec,
+      durationSec: options.durationSec,
+      format: "wav",
+      mimeType: "audio/wav",
+      sizeBytes: options.wavBytes,
+      sha256: options.wavSha256,
+      createdAt: now,
+      filePath: options.wavPath,
+      ...(mp3Ready
+        ? {
+            mp3Path: options.mp3Path!,
+            mp3SizeBytes: options.mp3Bytes!,
+            mp3Sha256: options.mp3Sha256!,
+          }
+        : options.mp3Path
+          ? { mp3Path: options.mp3Path }
+          : {}),
+      recipe: options.recipe,
+      delivery: {
+        state: options.job.request.deliverToQQ ? "pending" : "not_requested",
+        actionId: options.job.request.deliverToQQ
+          ? deliveryActionId(options.job.id, deliveryFormat)
+          : "not-requested",
+        format: deliveryFormat,
+        ...(deliveryFormat === "file"
+          ? { attempt: 0, ...(mp3Ready ? { fileSizeBytes: options.mp3Bytes! } : {}) }
+          : {}),
+        fileSha256:
+          deliveryFormat === "file" && mp3Ready
+            ? options.mp3Sha256!
+            : options.wavSha256,
+        updatedAt: now,
+      },
+      deliveries: {
+        [deliveryFormat]: {
+          state: options.job.request.deliverToQQ ? "pending" : "not_requested",
+          actionId: options.job.request.deliverToQQ
+            ? deliveryActionId(options.job.id, deliveryFormat)
+            : "not-requested",
+          format: deliveryFormat,
+          ...(deliveryFormat === "file"
+            ? {
+                attempt: 0,
+                ...(mp3Ready
+                  ? { fileSizeBytes: options.mp3Bytes! }
+                  : {}),
+              }
+            : {}),
+          fileSha256:
+            deliveryFormat === "file" && mp3Ready
+              ? options.mp3Sha256!
+              : options.wavSha256,
+          updatedAt: now,
+        },
+      },
+    };
+  }
+
+  async importUploadedSong(uploadId: string, signal: AbortSignal): Promise<SongAsset> {
+    const state = await this.#repo.read();
+    if (!state.settings.directories.songs) {
+      throw new JobError("directories", "请先选择原曲保存目录。");
+    }
+    const destination = (await ensureWritableDirectory(state.settings.directories.songs)).path;
+    const upload = state.uploads.find(
+      (entry) => entry.id === uploadId && entry.purpose === "song",
+    );
+    if (!upload) throw new JobError("upload", "找不到已上传的歌曲。");
+    const asset = await this.#source.importLocalFile(upload.tempPath, destination, {
+      signal,
+      allowedRoots: [this.#uploadsRoot],
+      title: upload.name.replace(/\.[^.]+$/, ""),
+    });
+    await this.#recordSong(
+      asset,
+      { siteUrl: state.settings.siteUrl },
+      state.settings,
+      "upload",
+    );
+    return asset;
+  }
+
+  async searchSite(
+    query: string,
+    options: {
+      siteUrl?: string;
+      provider?: MusicProvider;
+      page?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<{ adapter: "jbsou"; songs: RemoteSong[] }> {
+    try {
+      return await this.#source.searchSite(query, options);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  async importRemoteSong(
+    song: RemoteSong,
+    request: Pick<CoverRequest, "siteUrl">,
+    signal: AbortSignal,
+  ): Promise<SongAsset> {
+    const state = await this.#repo.read();
+    if (request.siteUrl) this.#source.supportedSite(request.siteUrl);
+    if (!state.settings.directories.songs) {
+      throw new JobError("directories", "请先选择原曲保存目录。");
+    }
+    const destination = (await ensureWritableDirectory(state.settings.directories.songs)).path;
+    try {
+      const asset = await this.#source.importRemote(song, destination, { signal });
+      if (state.settings.runtime.ffprobePath) {
+        const duration = await this.#probeDuration(
+          await this.#resolveProbeOnly(state.settings),
+          asset.hostPath,
+          signal,
+        ).catch(() => null);
+        if (duration !== null) asset.durationSec = duration;
+      }
+      await this.#recordSong(
+        asset,
+        { siteUrl: request.siteUrl ?? state.settings.siteUrl },
+        state.settings,
+      );
+      return asset;
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  async acquireForAction(
+    request: Pick<CoverRequest, "songQuery" | "random" | "siteUrl" | "folder">,
+    signal: AbortSignal,
+  ): Promise<AcquireResult> {
+    const state = await this.#repo.read();
+    if (!state.settings.directories.songs) {
+      throw new JobError("directories", "请先选择原曲保存目录。");
+    }
+    const destination = (await ensureWritableDirectory(state.settings.directories.songs)).path;
+    if (request.siteUrl) this.#source.supportedSite(request.siteUrl);
+    try {
+      const result =
+        request.folder && request.songQuery
+          ? await this.#acquireFromFolder(request, state.settings, destination, signal)
+          : !request.songQuery || request.random
+            ? await this.#source.acquireRandom({
+                destinationDir: destination,
+                localDirectory: request.folder ?? destination,
+                searchTerms: state.settings.randomSearchTerms,
+                signal,
+              })
+            : await this.#source.findOrAcquire({
+                query: request.songQuery,
+                destinationDir: destination,
+                localDirectory: request.folder ?? destination,
+                signal,
+              });
+      await this.#recordSong(result.asset, request, state.settings);
+      return result;
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  async #acquireSong(
+    request: CoverRequest,
+    settings: PluginSettings,
+    state: StateRoot,
+    destination: string,
+    signal: AbortSignal,
+  ): Promise<AcquireResult> {
+    try {
+      if (request.songId) {
+        const song = state.songs.find((entry) => entry.id === request.songId);
+        if (!song) throw new JobError("song", "找不到选择的本机歌曲。");
+        const asset = this.#assetFromSong(song);
+        return { asset, matched: song.source === "jbsou" ? "jbsou" : "local", reused: true };
+      }
+      if (request.uploadIds?.length) {
+        if (request.uploadIds.length !== 1) {
+          throw new JobError("request", "一次翻唱只能选择一首原曲。");
+        }
+        const upload = this.#upload(state, request.uploadIds[0]!, "song");
+        const asset = await this.#source.importLocalFile(upload.tempPath, destination, {
+          signal,
+          allowedRoots: [this.#uploadsRoot],
+          title: stripExtension(upload.name),
+        });
+        return { asset, matched: "local", reused: false };
+      }
+      if (request.siteUrl) this.#source.supportedSite(request.siteUrl);
+      if (request.folder && !request.songQuery) {
+        return await this.#source.acquireRandom({
+          destinationDir: destination,
+          localDirectory: request.folder,
+          searchTerms: settings.randomSearchTerms,
+          signal,
+        });
+      }
+      if (request.folder && request.songQuery) {
+        return await this.#source.findOrAcquire({
+          query: request.songQuery,
+          destinationDir: destination,
+          localDirectory: request.folder,
+          signal,
+        });
+      }
+      if (request.random || !request.songQuery) {
+        return await this.#source.acquireRandom({
+          destinationDir: destination,
+          localDirectory: destination,
+          searchTerms: settings.randomSearchTerms,
+          signal,
+        });
+      }
+      return await this.#source.findOrAcquire({
+        query: request.songQuery,
+        destinationDir: destination,
+        localDirectory: destination,
+        signal,
+      });
+    } catch (error) {
+      if (signal.aborted) throw new JobError("cancelled", "任务已取消。");
+      throw error;
+    }
+  }
+
+  async #acquireFromFolder(
+    request: Pick<CoverRequest, "songQuery" | "siteUrl" | "folder">,
+    settings: PluginSettings,
+    destination: string,
+    signal: AbortSignal,
+  ): Promise<AcquireResult> {
+    const query = request.songQuery!;
+    const folder = request.folder!;
+    if (!isAbsolute(folder)) throw new JobError("folder", "原曲文件夹路径无效。");
+    const hit = await this.#source.importLocalMatch(query, folder, destination, { signal });
+    if (hit) return { asset: hit, matched: "local", reused: false };
+    return this.#source.findOrAcquire({
+      query,
+      destinationDir: destination,
+      signal,
+    });
+  }
+
+  #upload(state: StateRoot, id: string, purpose: UploadRecord["purpose"]): UploadRecord {
+    if (!/^[a-f0-9-]{16,64}$/i.test(id)) throw new JobError("upload", "上传标识无效。");
+    const upload = state.uploads.find((entry) => entry.id === id && entry.purpose === purpose);
+    if (!upload) throw new JobError("upload", "找不到对应的上传音频。");
+    return upload;
+  }
+
+  #assetFromSong(song: StateRoot["songs"][number]): SongAsset {
+    return {
+      id: song.id,
+      title: song.title,
+      artist: song.artist,
+      source: song.source === "jbsou" ? "jbsou" : "local",
+      filename: song.localPath.split(/[\\/]/).at(-1) ?? song.id,
+      hostPath: song.localPath,
+      extension: extensionFor(song.localPath),
+      mime: mimeFor(song.localPath),
+      bytes: song.sizeBytes,
+      sha256: song.sha256,
+      acquiredAt: song.createdAt,
+      ...(song.durationSec ? { durationSec: song.durationSec } : {}),
+    };
+  }
+
+  async #recordSong(
+    asset: SongAsset,
+    request: Pick<CoverRequest, "siteUrl">,
+    settings: PluginSettings,
+    sourceOverride?: SongRecord["source"],
+  ): Promise<void> {
+    await this.#repo.update((state) => {
+      if (state.songs.some((song) => song.id === asset.id)) return;
+      const partialJbsou = asset.source === "jbsou";
+      const record: SongRecord = {
+        id: asset.id,
+        title: asset.title,
+        artist: asset.artist,
+        source: partialJbsou
+          ? "jbsou"
+          : sourceOverride ??
+            (asset.hostPath.startsWith(`${this.#uploadsRoot}${sep}`)
+              ? "upload"
+              : "local-folder"),
+        ...(partialJbsou ? { sourceSite: "jbsou" as const } : {}),
+        ...(partialJbsou ? { sourceUrl: request.siteUrl ?? settings.siteUrl } : {}),
+        sha256: asset.sha256,
+        durationSec: asset.durationSec ?? null,
+        sizeBytes: asset.bytes,
+        createdAt: asset.acquiredAt,
+        localPath: asset.hostPath,
+      };
+      state.songs.unshift(record);
+      if (state.songs.length > 1000) state.songs.length = 1000;
+    });
+  }
+
+  async #probeDuration(
+    toolchain: RuntimeToolchain,
+    sourcePath: string,
+    signal: AbortSignal,
+  ): Promise<number | null> {
+    const command = ffprobeDurationCommand(toolchain, sourcePath);
+    const result = await this.#runner.run({
+      executable: command.executable,
+      args: command.args,
+      ...(command.cwd ? { cwd: command.cwd } : {}),
+      timeoutMs: 30_000,
+      signal,
+      maxOutputBytes: 256 * 1024,
+    });
+    if (result.cancelled || result.timedOut || result.exitCode !== 0) {
+      throw new JobError("probe", "无法读取这首歌曲的有效时长。");
+    }
+    return parseDuration(result.stdout) ?? parseDuration(result.stderr);
+  }
+
+  #selectRange(
+    request: CoverRequest,
+    sourceDuration: number,
+  ): CoverInput["selection"] {
+    if (request.outputKind === "full") return { kind: "full" };
+    const requested = Math.max(5, Math.min(600, request.clipDurationSec ?? 30));
+    const duration = Math.min(requested, sourceDuration);
+    let start = request.clipStartSec;
+    if (start === undefined) {
+      const maxStart = Math.max(0, sourceDuration - duration);
+      const random = Math.max(0, Math.min(0.999999, this.#random()));
+      start = maxStart > 0 ? Math.floor(random * maxStart * 10) / 10 : 0;
+    }
+    if (!Number.isFinite(start) || start < 0 || start + duration > sourceDuration + 0.05) {
+      throw new JobError("clip_range", "片段范围超出了这首歌曲的时长。");
+    }
+    return { kind: "clip", startSec: Math.min(start, sourceDuration - duration), durationSec: duration };
+  }
+
+  async #voiceChoice(
+    state: Pick<StateRoot, "voices" | "settings">,
+    job: Parameters<CoverWorker["run"]>[0],
+    signal: AbortSignal,
+  ): Promise<VoiceChoice> {
+    const voice = state.voices.find((entry) => entry.id === job.request.voiceId);
+    if (!voice || voice.status !== "ready") throw new JobError("voice", "所选音色尚未就绪。");
+    if (voice.kind === "source-passthrough") {
+      return {
+        kind: "source-passthrough",
+        id: voice.id,
+        name: voice.name,
+        fingerprint: sha256("whale-song:source-passthrough:v1"),
+      };
+    }
+    if (voice.kind === "builtin-rvc") {
+      if (voice.id !== BUILTIN_DFY_VOICE_ID) {
+        throw new JobError("voice", "内置音色标识无效，已拒绝使用。");
+      }
+      if (
+        typeof voice.storageRoot !== "string" ||
+        !isAbsolute(voice.storageRoot)
+      ) {
+        throw new JobError(
+          "builtin_voice",
+          "内置大肥鱼音色尚未下载安装，请先到首次准备页完成一键安装。",
+        );
+      }
+      const paths = resolveBuiltinDfyPaths(voice.storageRoot);
+      if (
+        typeof voice.modelPath !== "string" ||
+        typeof voice.indexPath !== "string" ||
+        resolve(voice.modelPath) !== paths.modelPath ||
+        resolve(voice.indexPath) !== paths.indexPath
+      ) {
+        throw new JobError(
+          "builtin_voice",
+          "内置大肥鱼音色的安装路径与固定目录不一致，请重新下载安装。",
+        );
+      }
+      const modelSha256 = await this.#verifyBuiltinVoiceAsset(
+        paths.directory,
+        paths.modelPath,
+        "模型",
+        this.#builtinExpectedHashes.modelSha256,
+        signal,
+      );
+      const indexSha256 = await this.#verifyBuiltinVoiceAsset(
+        paths.directory,
+        paths.indexPath,
+        "索引",
+        this.#builtinExpectedHashes.indexSha256,
+        signal,
+      );
+      return {
+        kind: "rvc",
+        id: voice.id,
+        name: voice.name,
+        modelPath: paths.modelPath,
+        modelSha256,
+        indexPath: paths.indexPath,
+        indexSha256,
+        fingerprint: sha256(`${modelSha256}:${indexSha256 ?? ""}`),
+      };
+    }
+    if (!voice.modelPath) throw new JobError("voice", "这个音色缺少模型文件。");
+    const voiceRoot = voice.storageRoot ?? state.settings.directories.voices;
+    if (!voiceRoot || !isAbsolute(voiceRoot)) {
+      throw new JobError("voice_directory", "请先选择保存自训音色的模型目录。");
+    }
+    this.#assertVoiceAsset(voiceRoot, voice.modelPath, "模型");
+    if (signal.aborted) throw new JobError("cancelled", "任务已取消。");
+    const modelSha256 = await this.#sha256(voice.modelPath);
+    if (voice.modelSha256 && modelSha256 !== voice.modelSha256) {
+      throw new JobError("voice_changed", "模型文件与保存记录不一致，已拒绝使用。");
+    }
+    let indexPath: string | undefined;
+    let indexSha256: string | undefined;
+    if (voice.indexPath) {
+      this.#assertVoiceAsset(voiceRoot, voice.indexPath, "索引");
+      indexPath = voice.indexPath;
+      indexSha256 = await this.#sha256(indexPath);
+      if (voice.indexSha256 && indexSha256 !== voice.indexSha256) {
+        throw new JobError("voice_changed", "音色索引与保存记录不一致，已拒绝使用。");
+      }
+    }
+    return {
+      kind: "rvc",
+      id: voice.id,
+      name: voice.name,
+      modelPath: voice.modelPath,
+      modelSha256,
+      ...(indexPath ? { indexPath } : {}),
+      ...(indexSha256 ? { indexSha256 } : {}),
+      fingerprint: sha256(`${modelSha256}:${indexSha256 ?? ""}`),
+    };
+  }
+
+  async #resolveProbeOnly(settings: PluginSettings): Promise<RuntimeToolchain> {
+    const ffprobe = await requireFile(settings.runtime.ffprobePath, "FFprobe");
+    return {
+      ffmpeg: settings.runtime.ffmpegPath || ffprobe,
+      ffprobe,
+      msst: {
+        executable: "",
+        root: "",
+        script: "",
+        modelType: "unused",
+        configPath: "",
+        checkpointPath: "",
+      },
+    };
+  }
+
+  async #resolveTools(
+    settings: PluginSettings,
+    state: StateRoot,
+    wantsHarmony: boolean,
+  ): Promise<ResolvedTools> {
+    const runtime = settings.runtime;
+    const ffmpeg = await requireFile(runtime.ffmpegPath, "FFmpeg");
+    const ffprobe = await requireFile(runtime.ffprobePath, "FFprobe");
+    const msstPython = await requireFile(runtime.msstPythonPath, "MSST Python");
+    const msstScript = await requireFile(runtime.msstScriptPath, "MSST 脚本");
+    const msstModel = await requireFile(runtime.msstModelPath, "MSST 模型");
+    const msstRoot = runtime.msstRoot ? resolve(runtime.msstRoot) : dirname(msstScript);
+    const msstConfig = await requireFile(
+      runtime.msstConfigPath || inferMsstConfig(msstRoot, msstModel),
+      "MSST 配置",
+    );
+    const msst: RuntimeToolchain["msst"] = {
+      executable: msstPython,
+      root: msstRoot,
+      script: msstScript,
+      modelType: runtime.msstModelType || "mel_band_roformer",
+      configPath: msstConfig,
+      checkpointPath: msstModel,
+    };
+    let karaoke: RuntimeToolchain["karaoke"];
+    let karaokeModelSha256: string | undefined;
+    if (runtime.karaokeScriptPath || runtime.karaokeModelPath) {
+      const karaokePython = await requireFile(
+        runtime.msstPythonPath,
+        "和声分离 Python",
+      );
+      const karaokeScript = await requireFile(runtime.karaokeScriptPath, "和声分离脚本");
+      const karaokeModel = await requireFile(runtime.karaokeModelPath, "和声分离模型");
+      const karaokeRoot = runtime.karaokeRoot ? resolve(runtime.karaokeRoot) : dirname(karaokeScript);
+      const karaokeConfig = await requireFile(
+        runtime.karaokeConfigPath || inferKaraokeConfig(karaokeRoot, karaokeModel),
+        "和声分离配置",
+      );
+      karaoke = {
+        executable: karaokePython,
+        root: karaokeRoot,
+        script: karaokeScript,
+        modelType: runtime.karaokeModelType || "mel_band_roformer",
+        configPath: karaokeConfig,
+        checkpointPath: karaokeModel,
+      };
+      karaokeModelSha256 = await this.#sha256(karaokeModel);
+    } else if (wantsHarmony) {
+      throw new JobError("harmony_config", "已开启保留和声，但尚未配置主唱与和声分离模型。");
+    }
+    let rvc: RuntimeToolchain["rvc"];
+    let rvcCliSha256: string | undefined;
+    const hasCustomVoice = state.voices.some(
+      (voice) => voice.status === "ready" && voice.kind === "custom-rvc",
+    );
+    if (runtime.rvcCliPath || runtime.rvcPythonPath) {
+      const rvcPython = await requireFile(runtime.rvcPythonPath, "RVC Python");
+      const rvcCli = await requireFile(runtime.rvcCliPath, "RVC CLI");
+      const rvcRoot = runtime.rvcRoot ? resolve(runtime.rvcRoot) : dirname(dirname(rvcCli));
+      rvc = {
+        executable: rvcPython,
+        root: rvcRoot,
+        cliPath: rvcCli,
+      };
+      rvcCliSha256 = await this.#fileHashCached(rvcCli);
+    } else if (hasCustomVoice) {
+      throw new JobError("rvc_config", "已存在自训音色，但尚未配置 RVC Python 与 CLI。");
+    }
+    const msstModelSha256 = await this.#fileHashCached(msstModel);
+    const msstConfigSha = await this.#fileHashCached(msstConfig);
+    const karaokeConfigSha = karaoke
+      ? await this.#fileHashCached(karaoke.configPath)
+      : undefined;
+    const fingerprints: Record<string, unknown> = {
+      pipelineVersion: COVER_PIPELINE_VERSION,
+      ffmpeg: await this.#fileIdentity(ffmpeg),
+      ffprobe: await this.#fileIdentity(ffprobe),
+      msstPython: await this.#fileIdentity(msstPython),
+      msstScript: await this.#fileIdentity(msstScript),
+      msstModelSha256,
+      msstConfigSha256: msstConfigSha,
+      karaokeModelSha256,
+      karaokeConfigSha256: karaokeConfigSha,
+      rvcPython: runtime.rvcPythonPath
+        ? await this.#fileIdentity(runtime.rvcPythonPath)
+        : null,
+      rvcCliSha256,
+    };
+    const toolchain: RuntimeToolchain = {
+      ffmpeg,
+      ffprobe,
+      msst,
+      ...(karaoke ? { karaoke } : {}),
+      ...(rvc ? { rvc } : {}),
+    };
+    return {
+      toolchain,
+      fingerprint: sha256(JSON.stringify(fingerprints)),
+      msstModelSha256,
+      ...(karaokeModelSha256 ? { karaokeModelSha256 } : {}),
+      ...(rvcCliSha256 ? { rvcCliSha256 } : {}),
+    };
+  }
+
+  async #cachedTrack(state: StateRoot, recipeHash: string): Promise<TrackRecord | undefined> {
+    const candidates = state.tracks.filter(
+      (track) =>
+        track.recipe.recipeHash === recipeHash &&
+        track.mimeType === "audio/wav" &&
+        !anyDeliveryUncertain(track),
+    );
+    for (const candidate of candidates) {
+      try {
+        const info = await stat(candidate.filePath);
+        if (info.isFile() && info.size === candidate.sizeBytes) {
+          const sha = await this.#sha256(candidate.filePath);
+          if (sha === candidate.sha256) {
+            if (candidate.mp3Path) {
+              const mp3Info = await stat(candidate.mp3Path);
+              if (!mp3Info.isFile()) continue;
+              const mp3Sha = await this.#sha256(candidate.mp3Path);
+              if (
+                (candidate.mp3SizeBytes !== undefined &&
+                  candidate.mp3SizeBytes !== mp3Info.size) ||
+                (candidate.mp3Sha256 !== undefined &&
+                  candidate.mp3Sha256 !== mp3Sha)
+              ) {
+                continue;
+              }
+              return {
+                ...structuredClone(candidate),
+                mp3SizeBytes: mp3Info.size,
+                mp3Sha256: mp3Sha,
+              };
+            }
+            if (
+              candidate.mp3SizeBytes !== undefined ||
+              candidate.mp3Sha256 !== undefined
+            ) {
+              continue;
+            }
+            return candidate;
+          }
+        }
+      } catch {
+        // A removed export is a cache miss and will be rebuilt.
+      }
+    }
+    return undefined;
+  }
+
+  async #fileIdentity(path: string): Promise<FileIdentity> {
+    const info = await stat(path);
+    return { path: resolve(path), size: info.size, mtimeMs: info.mtimeMs };
+  }
+
+  async #fileHashCached(path: string): Promise<string> {
+    return this.#sha256(path);
+  }
+
+  async #sha256(path: string): Promise<string> {
+    const resolved = resolve(path);
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    const info = await stat(resolved);
+    const existing = this.#hashCache.get(key);
+    if (existing?.size === info.size && existing.mtimeMs === info.mtimeMs) {
+      return existing.hash;
+    }
+    const hash = (async () => {
+        const hash = createHash("sha256");
+        for await (const chunk of createReadStream(resolved)) hash.update(chunk as Buffer);
+        return hash.digest("hex");
+    })();
+    this.#hashCache.set(key, { size: info.size, mtimeMs: info.mtimeMs, hash });
+    hash.catch(() => {
+      const current = this.#hashCache.get(key);
+      if (current?.hash === hash) this.#hashCache.delete(key);
+    });
+    return hash;
+  }
+
+  #assertVoiceAsset(root: string, path: string, label: string): void {
+    try {
+      assertChild(root, path);
+    } catch {
+      throw new JobError(
+        "voice_path",
+        `音色${label}不在当前音色模型目录中，已拒绝使用。`,
+      );
+    }
+  }
+
+  async #verifyBuiltinVoiceAsset(
+    root: string,
+    path: string,
+    label: string,
+    expectedSha256: string,
+    signal: AbortSignal,
+  ): Promise<string> {
+    this.#assertVoiceAsset(root, path, label);
+    if (signal.aborted) throw new JobError("cancelled", "任务已取消。");
+    try {
+      const directoryInfo = await lstat(root);
+      const info = await lstat(path);
+      if (
+        !directoryInfo.isDirectory() ||
+        directoryInfo.isSymbolicLink() ||
+        !info.isFile() ||
+        info.isSymbolicLink()
+      ) {
+        throw new Error("not ordinary built-in voice files");
+      }
+    } catch {
+      throw new JobError(
+        "builtin_voice",
+        `内置大肥鱼音色缺少${label}文件，请在首次准备页重新下载安装。`,
+      );
+    }
+    const actualSha256 = await this.#sha256(path);
+    if (actualSha256 !== expectedSha256) {
+      throw new JobError(
+        "builtin_voice",
+        `内置大肥鱼音色的${label}文件已损坏或发生变化，请重新下载安装。`,
+      );
+    }
+    return actualSha256;
+  }
+
+  async #cleanupWork(workDir: string): Promise<void> {
+    const absolute = resolve(workDir);
+    assertChild(this.#workRoot, absolute);
+    await rm(absolute, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+function requireFile(path: string, label: string): Promise<string>;
+async function requireFile(path: string, label: string): Promise<string> {
+  if (!path || !isAbsolute(path)) {
+    throw new JobError("runtime", `尚未在设置中选择${label}。`);
+  }
+  const absolute = resolve(path);
+  try {
+    const info = await stat(absolute);
+    if (!info.isFile()) throw new Error("not file");
+    await access(absolute, constants.R_OK);
+    return absolute;
+  } catch {
+    throw new JobError("runtime", `设置的${label}不存在或不可读取。`);
+  }
+}
+
+function inferMsstConfig(root: string, model: string): string {
+  const lower = model.toLowerCase();
+  if (lower.includes("melbandroformer_kim")) {
+    return join(root, "configs", "config_vocals_mel_band_roformer_kim.yaml");
+  }
+  throw new JobError("runtime", "MSST 配置路径尚未填写，当前模型文件名无法自动识别配置。");
+}
+
+function inferKaraokeConfig(root: string, model: string): string {
+  const lower = model.toLowerCase();
+  if (lower.includes("karaoke_becruily")) {
+    return join(root, "configs", "config_karaoke_becruily.yaml");
+  }
+  throw new JobError("runtime", "和声分离配置路径尚未填写，当前模型文件名无法自动识别配置。");
+}
+
+function stageName(stage: string): string {
+  return stage === "postprocess" ? "postprocess" : stage;
+}
+
+function stageLabel(stage: string): string {
+  return (
+    {
+      probe: "检查原曲",
+      clip: "截取翻唱片段",
+      separate: "分离人声与伴奏",
+      harmony: "拆分主唱与和声",
+      convert: "转换所选音色",
+      postprocess: "清理电音并匹配响度",
+      mix: "混合主唱、伴奏与和声",
+      export: "校验并导出成品",
+    } as Record<string, string>
+  )[stage] ?? "正在处理音频";
+}
+
+function mapError(error: unknown): JobError {
+  if (error instanceof JobError) return error;
+  if (error instanceof ExternalEngineError) {
+    if (error.code === "voice_too_long") {
+      return new JobError(
+        "voice_too_long",
+        externalErrorDetail(error.code),
+        false,
+      );
+    }
+    if (error.code === "request_cancelled") {
+      return new JobError("cancelled", "任务已取消。", false);
+    }
+    if (error.submissionUncertain || error.code === "submission_uncertain") {
+      return new JobError(
+        "external_submission_uncertain",
+        externalErrorDetail("submission_uncertain"),
+        false,
+      );
+    }
+    return new JobError(
+      `external_${error.code}`,
+      externalErrorDetail(error.code),
+      error.retryable,
+    );
+  }
+  if (error instanceof SourceError) {
+    const messages: Partial<Record<SourceError["code"], string>> = {
+      cancelled: "任务已取消。",
+      unsupported_site: error.message,
+      unsafe_url: "歌曲来源没有通过安全地址检查。",
+      not_found: error.message,
+      file_type: "下载的文件不是受支持的音频。",
+      file_size: "歌曲文件超过大小上限。",
+      path: "选择的本地音频路径无效。",
+      storage: "无法把歌曲保存到所选目录。",
+    };
+    return new JobError(
+      `source_${error.code}`,
+      messages[error.code] ?? "歌曲来源暂时不可用。",
+      error.retryable || error.code === "network",
+    );
+  }
+  if (error instanceof AudioPipelineError) {
+    const details = errorChainText(error);
+    if (
+      /WinError\s*5\b|拒绝访问|PermissionError:\s*\[Errno\s+13\]|Permission denied.*(?:work|stages|separation|rvc|mix)/i.test(
+        details,
+      )
+    ) {
+      return new JobError(
+        "audio_work_permissions",
+        "音频工具无法访问临时工作目录或所需文件，请检查插件目录权限。",
+        true,
+      );
+    }
+    if (
+      /CUDA out of memory|OutOfMemoryError|CUBLAS_STATUS_ALLOC_FAILED|not enough memory/i.test(
+        details,
+      )
+    ) {
+      return new JobError(
+        "audio_gpu_memory",
+        "显卡显存不足；请关闭占用显卡的程序后重试。",
+        true,
+      );
+    }
+    const labels: Record<string, string> = {
+      INVALID_INPUT: "音频参数或片段范围无效。",
+      SOURCE_MISSING: "原曲文件已经不可读取。",
+      TOOL_FAILED: "音频工具执行失败，请检查运行环境设置。",
+      TOOL_TIMEOUT: "音频处理超时。",
+      CANCELLED: "任务已取消。",
+      MISSING_OUTPUT: "音频工具没有生成预期文件。",
+      HARMONY_MODEL_MISSING: "保留和声需要配置和声分离模型。",
+      RVC_MODEL_REQUIRED: "所选 RVC 音色需要先配置本机 RVC 推理环境。",
+      EXPORT_FAILED: "成品导出失败。",
+      PUBLISH_FAILED: "成品发布失败，未发布不完整文件。",
+    };
+    return new JobError(
+      `audio_${error.code.toLowerCase()}`,
+      labels[error.code] ?? "音频处理失败。",
+      error.code !== "CANCELLED",
+    );
+  }
+  return new JobError("worker", "制作过程中发生错误；未发布半成品。", true);
+}
+
+function errorChainText(error: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current !== undefined; depth += 1) {
+    if (current instanceof Error) {
+      parts.push(current.message);
+      current = current.cause;
+    } else {
+      parts.push(String(current));
+      break;
+    }
+  }
+  return parts.join("\n");
+}
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function assertChild(root: string, target: string): void {
+  const base = resolve(root);
+  const absolute = resolve(target);
+  const rel = relative(
+    process.platform === "win32" ? base.toLowerCase() : base,
+    process.platform === "win32" ? absolute.toLowerCase() : absolute,
+  );
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new JobError("path", "插件数据路径越界，已拒绝访问。");
+  }
+}
+
+function stripExtension(name: string): string {
+  return name.replace(/\.[^.]+$/, "");
+}
+
+function extensionFor(path: string): SongAsset["extension"] {
+  const extension = path.split(".").at(-1)?.toLowerCase();
+  if (
+    extension === "wav" ||
+    extension === "flac" ||
+    extension === "ogg" ||
+    extension === "m4a" ||
+    extension === "mp3" ||
+    extension === "opus" ||
+    extension === "aac"
+  ) {
+    return `.${extension}` as SongAsset["extension"];
+  }
+  return ".mp3";
+}
+
+function mimeFor(path: string): string {
+  const extension = extensionFor(path);
+  return (
+    {
+      ".wav": "audio/wav",
+      ".flac": "audio/flac",
+      ".ogg": "audio/ogg",
+      ".m4a": "audio/mp4",
+      ".mp3": "audio/mpeg",
+      ".opus": "audio/opus",
+      ".aac": "audio/aac",
+    } as Record<string, string>
+  )[extension] ?? "application/octet-stream";
+}

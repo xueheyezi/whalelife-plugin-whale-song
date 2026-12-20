@@ -1,0 +1,136 @@
+# Copyright (c) 2026 Whale Song contributors.
+# SPDX-License-Identifier: AGPL-3.0-only
+# Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  WHALELIFE_REF: v0.1.26
+
+jobs:
+  verify:
+    name: 检查、测试与构建（${{ matrix.name }}）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+            browser_required: "1"
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            browser_required: "0"
+          - name: win32-x64
+            os: windows-latest
+            browser_required: "1"
+    steps:
+      - name: 检出插件仓
+        uses: actions/checkout@v4
+
+      - name: 准备 Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: 安装依赖
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: 类型检查
+        run: npm run check
+
+      - name: 运行自动化测试
+        run: npm test
+
+      - name: 构建发行目录
+        run: npm run build
+
+      - name: 独立校验发行目录
+        run: npm run verify-dist
+
+      - name: 浏览器冒烟测试
+        env:
+          WHALE_SONG_BROWSER_REQUIRED: ${{ matrix.browser_required }}
+        run: npm run test:browser
+
+  package:
+    name: 打包预览与独立校验
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: 检出插件仓
+        uses: actions/checkout@v4
+
+      - name: 检出固定版本的 WhaleLife 主仓
+        uses: actions/checkout@v4
+        with:
+          repository: iinukami/whalelife
+          ref: ${{ env.WHALELIFE_REF }}
+          path: whalelife
+          fetch-depth: 1
+
+      - name: 准备 Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            whalelife/package-lock.json
+
+      - name: 安装插件依赖
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: 安装宿主打包工具依赖
+        working-directory: whalelife
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
+      - name: 构建发行目录
+        run: npm run build
+
+      - name: 独立校验发行目录
+        run: npm run verify-dist
+
+      - name: 真实宿主集成烟测
+        env:
+          WHALE_HOST_ROOT: ${{ github.workspace }}/whalelife
+        run: npm run test:host
+
+      - name: 使用官方打包器生成预览包
+        run: node whalelife/tools/build-community-package.mjs dist release-preview --from-dir
+
+      - name: 独立校验发行包
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t packages < <(find release-preview -maxdepth 1 -type f -name 'whale-song-*.wlpkg.gz' -print)
+          if (( ${#packages[@]} != 1 )); then
+            echo "期望恰好生成 1 个 whale-song-*.wlpkg.gz，实际为 ${#packages[@]} 个" >&2
+            exit 1
+          fi
+          node scripts/verify-package.mjs "${packages[0]}" --dist dist
+
+      - name: 上传预览包
+        uses: actions/upload-artifact@v4
+        with:
+          name: whale-song-${{ github.sha }}-preview
+          path: release-preview/whale-song-*.wlpkg.gz
+          if-no-files-found: error
+          retention-days: 7
