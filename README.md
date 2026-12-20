@@ -110,6 +110,8 @@ Docker 或用户自己的远程 HTTPS 歌声引擎。主人也可以在插件页
 > - **RVC 基础权重（预训练 / HuBERT / RMVPE）**：[lj1995/VoiceConversionWebUI](https://huggingface.co/lj1995/VoiceConversionWebUI/tree/main)（取 `pretrained_v2/f0G40k.pth`、`f0D40k.pth`、`hubert_base/`、`rmvpe.pt`）
 > - 自定义声线可放在 `models/voices/<id>/`（一个 `.pth` + 可选 `.index`）；大肥鱼请按固定文件名放到 `models/voices/dfy/yu01.pth` 与同名 index。
 
+部署时直接从 Docker Hub 拉取镜像即可：
+
 ```bash
 docker pull youning86/whale-song-engine:cuda12
 

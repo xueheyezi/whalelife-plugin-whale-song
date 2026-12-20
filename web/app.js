@@ -1426,7 +1426,8 @@
         <details class="external-engine-docker-help" data-external-engine-docker-help>
           <summary>Docker 引擎怎么用</summary>
           <p class="field-help">镜像：<code>youning86/whale-song-engine:cuda12</code>。镜像不含模型权重和声线，需单独下载后放到宿主机 <code>/models</code> 挂载目录（MSST/RVC 权重、<code>voices/dfy/</code>），并挂载 <code>/data</code>；启用 GPU 与共享内存 <code>--shm-size 2g</code>。同机可填 <code>http://whale-song-engine:9881</code>（同一 Docker 网络）或 <code>http://127.0.0.1:9881</code>，跨机器填 <code>http://&lt;宿主机IP&gt;:9880</code>。</p>
-          <pre>docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm-size 2g -p 9880:9880 -p 127.0.0.1:9881:9881 -v /宿主机/models:/models:ro -v /宿主机/engine-data:/data youning86/whale-song-engine:cuda12</pre>
+          <pre>docker pull youning86/whale-song-engine:cuda12
+docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm-size 2g -p 9880:9880 -p 127.0.0.1:9881:9881 -v /宿主机/models:/models:ro -v /宿主机/engine-data:/data youning86/whale-song-engine:cuda12</pre>
           <p class="field-help">将大肥鱼声线放到引擎宿主机的 <code>models/voices/dfy/</code>（.pth 与 index），在本页保存外部引擎地址后，到「首次准备」的大肥鱼卡片点击「检测声线」即可使用，无需在 WhaleLife 主机重复下载。</p>
         </details>
         ${engine.busy ? `<div class="info-box external-engine-busy" data-external-engine-busy>${icon("clock")}外部任务正在执行，请等待完成或在任务中心取消；完成前不能修改地址、端口、访问令牌或停用引擎。</div>` : ""}
