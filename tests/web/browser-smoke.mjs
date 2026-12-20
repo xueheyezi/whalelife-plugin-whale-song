@@ -1184,7 +1184,7 @@ try {
     },
   ];
   await cdp.send("Page.navigate", { url: `${baseUrl}/plugins/whale-song/?stage=first` });
-  await cdp.wait(`document.querySelector('[data-open-jobs]')`, 6_000);
+  await cdp.wait(`document.querySelector('[data-view="first"]') && document.querySelector('[data-open-jobs]')`, 6_000);
   await cdp.value(`document.querySelector('[data-open-jobs]').click()`);
   await cdp.wait(`document.querySelector('#jobsDialog').open && document.querySelector('[data-resume-job="job-ui-recover"]')`, 4_000);
   assert.match(await cdp.value(`document.querySelector('#jobsDialog').textContent`), /待恢复/);
