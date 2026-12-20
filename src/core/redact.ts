@@ -51,6 +51,7 @@ export function publicVoice(
 ): RedactedState["voices"][number] {
   const {
     storageRoot: _root,
+    externalMountConfigId: _configId,
     modelPath: _model,
     indexPath: _index,
     previewPath: _preview,
@@ -110,7 +111,6 @@ function sanitizeExternalEngine(
       : undefined;
   const displayUrl =
     !remote &&
-    mode === "local-docker" &&
     typeof value.displayUrl === "string" &&
     value.displayUrl.length <= 2048 &&
     !/[\u0000-\u001f\u007f]/.test(value.displayUrl)

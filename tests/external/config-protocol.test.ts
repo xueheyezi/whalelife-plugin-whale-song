@@ -20,33 +20,48 @@ import {
   validateExternalEngineUrl,
 } from "../../src/external/url.ts";
 
-test("external URLs allow only loopback HTTP or public HTTPS origins", () => {
-  assert.equal(validateExternalEngineUrl("http://127.0.0.1:8787/").mode, "local-docker");
-  assert.equal(validateExternalEngineUrl("http://localhost:8787").url, "http://localhost:8787");
-  assert.equal(validateExternalEngineUrl("http://[::1]:8787/").mode, "local-docker");
-  assert.equal(
-    validateExternalEngineUrl("https://engine.example.com/").mode,
-    "remote-https",
-  );
+test("engine origins require TLS for public IPs and accept explicit LAN addresses", () => {
+  const valid: Array<[string, string, "local-docker" | "remote-https", number]> = [
+    ["http://127.0.0.1:8787/", "http://127.0.0.1:8787", "local-docker", 8787],
+    ["http://localhost:8787", "http://localhost:8787", "local-docker", 8787],
+    ["http://[::1]:8787/", "http://[::1]:8787", "local-docker", 8787],
+    ["http://192.168.1.11:9880", "http://192.168.1.11:9880", "local-docker", 9880],
+    ["http://whale-song-engine:9880", "http://whale-song-engine:9880", "local-docker", 9880],
+    ["http://engine.example.com:8080", "http://engine.example.com:8080", "local-docker", 8080],
+    ["https://8.8.8.8:9880", "https://8.8.8.8:9880", "remote-https", 9880],
+    ["https://engine.example.com/", "https://engine.example.com", "remote-https", 443],
+    ["https://192.168.1.11:9443", "https://192.168.1.11:9443", "remote-https", 9443],
+    ["https://[fd00::1]:8443", "https://[fd00::1]:8443", "remote-https", 8443],
+  ];
+  for (const [input, url, mode, port] of valid) {
+    const endpoint = validateExternalEngineUrl(input);
+    assert.equal(endpoint.url, url, input);
+    assert.equal(endpoint.mode, mode, input);
+    assert.equal(endpoint.port, port, input);
+  }
+  assert.equal(validateExternalEngineUrl("http://engine.example.com:80").url, "http://engine.example.com");
+  assert.equal(validateExternalEngineUrl("https://engine.example.com:443").url, "https://engine.example.com");
+  assert.equal(validateExternalEngineUrl("http://[::1]").port, 80);
 
   for (const value of [
-    "http://engine.example.com",
-    "https://127.0.0.1",
-    "https://localhost",
+    "http://8.8.8.8:9880",
+    "http://[2606:4700:4700::1111]",
+    "http://169.254.1.1",
+    "http://100.64.0.1",
+    "http://[fe80::1]",
+    "http://[::ffff:8.8.8.8]",
     "http://user:pass@localhost:8787",
     "http://localhost:8787/?token=secret",
     "http://localhost:8787/#fragment",
     "http://localhost:8787/api",
     "file:///tmp/socket",
-    "https://10.0.0.1",
-    "https://172.16.0.1",
-    "https://169.254.1.1",
-    "https://[::1]",
-    "https://[::127.0.0.1]",
-    "https://[fc00::1]",
-    "https://[fe80::1]",
-    "https://[::ffff:127.0.0.1]",
-    "https://foo.localhost",
+    "ftp://engine.example.com",
+    "http://",
+    "http://host.example:0",
+    "http://host.example:65536",
+    "http://host.example:abc",
+    "http://host.example:9880/path",
+    "https://foo.localhost/path",
   ]) {
     assert.throws(
       () => validateExternalEngineUrl(value),
@@ -56,7 +71,7 @@ test("external URLs allow only loopback HTTP or public HTTPS origins", () => {
   }
 });
 
-test("DNS validation rejects private, loopback, link-local, ULA and mapped answers", async () => {
+test("resolution validates every DNS answer against the selected engine mode", async () => {
   for (const address of [
     "127.0.0.1",
     "10.0.0.3",
@@ -82,34 +97,52 @@ test("DNS validation rejects private, loopback, link-local, ULA and mapped answe
   assert.equal(isBlockedExternalAddress("2606:4700:4700::1111"), false);
 
   const remote = validateExternalEngineUrl("https://engine.example.com");
-  await assert.rejects(
-    resolveExternalEngineAddress(remote, async () => [
-      { address: "10.0.0.2", family: 4 },
-    ]),
-    (error: unknown) =>
-      error instanceof ExternalEngineError && error.code === "address_blocked",
-  );
-  await assert.rejects(
-    resolveExternalEngineAddress(remote, async () => [
-      { address: "93.184.216.34", family: 4 },
-      { address: "fd00::1", family: 6 },
-    ]),
-    (error: unknown) =>
-      error instanceof ExternalEngineError && error.code === "address_blocked",
-  );
-  const local = validateExternalEngineUrl("http://localhost:8787");
-  await assert.rejects(
-    resolveExternalEngineAddress(local, async () => [
-      { address: "93.184.216.34", family: 4 },
-    ]),
-    (error: unknown) =>
-      error instanceof ExternalEngineError && error.code === "address_blocked",
-  );
-  const selected = await resolveExternalEngineAddress(local, async () => [
-    { address: "::1", family: 6 },
-    { address: "127.0.0.1", family: 4 },
+  const docker = validateExternalEngineUrl("http://whale-song-engine:9880");
+  const localhost = validateExternalEngineUrl("http://localhost:9880");
+  for (const [target, address] of [
+    [remote, "10.0.0.2"], [remote, "::ffff:127.0.0.1"], [localhost, "192.168.1.2"],
+    [docker, "127.0.0.1"], [docker, "8.8.8.8"], [docker, "2606:4700:4700::1111"],
+  ] as const) {
+    await assert.rejects(resolveExternalEngineAddress(target, async () => [
+      { address, family: address.includes(":") ? 6 : 4 },
+    ]), { code: "address_blocked" });
+  }
+  for (const target of [remote, docker]) {
+    await assert.rejects(resolveExternalEngineAddress(target, async () => [
+      { address: "10.0.0.2", family: 4 }, { address: "2606:4700:4700::1111", family: 6 },
+    ]), { code: "address_blocked" });
+  }
+  const selected = await resolveExternalEngineAddress(docker, async () => [
+    { address: "fd00::1", family: 6 }, { address: "172.17.0.2", family: 4 },
   ]);
-  assert.deepEqual(selected, { address: "127.0.0.1", family: 4 });
+  assert.deepEqual(selected, { address: "172.17.0.2", family: 4 });
+  const preferred = await resolveExternalEngineAddress(remote, async () => [
+    { address: "2606:4700:4700::1111", family: 6 },
+    { address: "93.184.216.34", family: 4 },
+  ]);
+  assert.deepEqual(preferred, { address: "93.184.216.34", family: 4 });
+
+  const literal = validateExternalEngineUrl("http://192.168.1.11:9880");
+  assert.deepEqual(
+    await resolveExternalEngineAddress(literal, async () => {
+      throw new Error("IP literals must not call DNS");
+    }),
+    { address: "192.168.1.11", family: 4 },
+  );
+  const ipv6 = validateExternalEngineUrl("http://[::1]:9880");
+  assert.deepEqual(await resolveExternalEngineAddress(ipv6), { address: "::1", family: 6 });
+
+  const hostname = validateExternalEngineUrl("http://host.example:9880");
+  await assert.rejects(
+    resolveExternalEngineAddress(hostname, async () => []),
+    (error: unknown) => error instanceof ExternalEngineError && error.code === "network",
+  );
+  await assert.rejects(
+    resolveExternalEngineAddress(hostname, async () => {
+      throw new Error("dns failure");
+    }),
+    (error: unknown) => error instanceof ExternalEngineError && error.code === "network",
+  );
 });
 
 test("external config is isolated, preserves or clears tokens by URL change, and fails closed", async () => {

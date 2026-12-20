@@ -97,6 +97,124 @@ Docker 或用户自己的远程 HTTPS 歌声引擎。主人也可以在插件页
   导入已有音色前还要求配置 RVC Python，供主机在隔离的 `weights_only=True` 进程中
   验证模型结构、维度与索引兼容性。
 
+## 使用 Docker 外部引擎（推荐）
+
+鲸鱼歌声提供可选的外部歌声引擎镜像 **`youning86/whale-song-engine:cuda12`**：翻唱（MSST 人声分离、RVC 换声、混音、MP3 导出）与音色训练在 GPU 容器内完成，WhaleLife/插件只负责页面、任务队列与上传下载。
+
+> **声明：镜像不包含任何模型权重和声色（声线）文件，需要单独下载后放到宿主机挂载的 `/models` 目录。**
+>
+> - **内置大肥鱼声线**（CC BY-NC-SA 4.0，非商业使用）：[ModelScope `seed200/MYSIR_DFY_YU1`](https://modelscope.cn/models/seed200/MYSIR_DFY_YU1)
+>   - 模型：[yu01.pth](https://modelscope.cn/models/seed200/MYSIR_DFY_YU1/resolve/d2315a3b91719c0b6086b974ca440c25db258bc0/yu01.pth)（55,193,472 字节）
+>   - 索引：[yu01_added_IVF902_Flat_nprobe_4_yu01_v2.index](https://modelscope.cn/models/seed200/MYSIR_DFY_YU1/resolve/d2315a3b91719c0b6086b974ca440c25db258bc0/yu01_added_IVF902_Flat_nprobe_4_yu01_v2.index)（111,206,619 字节）
+> - **MSST 人声分离权重**：[KimberleyJSN/melbandroformer · MelBandRoformer.ckpt](https://huggingface.co/KimberleyJSN/melbandroformer/resolve/main/MelBandRoformer.ckpt)（放到 `msst/MelBandRoformer_kim.ckpt`）
+> - **RVC 基础权重（预训练 / HuBERT / RMVPE）**：[lj1995/VoiceConversionWebUI](https://huggingface.co/lj1995/VoiceConversionWebUI/tree/main)（取 `pretrained_v2/f0G40k.pth`、`f0D40k.pth`、`hubert_base/`、`rmvpe.pt`）
+> - 自定义声线：外部引擎模式下插件任务会自行上传所选 RVC 模型/索引；也可手动放到 `models/voices/<id>/`（一个 `.pth` + 可选 `.index`）；目前插件固定自动识别的是内置大肥鱼声线。
+
+部署时直接从 Docker Hub 拉取镜像即可：
+
+```bash
+docker pull youning86/whale-song-engine:cuda12
+
+docker run -d --name whale-song-engine \
+  --restart unless-stopped \
+  --gpus all --shm-size 2g \
+  -p 9880:9880 \
+  -p 127.0.0.1:9881:9881 \
+  -v /宿主机/models:/models:ro \
+  -v /宿主机/engine-data:/data \
+  youning86/whale-song-engine:cuda12
+```
+
+### 下载并挂载模型权重与声线
+
+镜像只含运行环境，**模型权重与声线需要单独下载**。先在宿主机准备目录（Linux/macOS 示例，Windows 把路径换成盘符目录即可）：
+
+```bash
+mkdir -p whale-song-models/{msst,rvc/pretrained_v2,rvc/hubert_base,rvc/rmvpe,voices/dfy}
+mkdir -p whale-song-data
+```
+
+目录结构必须为：
+
+```text
+whale-song-models/                     # 挂载到容器 /models（只读）
+├── msst/
+│   └── MelBandRoformer_kim.ckpt       # 913,106,900 字节
+├── rvc/
+│   ├── pretrained_v2/
+│   │   ├── f0G40k.pth                 # 73,106,273 字节
+│   │   └── f0D40k.pth                 # 142,875,703 字节
+│   ├── hubert_base/
+│   │   ├── config.json
+│   │   ├── preprocessor_config.json
+│   │   └── pytorch_model.bin          # 189,206,711 字节
+│   └── rmvpe/
+│       └── rmvpe.pt                   # 181,184,272 字节
+└── voices/
+    └── dfy/                           # 内置大肥鱼（插件自动识别）
+        ├── yu01.pth                   # 55,193,472 字节
+        └── yu01_added_IVF902_Flat_nprobe_4_yu01_v2.index  # 111,206,619 字节
+whale-song-data/                       # 挂载到容器 /data（可写）
+```
+
+下载命令（`curl -L` 会跟随重定向；也可用浏览器打开链接另存并改成上述文件名）：
+
+```bash
+# 大肥鱼声线（ModelScope）
+curl -L -o whale-song-models/voices/dfy/yu01.pth \
+  "https://modelscope.cn/models/seed200/MYSIR_DFY_YU1/resolve/d2315a3b91719c0b6086b974ca440c25db258bc0/yu01.pth"
+curl -L -o whale-song-models/voices/dfy/yu01_added_IVF902_Flat_nprobe_4_yu01_v2.index \
+  "https://modelscope.cn/models/seed200/MYSIR_DFY_YU1/resolve/d2315a3b91719c0b6086b974ca440c25db258bc0/yu01_added_IVF902_Flat_nprobe_4_yu01_v2.index"
+# MSST 人声分离（Hugging Face）
+curl -L -o whale-song-models/msst/MelBandRoformer_kim.ckpt \
+  "https://huggingface.co/KimberleyJSN/melbandroformer/resolve/main/MelBandRoformer.ckpt"
+# RVC 基础权重（Hugging Face）
+curl -L -o whale-song-models/rvc/pretrained_v2/f0G40k.pth \
+  "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/pretrained_v2/f0G40k.pth"
+curl -L -o whale-song-models/rvc/pretrained_v2/f0D40k.pth \
+  "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/pretrained_v2/f0D40k.pth"
+for f in config.json preprocessor_config.json pytorch_model.bin; do
+  curl -L -o "whale-song-models/rvc/hubert_base/$f" \
+    "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/hubert_base/$f"
+done
+curl -L -o whale-song-models/rvc/rmvpe/rmvpe.pt \
+  "https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/rmvpe.pt"
+```
+
+固定 SHA-256（可用 `sha256sum` 核对）：
+
+- `yu01.pth`：`736cf9b393e3bd98e1829d443debc678a23c527e18c87104964917e7d790b391`
+- index：`be36478d2e4e6f821f5e72aa4baa4d09faae2378b7dfcebf52b90f87407bf9e6`
+- `MelBandRoformer_kim.ckpt`：`87201f4d31afb5bc79993230fc49446918425574db48c01c405e44f365c7559e`
+
+挂载到容器（`-v` 左边是刚才的宿主机目录）：
+
+```bash
+docker run -d --name whale-song-engine --restart unless-stopped \
+  --gpus all --shm-size 2g \
+  -p 9880:9880 -p 127.0.0.1:9881:9881 \
+  -v "$(pwd)/whale-song-models:/models:ro" \
+  -v "$(pwd)/whale-song-data:/data" \
+  youning86/whale-song-engine:cuda12
+```
+
+注意 `-v` 挂载源必须是包含 `msst/`、`rvc/`、`voices/` 的那一层目录，不能只挂 `/models/msst`。Windows Docker Desktop 可写成 `-v <盘符>:/whale-song/models:/models:ro -v <盘符>:/whale-song/data:/data`。启动后可在插件里点「保存并启用」，再到首次准备页大肥鱼卡片点「检测声线」。
+
+- **模型目录 `/models`（只读）**：
+  - `msst/`：人声分离权重（如 `MelBandRoformer_kim.ckpt`）
+  - `rvc/`：RVC 预训练、`hubert_base/`、`rmvpe/`
+  - `voices/dfy/`：内置大肥鱼声线的 `yu01.pth` 与 `yu01_added_IVF902_Flat_nprobe_4_yu01_v2.index`；也可按 `voices/<id>/` 放其他声线（一个 `.pth` + 可选 `.index`）
+- **运行数据 `/data`**：任务、上传与产物，需可写并持久化。
+- **端口**：
+  - `9880`：主口，可信私网内跨机器访问（例如 WhaleLife 在 NAS、引擎有 GPU 的 Windows/另一台 Linux），地址填 `http://<宿主机IP>:9880`；如设置环境变量 `WHALE_SONG_TOKEN=<令牌>` 则需在插件里填相同访问令牌，不设置则无需令牌。
+  - `127.0.0.1:9881`：同机免令牌口（只绑定宿主机回环；同一 Docker 网络 `whale-net` 内也可通过 `http://whale-song-engine:9881` 访问），适合 WhaleLife 与引擎在同一台机器。
+- **传输限制**：HTTP 会明文传输令牌和文件，仅适用于回环地址或可信私网（RFC 1918、IPv6 ULA，包括 Docker 网络）。公网请使用 HTTPS，HTTPS 域名的全部解析结果必须是公网地址。
+- **插件配置**：在主机的首次准备页 →「外部引擎」→ 协议/地址/端口填上面地址，点「保存并启用」。连接成功后标题显示「外部翻唱可用 / 外部声音训练可用」。
+- **升级后恢复旧公网任务**：原 HTTP 地址被阻止时，先为原主机配置有效的 HTTPS，再在 WhaleLife 主机页面点「验证并迁移到 HTTPS」。需要认证时重新输入令牌。核对任务编号成功后，可从任务中心恢复或取消原任务。[迁移条件和步骤](docs/external-engine.md#迁移旧公网-http-任务)
+- **使用挂载声线**：外部引擎模式下，大肥鱼卡片不显示「仅主机可安装」而显示「检测声线」；点击后插件调用引擎 `GET /v1/voices` 核对宿主机挂载的 `yu01.pth` 与 index 的固定 SHA-256，通过后即标记可用，翻唱任务直接引用引擎挂载声线（不再上传模型/索引）。在引擎宿主机把大肥鱼文件放进 `models/voices/dfy/` 即可。
+- **切换回本机**：外部引擎面板点「改用本机引擎」会清空外部配置并恢复本机环境检查；本机与外部引擎二选一，健康检查失败时不会静默切回本机。
+- 镜像与协议说明、宿主机权重布局和排错见引擎仓库 README（若使用本机源码构建，镜像名同样可打成 `youning86/whale-song-engine:cuda12`）。
+
 ### 本地开发检查
 
 仓库使用 Node 24、原生 TypeScript 执行与 `node:test`。开发检查前需先按 `package.json`
@@ -144,7 +262,7 @@ npm run test:browser
    地址与可选令牌并检测连接。没有填写时始终使用本机流程；填写后新任务按页面显示
    的真实能力执行，健康检查失败时不会静默切回本机。只有服务声明训练能力且主机
    验证通过后，训练才会交给外部引擎；上传样本前界面会再次说明并取得明确确认。
-   手机和局域网会话只显示状态，不能查看地址或令牌，也不能修改该配置。
+   手机和局域网会话可以查看状态和检测挂载声线，不能查看地址或令牌，也不能修改该配置。
 4. 音色库展示“大肥鱼”。首次使用点击“一键下载并安装”，主机将从固定
    ModelScope 提交下载模型和索引、核对大小与 SHA-256、原子安装到音色模型目录并在
    成功后设为默认；界面保留来源链接和错误重试入口，取消或断网不会留下半安装。

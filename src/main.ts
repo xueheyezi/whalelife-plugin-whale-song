@@ -252,6 +252,7 @@ export async function apply(ctx: Context): Promise<void> {
     transport: externalTransport,
     logger: ctx.logger,
   });
+  await externalEngine.reconcileMountedVoice();
   const coordinator = new CoverCoordinator({
     repo,
     dataRoot,
@@ -348,6 +349,7 @@ export async function apply(ctx: Context): Promise<void> {
     lifetime: ctx.signal,
   });
   externalEngine.bindActivity({
+    migrationJobs: () => externalTraining.migrationJobs(),
     async busy() {
       return (await externalTraining.activity()).busy;
     },

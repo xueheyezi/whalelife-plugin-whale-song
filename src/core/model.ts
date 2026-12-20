@@ -135,6 +135,9 @@ export interface VoiceRecord {
   modelSha256?: string;
   indexPath?: string;
   indexSha256?: string;
+  /** 内置大肥鱼声线经外部引擎检测为已挂载在引擎宿主时记录挂载标识（/models/voices/<id>）。 */
+  externalMountId?: string;
+  externalMountConfigId?: string;
   previewPath?: string;
   previewTrackId?: string;
   author?: string;
@@ -156,7 +159,8 @@ export interface TrackRecord {
   voiceId: string;
   voiceName: string;
   outputKind: OutputKind;
-  rangeStartSec: number;
+  /** `null` marks a legacy resumed clip whose submitted start was never persisted. */
+  rangeStartSec: number | null;
   rangeDurationSec: number;
   durationSec: number;
   format: "wav" | "mp3";
@@ -236,6 +240,9 @@ export interface CoverExecution {
   /** Source identity persisted before posting, used to reconstruct resume metadata. */
   sourceSongId?: string;
   sourceSha256?: string;
+  /** The remote job owns its inputs. Recovery needs labels, never model paths. */
+  submittedVoice?: { name: string; fingerprint: string };
+  submittedClipStartSec?: number;
 }
 
 export interface CoverRequest {
@@ -367,7 +374,7 @@ export interface RedactedState {
     detail: string;
     required: boolean;
   }>;
-  voices: Array<Omit<VoiceRecord, "modelPath" | "indexPath" | "previewPath">>;
+  voices: Array<Omit<VoiceRecord, "storageRoot" | "modelPath" | "indexPath" | "previewPath" | "externalMountConfigId">>;
   songs: Array<Omit<SongRecord, "localPath" | "sourceUrl">>;
   tracks: Array<
     Omit<TrackRecord, "filePath" | "mp3Path" | "recipe" | "delivery" | "deliveries"> & {
@@ -501,14 +508,20 @@ export function builtinVoice(now: string): VoiceRecord {
 
 export function builtinDfyVoice(
   now: string,
-  installed?: { storageRoot: string },
+  installed?: Pick<VoiceRecord, "storageRoot" | "externalMountId" | "externalMountConfigId">,
 ): VoiceRecord {
+  const hasLocal = typeof installed?.storageRoot === "string" && installed.storageRoot.trim() !== "";
+  const hasMounted =
+    typeof installed?.externalMountId === "string" &&
+    /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(installed.externalMountId) &&
+    typeof installed.externalMountConfigId === "string" &&
+    /^[A-Za-z0-9_-]{8,80}$/.test(installed.externalMountConfigId);
   const record: VoiceRecord = {
     id: BUILTIN_DFY_METADATA.id,
     name: BUILTIN_DFY_METADATA.name,
     kind: "builtin-rvc",
     origin: "builtin",
-    status: installed ? "ready" : "missing",
+    status: hasLocal || hasMounted ? "ready" : "missing",
     stepCount: null,
     sourceDurationSec: null,
     clipCount: null,
@@ -528,14 +541,32 @@ export function builtinDfyVoice(
     speakerId: BUILTIN_DFY_METADATA.speakerId,
     epochCount: BUILTIN_DFY_METADATA.epochCount,
   };
-  if (installed) {
-    const root = resolve(installed.storageRoot);
+  if (hasLocal) {
+    const root = resolve(installed!.storageRoot!);
     const paths = resolveBuiltinDfyPaths(root);
     record.storageRoot = root;
     record.modelPath = paths.modelPath;
     record.indexPath = paths.indexPath;
   }
+  if (hasMounted) {
+    record.externalMountId = installed.externalMountId;
+    record.externalMountConfigId = installed.externalMountConfigId;
+  }
   return record;
+}
+
+/** Preserve any installed local copy when the engine binding cannot be used. */
+export function removeStaleBuiltinMount(state: StateRoot, configId?: string, now?: string): boolean {
+  const index = state.voices.findIndex((voice) => voice.id === BUILTIN_DFY_VOICE_ID);
+  const voice = state.voices[index];
+  if (!voice?.externalMountId || (configId && voice.externalMountConfigId === configId)) return false;
+  const updated = builtinDfyVoice(voice.createdAt, { storageRoot: voice.storageRoot });
+  updated.updatedAt = now ?? voice.updatedAt;
+  state.voices[index] = updated;
+  if (updated.status !== "ready" && state.settings.defaultVoiceId === updated.id) {
+    state.settings.defaultVoiceId = DEFAULT_VOICE_ID;
+  }
+  return true;
 }
 
 export function resolveBuiltinDfyPaths(storageRoot: string): {

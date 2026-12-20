@@ -36,7 +36,7 @@ async function listen(
   return { server, origin: `http://127.0.0.1:${address.port}` };
 }
 
-test("safe transport sends bearer auth, never follows redirects, and blocks private DNS", async (t) => {
+test("safe transport sends bearer auth, never follows redirects, and rechecks DNS before each connection", async (t) => {
   const calls: Array<{ path: string; authorization: string | undefined }> = [];
   let redirectedTargetHits = 0;
   const { server, origin } = await listen((req, res) => {
@@ -98,22 +98,20 @@ test("safe transport sends bearer auth, never follows redirects, and blocks priv
   );
   assert.equal(redirectedTargetHits, 0);
 
-  const remote = new ExternalHttpTransport({
-    addressResolver: async () => [{ address: "10.0.0.8", family: 4 }],
+  // The first answer is reachable. The second request must reject the entire
+  // mixed response before sending credentials, even when IPv4 is preferred.
+  let second = false;
+  const changingDns = new ExternalHttpTransport({
+    addressResolver: async () => second
+      ? [{ address: "127.0.0.1", family: 4 }, { address: "2606:4700:4700::1111", family: 6 }]
+      : [{ address: "127.0.0.1", family: 4 }],
   });
-  await assert.rejects(
-    remote.getJson(
-      {
-        version: 1,
-        id: "config-remote-1",
-        url: "https://engine.example.com",
-        token: "never-sent",
-      },
-      "/v1/health",
-    ),
-    (error: unknown) =>
-      error instanceof ExternalEngineError && error.code === "address_blocked",
-  );
+  const local = { ...config, url: `http://localhost:${new URL(origin).port}` };
+  await changingDns.getJson(local, "/v1/health");
+  second = true;
+  const before = calls.length;
+  await assert.rejects(changingDns.getJson(local, "/v1/health"), { code: "address_blocked" });
+  assert.equal(calls.length, before);
 });
 
 test("multipart cover submission streams named parts and releases uncertainty on response loss", async (t) => {

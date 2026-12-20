@@ -412,7 +412,7 @@ test("training job status rejects unknown stages, unsafe identity and malformed 
   assert.equal(cover.stage, "separating");
 });
 
-test("public engine state carries local and external training readiness without leaking remote origins", async () => {
+test("public engine state carries local and external training readiness without leaking remote tokens", async () => {
   const repo = new StateRepository(new MemoryConfigAccess());
   const state = await repo.read();
   const qq = { available: false, voiceApi: false, detail: "未启用" };

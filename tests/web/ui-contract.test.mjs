@@ -414,26 +414,43 @@ test("existing host runtime paths are explicit, partially updateable and hidden 
   assert.match(css, /\.runtime-path-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*\.9fr\) minmax\(0,\s*1\.3fr\) minmax\(0,\s*1fr\)/s);
 });
 
-test("external engine panel keeps host controls, safe status and explicit training boundaries", () => {
+test("engine choice groups local engine in one card and external engine accepts free address and port", () => {
   assert.match(js, /const EXTERNAL_ENGINE_STATUSES = new Set\(\["unconfigured", "checking", "ready", "error"\]\)/);
   assert.match(js, /const EXTERNAL_ENGINE_MODES = new Set\(\["local-docker", "remote-https"\]\)/);
   assert.match(js, /function normalizeExternalEngine\(raw, redactUrl = false\)/);
   assert.match(js, /const effectiveBackend = item\.effectiveBackend === "external" \|\| item\.effectiveBackend === "local"/);
   assert.match(js, /const readyForCover = typeof item\.readyForCover === "boolean"[\s\S]*: false;/);
-  assert.match(js, /displayUrl: redactUrl \? "" : String\(item\.displayUrl \?\? ""\)/);
   assert.match(js, /const externalEngineRaw = value\.externalEngine \?\? config\.externalEngine/);
   assert.match(js, /const externalEngine = normalizeExternalEngine\(externalEngineRaw, remote\)/);
   assert.match(js, /externalEngine\.readyForCover = externalEngine\.effectiveBackend === "external"[\s\S]*: Boolean\(onboardingInstalled\)/);
   assert.match(js, /training: capabilitiesTraining/);
   assert.match(js, /training: capabilitiesTraining[\s\S]*harmony: Boolean\(capabilities\.harmony\)/);
 
-  assert.match(js, /renderRuntimeOperation\(\)[\s\S]*renderExternalEnginePanel\(\)[\s\S]*class="first-directory-section"/);
-  assert.match(js, /class="first-drawer external-engine-panel" data-external-engine-panel/);
+  // One "本机引擎" card wraps every local component, tool install and tool path form.
+  assert.match(js, /function renderLocalEnginePanel\(\)/);
+  assert.match(js, /class="first-drawer engine-panel local-engine-panel" data-local-engine-panel/);
+  assert.match(js, /<b>本机引擎<\/b>/);
+  assert.match(js, /local-engine-body[\s\S]*renderEnvironmentCard\(component, toolsConfigured, downloadsConfigured\)[\s\S]*data-prepare-runtime-batch[\s\S]*renderExistingRuntimePaths\(runtimeLocked\)/);
+  assert.match(js, /本机引擎当前未启用/);
+  assert.match(js, /data-local-engine-panel[\s\S]*data-external-engine-panel/);
+  assert.match(js, /<div class="engine-choice-grid" data-engine-choice/);
+  assert.match(js, /引擎二选一/);
+  assert.match(js, /renderLocalEnginePanel\(\)[\s\S]*renderExternalEnginePanel\(\)/);
+
+  // External engine card: free protocol + host + port inputs (and token), editable only on the host.
+  assert.match(js, /class="first-drawer engine-panel external-engine-panel" data-external-engine-panel/);
+  assert.match(js, /<b>外部引擎<\/b>/);
   assert.match(js, /data-external-engine-capability="cover"[\s\S]*外部翻唱可用[\s\S]*外部翻唱未就绪[\s\S]*外部翻唱未启用/);
   assert.match(js, /data-external-engine-capability="training"[\s\S]*外部声音训练可用[\s\S]*声音训练本机执行/);
-  assert.match(js, /版本 \$\{esc\(engine\.version\)\}/);
-  assert.match(js, /最近检测 \$\{esc\(checkedAt\)\}/);
   assert.match(js, /data-external-engine-detail role="status" aria-live="polite">\$\{esc\(status\.detail\)\}/);
+  assert.match(js, /id="externalEngineProtocol"[^>]*name="protocol"/);
+  assert.match(js, /id="externalEngineHost"[^>]*name="host"/);
+  assert.match(js, /id="externalEnginePort"[^>]*name="port"[^>]*min="1" max="65535"/);
+  assert.match(js, /function splitExternalEngineUrl\(value\)/);
+  assert.match(js, /function parseExternalEngineDraft\(draft\)/);
+  assert.match(js, /function externalEngineFormDraft\(engine\)/);
+  assert.match(js, /function externalEngineFormDraftFromInputs\(\)/);
+  assert.match(js, /ui\.externalEngineDraft = draft/);
 
   assert.match(js, /id="externalEngineToken"[^>]*type="password"[^>]*autocomplete="new-password"[^>]*value=""/);
   assert.match(js, /const token = String\(data\.get\("token"\) \?\? ""\)/);
@@ -443,8 +460,28 @@ test("external engine panel keeps host controls, safe status and explicit traini
   assert.match(js, /runAction\("test-external-engine", \{\}\)/);
   assert.match(js, /runAction\("clear-external-engine", \{\}\)/);
   assert.match(js, /data-external-engine-form[\s\S]*data-external-engine-save[\s\S]*data-external-engine-test[\s\S]*data-external-engine-clear/);
-  assert.match(js, /const host = !state\.remote/);
-  assert.match(js, /\$\{host \? `[\s\S]*data-external-engine-form[\s\S]*data-external-engine-remote-note/);
+  assert.match(js, /data-external-engine-docker-help[\s\S]*docker pull youning86\/whale-song-engine:cuda12/);
+  assert.match(js, /\/models\/msst\/MelBandRoformer_kim\.ckpt[\s\S]*\/models\/rvc\/hubert_base\/[\s\S]*\/models\/voices\/dfy\/yu01\.pth/);
+  assert.match(js, /modelscope\.cn\/models\/seed200\/MYSIR_DFY_YU1[\s\S]*KimberleyJSN\/melbandroformer[\s\S]*lj1995\/VoiceConversionWebUI/);
+  assert.match(js, /data-external-engine-remote-note/);
+
+  // Exactly one engine is active: external configuration selects external; clearing selects local.
+  assert.match(js, /localEngineOpen: null/);
+  assert.match(js, /externalEngineOpen: null/);
+  assert.match(js, /ui\.externalEngineOpen = true;\s*ui\.localEngineOpen = false;/);
+  assert.match(js, /ui\.externalEngineOpen = false;\s*ui\.localEngineOpen = true;/);
+  assert.match(js, /localEnginePanel\.open && externalEnginePanel[\s\S]*externalEnginePanel\.open = false/);
+  assert.match(js, /externalEnginePanel\.open && localEnginePanel[\s\S]*localEnginePanel\.open = false/);
+  assert.match(js, /ui\.externalEngineDraft = viewState\.externalEngine\.status === "ready" \? null : draft;/);
+  assert.match(js, /function newClientId\(\)/);
+  assert.match(js, /typeof globalThis\.crypto\.randomUUID === "function"/);
+  assert.match(js, /crypto\.getRandomValues\(bytes\)/);
+  assert.doesNotMatch(js, /const batch = crypto\.randomUUID\(\)/);
+  assert.match(js, /const batch = newClientId\(\)/);
+  assert.match(js, /data-detect-external-voice/);
+  assert.match(js, /检测声线/);
+  assert.match(js, /runAction\("detect-external-voice", \{\}\)/);
+  assert.match(js, /data-detect-external-voice[\s\S]*detectExternalVoice\(\)/);
 
   assert.match(js, /const locked = engine\.busy \|\| busy\("external-engine"\)/);
   assert.match(js, /viewState\.externalEngine\.busy \|\| busy\("external-engine"\)/);
@@ -454,20 +491,17 @@ test("external engine panel keeps host controls, safe status and explicit traini
   assert.match(js, /externalEngine: \[[\s\S]*engine\.effectiveBackend,[\s\S]*engine\.readyForCover,[\s\S]*engine\.status/);
   assert.match(js, /onboarding: \[Boolean\(state\.onboarding\?\.installed\)\]/);
 
-  assert.match(js, /const canStart = Boolean\(selectedSongId && ui\.selectedVoiceId && viewState\.onboarding\.installed && backend\.readyForCover\)/);
-  assert.match(js, /if \(!viewState\.onboarding\.installed\) \{/);
-  assert.match(js, /const serviceReady = engine\.status === "ready" && engine\.capabilities\.cover/);
-  assert.match(js, /const readyForCover = Boolean\(engine\.readyForCover\) && \(!external \|\| serviceReady\)/);
-  assert.match(js, /外部翻唱引擎已就绪/);
-
   assert.doesNotMatch(js, /localStorage\.(?:setItem|getItem)\([^)]*(?:externalEngine|external-engine|token|url)/i);
   assert.doesNotMatch(js, /console\.(?:log|debug|info|warn|error)\s*\([^)]*(?:token|password|externalEngine)/i);
   assert.doesNotMatch(js, /externalEngineToken[^\n]*(?:localStorage|safeStorage|sessionStorage)/i);
-  assert.match(css, /\.external-engine-panel\s*\{/);
-  assert.match(css, /\.external-engine-panel\[data-external-engine-status="ready"\]/);
+  assert.match(css, /\.first-drawer\.engine-panel\s*\{/);
+  assert.match(css, /\.engine-radio\.is-on/);
+  assert.match(css, /\.engine-choice-grid\s*\{/);
+  assert.match(css, /\.local-engine-body\s*\{/);
+  assert.match(css, /\.external-engine-address-grid\s*\{/);
   assert.match(css, /\.external-engine-actions \.primary-warm,\.external-engine-actions \.outline-button\s*\{[^}]*min-height:\s*44px/);
   assert.match(css, /@media \(max-width:\s*760px\)[\s\S]*\.external-engine-actions\s*\{[^}]*grid-template-columns:\s*1fr/);
-  assert.match(css, /@media \(max-width:\s*760px\)[\s\S]*\.external-engine-form input\[type="url"\],\.external-engine-form input\[type="password"\]\s*\{[^}]*min-height:\s*46px;[^}]*font-size:\s*16px/);
+  assert.match(css, /@media \(max-width:\s*760px\)[\s\S]*\.external-engine-form select,\s*\.external-engine-form input\[type="text"\],\s*\.external-engine-form input\[type="number"\]\s*\{[^}]*min-height:\s*46px;[^}]*font-size:\s*16px/);
 });
 
 test("cover routing shows the real backend, blocks external failures and discloses remote uploads", () => {
@@ -491,12 +525,12 @@ test("cover routing shows the real backend, blocks external failures and disclos
   assert.match(js, /if \(backend\.externalUnavailable\) \{[\s\S]*toast\("外部翻唱引擎不可用；请到首次准备页修复外部引擎，或停用外部引擎后恢复本机引擎。", "error"\)/);
   assert.match(js, /if \(!backend\.readyForCover\) \{[\s\S]*toast\("当前本机翻唱引擎尚未就绪/);
   assert.match(js, /function coverImportProcessingCopy\(meta\)/);
-  assert.match(js, /歌曲以及所选 RVC 模型\/索引会上传到该远程 HTTPS 引擎/);
-  assert.match(js, /歌曲以及所选 RVC 模型\/索引只在本机 Docker\/回环服务处理/);
-  assert.match(js, /一次任务会由 WhaleLife 主机调度到远程 HTTPS 引擎：歌曲以及所选 RVC 模型\/索引会上传处理/);
-  assert.match(js, /一次任务会由 WhaleLife 主机交给本机 Docker\/回环服务处理：歌曲以及所选 RVC 模型\/索引只在本机流转/);
-  assert.match(js, /远程 HTTPS 上传提示/);
-  assert.match(js, /本机 Docker 处理提示/);
+  assert.match(js, /歌曲以及所选 RVC 模型\/索引会上传到该 HTTPS 外部引擎/);
+  assert.match(js, /歌曲以及所选 RVC 模型\/索引会发送给所配置的 HTTP 外部引擎/);
+  assert.match(js, /一次任务会由 WhaleLife 主机调度到 HTTPS 外部引擎：歌曲以及所选 RVC 模型\/索引会发送过去/);
+  assert.match(js, /一次任务会由 WhaleLife 主机调度到所配置的 HTTP 外部引擎：歌曲以及所选 RVC 模型\/索引会发送过去/);
+  assert.match(js, /HTTPS 外部引擎上传提示/);
+  assert.match(js, /HTTP 外部引擎处理提示/);
   assert.match(js, /function syncExternalEngineTransferNote/);
   assert.match(js, /data-external-transfer-title/);
   assert.match(js, /data-external-transfer-copy/);

@@ -160,19 +160,48 @@ export function isLoopbackExternalAddress(address: string): boolean {
   return cleaned === "127.0.0.1" || cleaned === "::1";
 }
 
-function assertRemoteLiteralAllowed(hostname: string): void {
-  const family = isIP(hostname);
-  if (family && isBlockedExternalAddress(hostname)) {
-    throw new ExternalEngineError("address_blocked");
+// Only RFC 1918 and IPv6 ULA networks qualify for private LAN access.
+export function isPrivateLanAddress(address: string): boolean {
+  const cleaned = stripBrackets(address).split("%")[0]!;
+  const v4 = parseIpv4(cleaned);
+  if (v4) {
+    const [a, b] = v4 as [number, number, number, number];
+    return (
+      a === 10 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    );
   }
+  const v6 = parseIpv6(cleaned);
+  if (v6) {
+    return ipv6InPrefix(v6, "fc00::", 7);
+  }
+  return false;
 }
 
-/**
- * Returns a canonical origin. Loopback engines are deliberately restricted to
- * plain HTTP and remote engines to HTTPS, preventing accidental credential
- * leakage and mixed-mode downgrade mistakes.
- */
-export function validateExternalEngineUrl(raw: unknown): ValidatedExternalEngineUrl {
+export function isLanAllowedAddress(address: string): boolean {
+  return isLoopbackExternalAddress(address) || isPrivateLanAddress(address);
+}
+
+function assertEngineAddress(protocol: string, hostname: string, address: string): void {
+  const literal = isIP(hostname) !== 0;
+  let allowed: boolean;
+  if (protocol === "http:") {
+    // A named Docker service may resolve to a LAN address, never to the host itself.
+    allowed = literal ? isLanAllowedAddress(address)
+      : hostname === "localhost" ? isLoopbackExternalAddress(address)
+      : isPrivateLanAddress(address);
+  } else {
+    // Allow an explicitly entered LAN IP with TLS, but never let a remote
+    // HTTPS name silently resolve to a private destination.
+    allowed = !isBlockedExternalAddress(address) || (literal && isPrivateLanAddress(address));
+  }
+  if (!isIP(address) || !allowed) throw new ExternalEngineError("address_blocked");
+}
+
+// Parsing is also used to identify a legacy origin for migration. Never connect
+// using this result without applying validateExternalEngineUrl first.
+export function parseExternalEngineOrigin(raw: unknown): ValidatedExternalEngineUrl {
   if (
     typeof raw !== "string" ||
     !raw ||
@@ -195,31 +224,24 @@ export function validateExternalEngineUrl(raw: unknown): ValidatedExternalEngine
   if (parsed.pathname !== "/" && parsed.pathname !== "") {
     throw new ExternalEngineError("url_invalid");
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new ExternalEngineError("url_invalid");
+  }
   const hostname = normalizeHostname(parsed.hostname);
-  if (!hostname) throw new ExternalEngineError("url_invalid");
-  const localhost = hostname === "localhost";
-  const loopbackLiteral = isLoopbackExternalAddress(hostname);
-  if (hostname.endsWith(".localhost")) {
+  if (!hostname || hostname.includes("%")) {
+    throw new ExternalEngineError("url_invalid");
+  }
+  if (hostname.endsWith(".localhost") || (hostname === "localhost" && parsed.protocol !== "http:")) {
     throw new ExternalEngineError("address_blocked");
   }
-  const loopback = localhost || loopbackLiteral;
-
-  let mode: ValidatedExternalEngineUrl["mode"];
-  if (loopback) {
-    if (parsed.protocol !== "http:") throw new ExternalEngineError("url_invalid");
-    mode = "local-docker";
-  } else {
-    if (parsed.protocol !== "https:") throw new ExternalEngineError("url_invalid");
-    assertRemoteLiteralAllowed(hostname);
-    mode = "remote-https";
-  }
-
-  const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+  const defaultPort = parsed.protocol === "https:" ? 443 : 80;
+  const port = parsed.port ? Number(parsed.port) : defaultPort;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new ExternalEngineError("url_invalid");
   }
+  const mode: ValidatedExternalEngineUrl["mode"] =
+    parsed.protocol === "https:" ? "remote-https" : "local-docker";
   const authorityHost = isIP(hostname) === 6 ? `[${hostname}]` : hostname;
-  const defaultPort = mode === "remote-https" ? 443 : 80;
   const authority = port === defaultPort ? authorityHost : `${authorityHost}:${port}`;
   const url = `${parsed.protocol}//${authority}`;
   return {
@@ -234,24 +256,19 @@ export function validateExternalEngineUrl(raw: unknown): ValidatedExternalEngine
   };
 }
 
+export function validateExternalEngineUrl(raw: unknown): ValidatedExternalEngineUrl {
+  const endpoint = parseExternalEngineOrigin(raw);
+  if (endpoint.isIpLiteral) assertEngineAddress(endpoint.protocol, endpoint.hostname, endpoint.hostname);
+  return endpoint;
+}
+
 export async function resolveExternalEngineAddress(
   endpoint: ValidatedExternalEngineUrl,
   resolver: AddressLookup = DEFAULT_LOOKUP,
 ): Promise<ResolvedAddress> {
   if (endpoint.isIpLiteral) {
+    assertEngineAddress(endpoint.protocol, endpoint.hostname, endpoint.hostname);
     const literalFamily = isIP(endpoint.hostname);
-    if (endpoint.mode === "local-docker") {
-      if (!isLoopbackExternalAddress(endpoint.hostname)) {
-        throw new ExternalEngineError("address_blocked");
-      }
-      return {
-        address: endpoint.hostname,
-        family: literalFamily === 6 ? 6 : 4,
-      };
-    }
-    if (isBlockedExternalAddress(endpoint.hostname)) {
-      throw new ExternalEngineError("address_blocked");
-    }
     return {
       address: endpoint.hostname,
       family: literalFamily === 6 ? 6 : 4,
@@ -265,18 +282,8 @@ export async function resolveExternalEngineAddress(
     throw new ExternalEngineError("network");
   }
   if (!records.length) throw new ExternalEngineError("network");
-  if (endpoint.mode === "local-docker") {
-    if (
-      endpoint.hostname !== "localhost" ||
-      records.some((record) => !isLoopbackExternalAddress(record.address))
-    ) {
-      throw new ExternalEngineError("address_blocked");
-    }
-    const selected = [...records].sort((left, right) => left.family - right.family)[0]!;
-    return { address: selected.address, family: isIP(selected.address) === 6 ? 6 : 4 };
-  }
-  if (records.some((record) => isBlockedExternalAddress(record.address))) {
-    throw new ExternalEngineError("address_blocked");
+  for (const record of records) {
+    assertEngineAddress(endpoint.protocol, endpoint.hostname, record.address);
   }
   const selected = [...records].sort((left, right) => left.family - right.family)[0]!;
   return { address: selected.address, family: isIP(selected.address) === 6 ? 6 : 4 };

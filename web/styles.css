@@ -4378,3 +4378,108 @@ body[data-stage="voices"] .builtin-install-outcome.summary-note{
   }
 }
 
+
+/* Engine choice: 本机引擎 vs 外部引擎 (2选1) */
+.first-drawer.engine-panel{
+  margin-top:0;
+  border:1px solid var(--control-border);
+  border-radius:22px;
+  background:linear-gradient(155deg,rgba(16,51,91,.72),rgba(7,29,57,.8));
+  color:var(--ink);
+  box-shadow:none;
+  overflow:hidden;
+}
+.first-drawer.engine-panel>summary{
+  min-height:68px;
+  padding:14px 18px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  color:var(--ink);
+}
+.first-drawer.engine-panel[open]>summary{border-bottom:1px solid var(--line)}
+.engine-choice-head{
+  display:flex;
+  align-items:baseline;
+  justify-content:space-between;
+  gap:12px;
+  margin:16px 2px 9px;
+  color:var(--ink-soft);
+}
+.engine-choice-head strong{font-size:13px;color:var(--ink);letter-spacing:.04em;white-space:nowrap}
+.engine-choice-head span{font-size:11px;color:var(--muted);line-height:1.5;text-align:right}
+.engine-choice-grid{display:grid;gap:10px;margin-top:0}
+.engine-radio{
+  width:18px;
+  height:18px;
+  border-radius:50%;
+  border:1.5px solid var(--control-border);
+  display:grid;
+  place-items:center;
+  flex:none;
+  position:relative;
+  background:rgba(255,255,255,.03);
+}
+.engine-radio.is-on{border-color:var(--aqua);background:rgba(105,231,220,.12)}
+.engine-radio.is-on::after{content:"";width:8px;height:8px;border-radius:50%;background:var(--aqua);box-shadow:0 0 10px rgba(105,231,220,.55)}
+.engine-summary-tags{display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-end;gap:6px;flex:none}
+.engine-summary-tags .panel-tag{justify-self:auto}
+.engine-active-tag.is-on{border-color:rgba(94,224,173,.34);background:rgba(94,224,173,.1);color:#8df0c8}
+.local-engine-body{
+  padding:16px 18px 18px;
+  display:grid;
+  gap:12px;
+  color:var(--ink-soft);
+}
+.local-engine-body .info-box{display:flex;align-items:flex-start;gap:8px;margin:0}
+.local-engine-body .local-engine-standby{border-color:rgba(255,208,120,.28);background:rgba(255,208,120,.07);color:#f2ddac}
+.local-engine-body .install-zone{margin-top:0}
+.external-engine-form .external-engine-address-grid{
+  display:grid;
+  grid-template-columns:112px minmax(0,1fr) 132px;
+  gap:10px;
+  align-items:end;
+}
+.external-engine-address-grid .runtime-path-field{min-width:0}
+.external-engine-form select,
+.external-engine-form input[type="text"],
+.external-engine-form input[type="number"]{
+  width:100%;
+  min-height:46px;
+  padding:10px 12px;
+  border:1px solid var(--control-border);
+  border-radius:13px;
+  background:rgba(3,16,35,.76);
+  color:var(--ink);
+  -webkit-text-fill-color:var(--ink);
+  font-size:14px;
+}
+.external-engine-form select{color-scheme:dark}
+.external-engine-form input[type="text"]::placeholder,
+.external-engine-form input[type="number"]::placeholder{color:#6e8ca9;-webkit-text-fill-color:#6e8ca9}
+.external-engine-form select:disabled,
+.external-engine-form input[type="text"]:disabled,
+.external-engine-form input[type="number"]:disabled{background:rgba(6,24,47,.55);color:#8fa8c1;-webkit-text-fill-color:#8fa8c1}
+.external-engine-address-help{display:block;margin-top:-4px}
+
+@media (max-width:760px){
+  .engine-choice-head{flex-direction:column;align-items:flex-start;gap:4px}
+  .engine-choice-head span{text-align:left}
+  .first-drawer.engine-panel>summary{align-items:flex-start;flex-wrap:wrap;padding:13px 14px}
+  .engine-summary-tags{width:100%;justify-content:flex-start}
+  .local-engine-body{padding:14px}
+  .external-engine-form .external-engine-address-grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  .external-engine-host-field{grid-column:1/-1;order:-1}
+  .external-engine-form select,
+  .external-engine-form input[type="text"],
+  .external-engine-form input[type="number"]{min-height:46px;font-size:16px}
+}
+
+/* Existing tool paths live inside the narrow 本机引擎 card: stack the three path cards */
+.local-engine-body .existing-runtime-body-a .runtime-path-grid{grid-template-columns:1fr}
+
+.external-engine-docker-help{margin:8px 0 10px;padding:10px 12px;border:1px solid var(--control-border);border-radius:14px;background:var(--control-bg);color:var(--ink-soft)}
+.external-engine-docker-help>summary{cursor:pointer;font-weight:700;font-size:13px;color:var(--ink)}
+.external-engine-docker-help pre{margin:8px 0;padding:8px 10px;border-radius:10px;background:rgba(2,13,29,.55);color:#cfe6f5;font:11.5px/1.55 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-all;overflow-x:auto}
+.external-engine-docker-help code{color:var(--aqua)}

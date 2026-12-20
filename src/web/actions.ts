@@ -13,7 +13,11 @@ import {
   sanitizeVoiceName,
 } from "../core/settings.ts";
 import {
+  BUILTIN_DFY_METADATA,
+  BUILTIN_DFY_VOICE_ID,
   DEFAULT_VOICE_ID,
+  builtinDfyVoice,
+  removeStaleBuiltinMount,
   type CoverRequest,
   type OutputKind,
   type QQDeliveryFormat,
@@ -243,13 +247,17 @@ export class WhaleSongActions implements WebActions {
   }
 
   async state(context: WebRequestContext): Promise<RedactedState> {
-    const state = await this.#repo.read();
     const health = await this.#health();
+    let state: StateRoot | undefined;
     let externalEngine: ExternalEnginePublicState;
     try {
-      externalEngine = this.#external
-        ? await this.#external.state(context.signal)
-        : unconfiguredExternalState(false);
+      if (this.#external?.stateWithSnapshot) {
+        ({ state, engine: externalEngine } = await this.#external.stateWithSnapshot(context.signal));
+      } else {
+        externalEngine = this.#external
+          ? await this.#external.state(context.signal)
+          : unconfiguredExternalState(false);
+      }
     } catch (error) {
       if (context.signal?.aborted) throw error;
       externalEngine = {
@@ -265,6 +273,12 @@ export class WhaleSongActions implements WebActions {
         busy: true,
         capabilities: { cover: false, training: false },
       };
+    }
+    state ??= await this.#repo.read();
+    if (externalEngine.reasonCode === "config_invalid" || externalEngine.reasonCode === "unavailable") {
+      // Only hide unverified bindings on the response copy. The persisted
+      // mount and default can be recovered when the config is readable again.
+      removeStaleBuiltinMount(state);
     }
     const externalReady =
       externalEngine.effectiveBackend === "external" &&
@@ -349,6 +363,8 @@ export class WhaleSongActions implements WebActions {
         );
       case "install-builtin-voice":
         return this.#installBuiltinVoice(payload, context);
+      case "detect-external-voice":
+        return this.#detectExternalVoice(payload, context);
       case "create-playlist":
         return this.#playlists.create(payload);
       case "edit-playlist":
@@ -367,11 +383,26 @@ export class WhaleSongActions implements WebActions {
         return this.#lanStatus(context);
       case "prepare-runtime":
         return this.#prepareRuntime(payload, context);
+      case "upgrade-external-engine-https": {
+        if (context.remote) throw new HttpError(403, "外部引擎只能在主机页面迁移。");
+        const { sourceUrl, url, token } = payload;
+        if (typeof sourceUrl !== "string" || typeof url !== "string" ||
+            (token !== undefined && typeof token !== "string")) {
+          throw new HttpError(400, "HTTPS 迁移参数无效。");
+        }
+        const upgrade = this.#external?.upgradeToHttps?.bind(this.#external);
+        if (!upgrade) throw new Error("外部引擎服务尚未就绪。");
+        await this.#runExternalAction(() => upgrade({ sourceUrl, url, token }, context.signal));
+        return { upgraded: true };
+      }
       case "save-external-engine":
+        if (context.remote) throw new HttpError(403, "外部引擎只能在主机页面配置。");
         return this.#saveExternalEngine(payload, context);
       case "test-external-engine":
+        if (context.remote) throw new HttpError(403, "外部引擎只能在主机页面测试。");
         return this.#testExternalEngine(context);
       case "clear-external-engine":
+        if (context.remote) throw new HttpError(403, "外部引擎只能在主机页面清除。");
         return this.#clearExternalEngine(context);
       default:
         throw new Error("不支持的操作。");
@@ -801,6 +832,51 @@ export class WhaleSongActions implements WebActions {
     );
   }
 
+  async #detectExternalVoice(
+    payload: Record<string, unknown>,
+    context: WebRequestContext,
+  ): Promise<unknown> {
+    if (Object.keys(payload).length) {
+      throw new Error("检测外部声线不接受下载地址、安装目录或其他参数。");
+    }
+    if (!this.#external || typeof this.#external.withMountedVoices !== "function") {
+      throw new Error("外部引擎服务尚未就绪。");
+    }
+    const record = await this.#runExternalAction(() =>
+      this.#external!.withMountedVoices!(async (voices, configId) => {
+        const matched = voices.find(
+          (voice) =>
+            voice.model.sha256 === BUILTIN_DFY_METADATA.modelSha256 &&
+            voice.index?.sha256 === BUILTIN_DFY_METADATA.indexSha256,
+        );
+        if (!matched) {
+          throw new HttpError(
+            400,
+            "外部引擎未检测到大肥鱼声线：请确认已在引擎宿主机挂载 yu01.pth 与对应 index 文件并重启或刷新引擎后重试。",
+          );
+        }
+        return this.#repo.update((state) => {
+          const index = state.voices.findIndex((voice) => voice.id === BUILTIN_DFY_VOICE_ID);
+          const current = state.voices[index];
+          const now = new Date().toISOString();
+          const updated = builtinDfyVoice(current?.createdAt ?? now, {
+            storageRoot: current?.storageRoot,
+            externalMountId: matched.id,
+            externalMountConfigId: configId,
+          });
+          updated.updatedAt = now;
+          if (index >= 0) state.voices[index] = updated;
+          else state.voices.push(updated);
+          if (state.settings.defaultVoiceId === DEFAULT_VOICE_ID) {
+            state.settings.defaultVoiceId = updated.id;
+          }
+          return updated;
+        });
+      }, context.signal),
+    );
+    return publicVoice(record);
+  }
+
   async #resumeTraining(payload: Record<string, unknown>): Promise<unknown> {
     if (!this.#training) throw new Error("自动训练服务尚未就绪。");
     return this.#training.resume(
@@ -845,9 +921,6 @@ export class WhaleSongActions implements WebActions {
     payload: Record<string, unknown>,
     context: WebRequestContext,
   ): Promise<unknown> {
-    if (context.remote) {
-      throw new HttpError(403, "外部引擎只能在主机页面配置。");
-    }
     if (!this.#external) throw new Error("外部引擎服务尚未就绪。");
     if (typeof payload.url !== "string") throw new Error("外部引擎地址无效。");
     if (
@@ -880,9 +953,6 @@ export class WhaleSongActions implements WebActions {
   }
 
   async #testExternalEngine(context: WebRequestContext): Promise<unknown> {
-    if (context.remote) {
-      throw new HttpError(403, "外部引擎只能在主机页面测试。");
-    }
     if (!this.#external) throw new Error("外部引擎服务尚未就绪。");
     const status = await this.#runExternalAction(() =>
       this.#external!.test(context.signal),
@@ -891,9 +961,6 @@ export class WhaleSongActions implements WebActions {
   }
 
   async #clearExternalEngine(context: WebRequestContext): Promise<unknown> {
-    if (context.remote) {
-      throw new HttpError(403, "外部引擎只能在主机页面清除。");
-    }
     if (!this.#external) throw new Error("外部引擎服务尚未就绪。");
     const status = await this.#runExternalAction(() =>
       this.#external!.clear(context.signal),

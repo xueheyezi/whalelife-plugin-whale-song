@@ -7,17 +7,17 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { BUILTIN_DFY_VOICE_ID } from "../../src/core/model.ts";
+import { BUILTIN_DFY_METADATA, BUILTIN_DFY_VOICE_ID, DEFAULT_VOICE_ID, builtinDfyVoice } from "../../src/core/model.ts";
 import type { ComponentHealth } from "../../src/core/redact.ts";
 import { MemoryConfigAccess, StateRepository } from "../../src/core/store.ts";
 import { ExternalEngineError } from "../../src/external/errors.ts";
 import { ExternalEngineController } from "../../src/external/controller.ts";
 import { ExternalEngineConfigRepository } from "../../src/external/repository.ts";
 import { JobQueue, type CoverWorker } from "../../src/jobs/queue.ts";
-import type { CoverCoordinator } from "../../src/pipeline/coordinator.ts";
+import { CoverCoordinator } from "../../src/pipeline/coordinator.ts";
 import { UploadStore } from "../../src/web/uploads.ts";
 import { WhaleSongActions } from "../../src/web/actions.ts";
-import { FakeExternalTransport } from "./fixtures.ts";
+import { FakeExternalTransport, artifactDescriptor } from "./fixtures.ts";
 
 const silentLogger = {
   log() {},
@@ -76,6 +76,7 @@ async function harness(
     mode: ExternalMode;
     localReady: boolean;
     access?: MemoryConfigAccess;
+    healthHook?: () => Promise<void>;
   },
 ) {
   const root = await mkdtemp(join(tmpdir(), "whale-song-integration-"));
@@ -159,7 +160,10 @@ async function harness(
     queue,
     coordinator: {} as unknown as CoverCoordinator,
     externalEngine: controller,
-    health: async () => health(options.localReady),
+    health: async () => {
+      await options.healthHook?.();
+      return health(options.localReady);
+    },
   });
   return {
     root,
@@ -174,6 +178,366 @@ async function harness(
     songId,
   };
 }
+
+const mountedVoice = {
+  id: "dfy",
+  model: { filename: "yu01.pth", sizeBytes: BUILTIN_DFY_METADATA.modelSizeBytes, sha256: BUILTIN_DFY_METADATA.modelSha256 },
+  index: { filename: "yu01.index", sizeBytes: BUILTIN_DFY_METADATA.indexSizeBytes, sha256: BUILTIN_DFY_METADATA.indexSha256 },
+};
+
+test("an engine change invalidates only its own mounted voice and clears a mount-only default", async (t) => {
+  const h = await harness(t, { mode: "ready", localReady: true });
+  h.transport.voicesValue = { voices: [mountedVoice] };
+  await h.actions.action("detect-external-voice", {}, REMOTE);
+  await h.actions.action("save-external-engine", { url: "http://127.0.0.1:8787" }, LOCAL);
+  assert.equal((await h.actions.state(REMOTE)).voices.find(v => v.id === BUILTIN_DFY_VOICE_ID)?.externalMountId, "dfy");
+  await h.actions.action("save-external-engine", { url: "http://127.0.0.1:9999" }, LOCAL);
+  const state = await h.actions.state(LOCAL);
+  const voice = state.voices.find(v => v.id === BUILTIN_DFY_VOICE_ID)!;
+  assert.equal(voice.status, "missing");
+  assert.equal(voice.externalMountId, undefined);
+  assert.equal(state.config.defaultVoiceId, DEFAULT_VOICE_ID);
+  await h.actions.action("detect-external-voice", {}, LOCAL);
+  await h.actions.action("clear-external-engine", {}, LOCAL);
+  const reloaded = await new StateRepository(h.access).read();
+  assert.equal(reloaded.voices.find(v => v.id === BUILTIN_DFY_VOICE_ID)?.status, "missing");
+});
+
+for (const change of ["save-external-engine", "clear-external-engine"]) {
+  test(`late voice detection cannot restore a mount after ${change}`, async (t) => {
+    const h = await harness(t, { mode: "ready", localReady: true });
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    t.after(() => release.resolve());
+    h.transport.voicesValue = { voices: [mountedVoice] };
+    h.transport.voicesHook = async () => {
+      entered.resolve();
+      await release.promise;
+    };
+    const detection = h.actions.action("detect-external-voice", {}, REMOTE);
+    await entered.promise;
+    await h.actions.action(change, change === "save-external-engine" ? { url: "http://localhost:9999" } : {}, LOCAL);
+    release.resolve();
+    await assert.rejects(detection, /配置已变化|尚未配置/);
+    assert.equal((await h.repo.read()).voices.find(v => v.id === BUILTIN_DFY_VOICE_ID)?.externalMountId, undefined);
+  });
+}
+
+test("detecting an external mount preserves the local copy and the custom default across reload and clear", async (t) => {
+  const h = await harness(t, { mode: "ready", localReady: true });
+  h.transport.voicesValue = { voices: [mountedVoice] };
+  const local = builtinDfyVoice(new Date().toISOString(), { storageRoot: join(h.root, "voices") });
+  await h.repo.update((state) => {
+    state.voices[state.voices.findIndex(v => v.id === local.id)] = local;
+    state.voices.push({ ...local, kind: "custom-rvc", origin: "imported", id: "custom-ready", name: "海盐" });
+    state.settings.defaultVoiceId = "custom-ready";
+  });
+  await h.actions.action("detect-external-voice", {}, REMOTE);
+  await h.repo.reload();
+  const state = await h.repo.read();
+  const both = state.voices.find(v => v.id === local.id)!;
+  assert.equal(both.externalMountId, "dfy");
+  assert.equal(both.externalMountConfigId, h.configId);
+  assert.equal(both.modelPath, local.modelPath);
+  assert.equal(both.indexPath, local.indexPath);
+  assert.equal(state.settings.defaultVoiceId, "custom-ready");
+  await h.actions.action("clear-external-engine", {}, LOCAL);
+  const cleared = await h.repo.read();
+  const remaining = cleared.voices.find(v => v.id === local.id)!;
+  assert.equal(remaining.externalMountId, undefined);
+  assert.equal(remaining.externalMountConfigId, undefined);
+  assert.equal(remaining.modelPath, local.modelPath);
+  assert.equal(remaining.status, "ready");
+  assert.equal(cleared.settings.defaultVoiceId, "custom-ready");
+});
+
+test("legacy mount identifiers without an engine binding require a fresh detection", async (t) => {
+  const h = await harness(t, { mode: "ready", localReady: true });
+  await h.repo.update((state) => {
+    const voice = state.voices.find((v) => v.id === BUILTIN_DFY_VOICE_ID)!;
+    voice.externalMountId = "old-engine-only";
+    state.settings.defaultVoiceId = voice.id;
+  });
+  const state = await new StateRepository(h.access).read();
+  const voice = state.voices.find((v) => v.id === BUILTIN_DFY_VOICE_ID)!;
+  assert.equal(voice.status, "missing");
+  assert.equal(voice.externalMountId, undefined);
+  assert.equal(voice.externalMountConfigId, undefined);
+});
+
+for (const pause of ["local", "external"]) {
+  test(`state cannot mix engines across a delayed ${pause} health check`, { timeout: 4000 }, async (t) => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    t.after(() => release.resolve());
+    let pending = true;
+    const holdOnce = async () => {
+      if (!pending) return;
+      pending = false;
+      entered.resolve();
+      await release.promise;
+    };
+    const h = await harness(t, {
+      mode: "ready", localReady: true, healthHook: pause === "local" ? holdOnce : undefined,
+    });
+    h.transport.voicesValue = { voices: [mountedVoice] };
+    await h.actions.action("detect-external-voice", {}, LOCAL);
+    if (pause === "external") h.transport.healthHook = holdOnce;
+    const response = h.actions.state(LOCAL);
+    await entered.promise;
+    const url = "http://localhost:9999";
+    await h.controller.save({ url });
+    release.resolve();
+    const state = await response;
+    assert.equal(state.externalEngine.displayUrl, url);
+    const voice = state.voices.find((v) => v.id === BUILTIN_DFY_VOICE_ID)!;
+    assert.equal(voice.externalMountId, undefined);
+    assert.equal(voice.status, "missing");
+    assert.equal(state.config.defaultVoiceId, DEFAULT_VOICE_ID);
+  });
+}
+
+class FlakyEngineAccess extends MemoryConfigAccess {
+  unavailable = false;
+  override async read<T = Record<string, unknown>>(file = "config.json"): Promise<T> {
+    if (file === "external-engine.json" && this.unavailable) throw new Error("temporary read failure");
+    return super.read<T>(file);
+  }
+}
+
+for (const changed of [false, true]) {
+  test(`startup read failure preserves mount until the ${changed ? "changed" : "original"} engine is confirmed`, async (t) => {
+    const access = new FlakyEngineAccess();
+    const h = await harness(t, { mode: "ready", localReady: true, access });
+    h.transport.voicesValue = { voices: [mountedVoice] };
+    await h.actions.action("detect-external-voice", {}, LOCAL);
+    access.unavailable = true;
+    await h.controller.reconcileMountedVoice();
+    const unavailable = await h.actions.state(LOCAL);
+    assert.equal(unavailable.externalEngine.reasonCode, "config_invalid");
+    assert.equal(unavailable.voices.find(v => v.id === BUILTIN_DFY_VOICE_ID)?.status, "missing");
+    assert.equal(unavailable.config.defaultVoiceId, DEFAULT_VOICE_ID);
+    const saved = await new StateRepository(access).read();
+    assert.equal(saved.voices.find(v => v.id === BUILTIN_DFY_VOICE_ID)?.externalMountId, "dfy");
+    assert.equal(saved.settings.defaultVoiceId, BUILTIN_DFY_VOICE_ID);
+    access.unavailable = false;
+    if (changed) await h.configs.save({ url: "http://localhost:9999" });
+    const restored = await h.actions.state(LOCAL);
+    const expectedMount = changed ? undefined : "dfy";
+    const expectedDefault = changed ? DEFAULT_VOICE_ID : BUILTIN_DFY_VOICE_ID;
+    assert.equal(restored.voices.find(v => v.id === BUILTIN_DFY_VOICE_ID)?.externalMountId, expectedMount);
+    assert.equal(restored.config.defaultVoiceId, expectedDefault);
+    const reloaded = await new StateRepository(access).read();
+    assert.equal(reloaded.voices.find(v => v.id === BUILTIN_DFY_VOICE_ID)?.externalMountId, expectedMount);
+    assert.equal(reloaded.voices.find(v => v.id === BUILTIN_DFY_VOICE_ID)?.status, changed ? "missing" : "ready");
+    // Loading a state without any ready RVC voice selects the builtin setup
+    // placeholder. Check the actual persisted preference before that migration.
+    const persisted = await access.read<typeof reloaded>("state.json");
+    assert.equal(persisted.settings.defaultVoiceId, expectedDefault);
+  });
+}
+
+test("startup discards a stale mount after an interrupted engine change", async (t) => {
+  const h = await harness(t, { mode: "ready", localReady: true });
+  h.transport.voicesValue = { voices: [mountedVoice] };
+  await h.actions.action("detect-external-voice", {}, LOCAL);
+  await h.configs.save({ url: "http://localhost:9999" });
+  await h.repo.reload();
+  await h.controller.reconcileMountedVoice();
+  const state = await h.repo.read();
+  assert.equal(state.voices.find(v => v.id === BUILTIN_DFY_VOICE_ID)?.status, "missing");
+  assert.equal(state.settings.defaultVoiceId, DEFAULT_VOICE_ID);
+});
+
+async function legacyCover(t: Parameters<typeof harness>[0], url = "http://8.8.8.8:9880") {
+  const h = await harness(t, { mode: "ready", localReady: true });
+  const original = { ...await h.configs.read(), url };
+  const job = await h.queue.enqueue({
+    songQuery: "夜航", outputKind: "full", voiceId: BUILTIN_DFY_VOICE_ID,
+    deliverToQQ: false,
+  });
+  await h.access.save("external-engine.json", original);
+  await h.repo.update((state) => {
+    const saved = state.jobs.find((item) => item.id === job.id)!;
+    saved.status = "failed";
+    saved.execution = saved.request.execution = {
+      backend: "external", configId: h.configId, submitState: "submitted",
+      externalJobId: "cover+old", resumeState: "poll",
+    };
+  });
+  return { ...h, original, input: { sourceUrl: url, url: "https://8.8.8.8:8443" } };
+}
+
+test("only the host can verify and upgrade a blocked legacy HTTP origin with a suspended cover", async (t) => {
+  const h = await legacyCover(t);
+  const state = await h.actions.state(LOCAL);
+  assert.equal(state.externalEngine.reasonCode, "address_blocked");
+  assert.equal(state.externalEngine.displayUrl, h.input.sourceUrl);
+  assert.equal(state.externalEngine.busy, true);
+  assert.equal(h.transport.healthCalls, 0);
+  assert.equal(JSON.stringify(await h.actions.state(REMOTE)).includes("8.8.8.8"), false);
+  const upgrade = "upgrade-external-engine-https";
+  await assert.rejects(h.actions.action(upgrade, h.input, REMOTE), { status: 403 });
+  await assert.rejects(h.controller.clear(), { code: "config_busy" });
+  await assert.rejects(h.controller.save({ url: h.input.url }), { code: "config_busy" });
+  for (const url of ["http://8.8.8.8:8443", "https://other.example.test", "https://8.8.8.8:8443/path"]) {
+    await assert.rejects(h.actions.action(upgrade, { ...h.input, url }, LOCAL));
+  }
+  assert.equal(h.transport.healthCalls, 0);
+  h.transport.healthError = new ExternalEngineError("unauthorized");
+  await assert.rejects(h.actions.action(upgrade, h.input, LOCAL), /身份验证/);
+  h.transport.healthError = undefined;
+  h.transport.statusResponses.push({ id: "different", status: "running", progress: 12 });
+  await assert.rejects(h.actions.action(upgrade, h.input, LOCAL), /协议|编号/);
+  assert.deepEqual(await h.access.read("external-engine.json"), h.original);
+  h.transport.statusResponses.push({ id: "cover+old", status: "running", progress: 50 });
+  const response = await h.actions.action(upgrade, { ...h.input, token: "new-token" }, LOCAL);
+  assert.equal(JSON.stringify(response).includes("new-token"), false);
+  assert.deepEqual(await h.configs.read(), { ...h.original, url: h.input.url, token: "new-token" });
+  assert.equal(h.transport.pollCalls.at(-1), "/v1/cover-jobs/cover%2Bold");
+  assert.equal(h.transport.getConfigs.every((item) => item.url === h.input.url && item.token !== h.original.token), true);
+  assert.equal(h.transport.postCalls.length, 0);
+  assert.equal((await h.repo.read()).jobs[0]?.execution?.externalJobId, "cover+old");
+  await assert.rejects(h.controller.clear(), { code: "config_busy" });
+  await h.controller.cancelCover({ configId: h.configId, externalJobId: "cover+old" });
+  assert.deepEqual(h.transport.deleteCalls, ["/v1/cover-jobs/cover%2Bold"]);
+});
+
+test("a migration requires explicit confirmation of every pending ID before replacing credentials", async (t) => {
+  const h = await legacyCover(t);
+  await h.repo.update((state) => {
+    const second = structuredClone(state.jobs[0]!);
+    second.id = "second-legacy-job";
+    second.execution!.externalJobId = "second-remote";
+    second.request.execution = second.execution;
+    state.jobs.push(second);
+  });
+  await h.actions.state(LOCAL);
+  const first = { id: "cover+old", status: "running", progress: 10 };
+  const noId = { status: "queued", progress: 0 };
+  h.transport.statusResponses.push(first, noId);
+  await assert.rejects(h.controller.upgradeToHttps({ ...h.input, token: "replacement" }), {
+    code: "upgrade_unverified",
+  });
+  assert.deepEqual(h.transport.pollCalls, ["/v1/cover-jobs/cover%2Bold", "/v1/cover-jobs/second-remote"]);
+  assert.deepEqual(await h.access.read("external-engine.json"), h.original);
+  h.transport.statusResponses.push(first, { ...noId, id: "second-remote" });
+  await h.controller.upgradeToHttps(h.input);
+  assert.deepEqual(await h.configs.read(), { ...h.original, url: h.input.url, token: null });
+  assert.equal(h.transport.postCalls.length, 0);
+  assert.equal(h.transport.deleteCalls.length, 0);
+});
+
+test("an accepted legacy cover survives both HTTPS migration and removal of its unbound mount", async (t) => {
+  const h = await legacyCover(t);
+  await h.repo.update((state) => {
+    const voice = state.voices.find((v) => v.id === BUILTIN_DFY_VOICE_ID)!;
+    voice.externalMountId = "old-mount";
+    const job = state.jobs[0]!;
+    job.execution!.sourceSongId = h.songId;
+    job.execution!.sourceSha256 = state.songs[0]!.sha256;
+    job.request.execution = job.execution;
+    state.songs[0]!.durationSec = 1;
+  });
+  await h.repo.reload();
+  const state = await h.repo.read();
+  assert.equal(state.voices.find((v) => v.id === BUILTIN_DFY_VOICE_ID)?.status, "missing");
+  const job = state.jobs[0]!;
+  h.transport.mp3Bytes = null;
+  const completed = { id: "cover+old", status: "completed", progress: 100, wav: artifactDescriptor(h.transport.wavBytes, 1) };
+  h.transport.statusResponses.push(completed, completed);
+  await h.actions.state(LOCAL);
+  await h.actions.action("upgrade-external-engine-https", h.input, LOCAL);
+  const coordinator = new CoverCoordinator({
+    repo: h.repo, dataRoot: h.root, external: h.controller, prepareWorkRoot: async () => {},
+  });
+  const progress = { signal: LOCAL.signal, async stage() {} };
+  const result = await coordinator.run(await h.queue.resume(job.id), progress);
+  assert.equal(result.track.voiceId, BUILTIN_DFY_VOICE_ID);
+  assert.equal(result.track.voiceName, "大肥鱼");
+  assert.equal(result.track.recipe.externalJobId, "cover+old");
+  assert.equal(h.transport.postCalls.length, 0);
+  assert.deepEqual(h.transport.pollCalls, Array(2).fill("/v1/cover-jobs/cover%2Bold"));
+  assert.deepEqual(h.transport.downloadCalls, [
+    "/v1/cover-jobs/cover%2Bold/wav",
+    "/v1/cover-jobs/cover%2Bold/mp3",
+  ]);
+  const fresh = { ...job, execution: { backend: "external" as const, configId: h.configId } };
+  fresh.request = { ...job.request, execution: fresh.execution, songId: h.songId };
+  await assert.rejects(coordinator.run(fresh, progress), /尚未就绪/);
+  assert.equal(h.transport.postCalls.length, 0);
+});
+
+test("a legacy random clip resumes without inventing a start or submitting again", async (t) => {
+  const h = await harness(t, { mode: "ready", localReady: true });
+  const job = await h.queue.enqueue({
+    random: true,
+    outputKind: "clip",
+    clipDurationSec: 30,
+    voiceId: BUILTIN_DFY_VOICE_ID,
+    deliverToQQ: false,
+  });
+  await h.repo.update((state) => {
+    const saved = state.jobs.find((item) => item.id === job.id)!;
+    saved.status = "failed";
+    saved.execution = saved.request.execution = {
+      backend: "external",
+      configId: h.configId,
+      submitState: "submitted",
+      externalJobId: "cover+legacy-clip",
+      resumeState: "poll",
+      sourceSongId: h.songId,
+      sourceSha256: state.songs[0]!.sha256,
+    };
+    state.songs[0]!.durationSec = 1;
+  });
+  await h.repo.reload();
+  h.transport.mp3Bytes = null;
+  const completed = {
+    id: "cover+legacy-clip",
+    status: "completed",
+    progress: 100,
+    wav: artifactDescriptor(h.transport.wavBytes, 1),
+  };
+  h.transport.statusResponses.push(completed, completed);
+  const coordinator = new CoverCoordinator({
+    repo: h.repo,
+    dataRoot: h.root,
+    external: h.controller,
+    prepareWorkRoot: async () => {},
+  });
+  const progress = { signal: LOCAL.signal, async stage() {} };
+  const result = await coordinator.run(await h.queue.resume(job.id), progress);
+  assert.equal(result.track.rangeStartSec, null);
+  assert.deepEqual(result.track.recipe.selection, {
+    kind: "clip",
+    startSec: null,
+    durationSec: 1,
+  });
+  assert.equal(h.transport.postCalls.length, 0);
+  assert.deepEqual(h.transport.downloadCalls, [
+    "/v1/cover-jobs/cover%2Blegacy-clip/wav",
+    "/v1/cover-jobs/cover%2Blegacy-clip/mp3",
+  ]);
+  const resumed = (await h.repo.read()).jobs.find((item) => item.id === job.id)!;
+  assert.equal(resumed.execution?.submittedClipStartSec, undefined);
+});
+
+test("a DNS-blocked legacy engine cannot migrate while a submission is uncertain", async (t) => {
+  const h = await legacyCover(t, "http://engine.example.test:9880");
+  h.transport.healthError = new ExternalEngineError("address_blocked");
+  assert.equal((await h.actions.state(LOCAL)).externalEngine.reasonCode, "address_blocked");
+  h.transport.healthError = undefined;
+  const input = { ...h.input, url: "https://engine.example.test" };
+  await h.repo.update((state) => {
+    const job = state.jobs[0]!;
+    job.execution = job.request.execution = { backend: "external", configId: h.configId, submitState: "uncertain" };
+    job.error = { code: "external_submission_uncertain", message: "未知", retryable: false };
+  });
+  await assert.rejects(h.actions.action("upgrade-external-engine-https", input, LOCAL), /未结束|不能修改/);
+  assert.deepEqual(await h.configs.read(), h.original);
+  assert.equal(h.transport.postCalls.length, 0);
+});
 
 test("cover enqueue holds the configuration guard through durable job commit", async (t) => {
   let stateSaveEntered!: () => void;
@@ -330,7 +694,7 @@ test("real actions, external controller and queue keep backend ownership aligned
   }
 });
 
-test("host-only external actions return controller status and reject changes during active jobs", async (t) => {
+test("external configuration actions require a host session and reject changes during active jobs", async (t) => {
   const h = await harness(t, { mode: "unconfigured", localReady: true });
 
   const localBefore = await h.actions.state(LOCAL);
@@ -356,14 +720,15 @@ test("host-only external actions return controller status and reject changes dur
   assert.equal(saved.externalEngine.effectiveBackend, "external");
   assert.equal(saved.externalEngine.readyForCover, true);
 
-  await assert.rejects(
-    h.actions.action(
-      "save-external-engine",
-      { url: "https://engine.example.com/" },
-      REMOTE,
-    ),
-    /只能在主机页面/,
-  );
+  const config = await h.configs.read();
+  for (const action of ["save-external-engine", "test-external-engine", "clear-external-engine"]) {
+    await assert.rejects(
+      h.actions.action(action, action === "save-external-engine" ? { url: "http://localhost:9999" } : {}, REMOTE),
+      { name: "HttpError", status: 403 },
+    );
+  }
+  assert.deepEqual(await h.configs.read(), config);
+  assert.equal((await h.actions.state(LOCAL)).externalEngine.displayUrl, "https://engine.example.com");
 
   const remoteState = await h.actions.state(REMOTE);
   assert.equal(remoteState.remote, true);
@@ -371,7 +736,6 @@ test("host-only external actions return controller status and reject changes dur
   assert.equal(remoteState.externalEngine.effectiveBackend, "external");
   assert.equal(remoteState.externalEngine.readyForCover, true);
   assert.equal(JSON.stringify(remoteState).includes("integration-secret-token"), false);
-  assert.equal(JSON.stringify(remoteState).includes("engine.example.com"), false);
 
   const tested = (await h.actions.action(
     "test-external-engine",

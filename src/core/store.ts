@@ -281,6 +281,21 @@ function validateExecution(value: unknown): CoverExecution {
     }
     execution.sourceSha256 = value.sourceSha256;
   }
+  if (value.submittedVoice !== undefined) {
+    const voice = value.submittedVoice;
+    if (!isObject(voice) || typeof voice.name !== "string" ||
+        typeof voice.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(voice.fingerprint)) {
+      throw new StateFormatError("插件外部任务声线记录无效，已阻止覆盖。");
+    }
+    execution.submittedVoice = { name: voice.name, fingerprint: voice.fingerprint };
+  }
+  if (value.submittedClipStartSec !== undefined) {
+    const start = value.submittedClipStartSec;
+    if (typeof start !== "number" || !Number.isFinite(start) || start < 0) {
+      throw new StateFormatError("插件外部任务片段起点无效，已阻止覆盖。");
+    }
+    execution.submittedClipStartSec = start;
+  }
   if (value.submitState !== undefined) {
     if (
       typeof value.submitState !== "string" ||
@@ -468,10 +483,12 @@ function validateAndMigrateVoices(
   const installedRoot = previousBuiltin
     ? installedBuiltinRoot(previousBuiltin)
     : undefined;
-  const builtin = builtinDfyVoice(
-    previousBuiltin?.createdAt ?? timestamp,
-    installedRoot ? { storageRoot: installedRoot } : undefined,
-  );
+  // A legacy mount without a configuration ID must be detected again.
+  const builtin = builtinDfyVoice(previousBuiltin?.createdAt ?? timestamp, {
+    storageRoot: installedRoot,
+    externalMountId: previousBuiltin?.externalMountId,
+    externalMountConfigId: previousBuiltin?.externalMountConfigId,
+  });
   const sourceIndex = voices.findIndex((voice) => voice.id === DEFAULT_VOICE_ID);
   voices.splice(sourceIndex + 1, 0, builtin);
   return voices;

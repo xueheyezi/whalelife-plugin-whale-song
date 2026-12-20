@@ -381,6 +381,8 @@ test("the built-in DFY RVC voice verifies managed assets and uses the recommende
     );
     state.voices[index] = builtinDfyVoice("2026-12-20T01:02:03.000Z", {
       storageRoot: voices,
+      externalMountId: "dfy",
+      externalMountConfigId: "config-ext-001",
     });
   });
 
@@ -505,6 +507,34 @@ test("a free-choice QQ request scans the local library first and forwards config
   assert.equal(result.track.rangeStartSec, 45);
 });
 
+test("a mount-only voice cannot be sent to another engine or used without a pinned config", async (t) => {
+  const f = await fixture(t, {
+    external: { async runCover() { throw new Error("unexpected submission"); } },
+  });
+  const now = "2026-12-18T00:00:00.000Z";
+  await f.repo.update((state) => {
+    const index = state.voices.findIndex(v => v.id === BUILTIN_DFY_VOICE_ID);
+    state.voices[index] = builtinDfyVoice(now, {
+      externalMountId: "dfy",
+      externalMountConfigId: "config-engine-a",
+    });
+  });
+  for (const configId of ["config-engine-b", undefined]) {
+    await assert.rejects(f.coordinator.run({
+      id: "job-wrong-engine",
+      createdAt: now,
+      updatedAt: now,
+      status: "resolving",
+      progress: 1,
+      stage: { name: "resolving", label: "finding", progress: 1 },
+      voiceId: BUILTIN_DFY_VOICE_ID,
+      cancelRequested: false,
+      request: request({ songQuery: "夜航", voiceId: BUILTIN_DFY_VOICE_ID }),
+      execution: { backend: "external", configId },
+    }, progress()), /重新检测/);
+  }
+});
+
 test("external execution skips local runtime resolution and publishes the external result", async (t) => {
   const f = await fixture(t);
   await f.repo.update((state) => {
@@ -615,6 +645,24 @@ test("external execution skips local runtime resolution and publishes the extern
   assert.equal(input.voice.modelPath, undefined);
   assert.equal(result.track.durationSec, 120);
   assert.equal(result.track.recipe.backend, "external");
+
+  // A local copy may coexist, but a verified mount on this engine needs no upload.
+  await f.repo.update((state) => {
+    const index = state.voices.findIndex(v => v.id === BUILTIN_DFY_VOICE_ID);
+    state.voices[index] = builtinDfyVoice(state.updatedAt, {
+      storageRoot: f.voices,
+      externalMountId: "dfy",
+      externalMountConfigId: job.execution.configId,
+    });
+  });
+  await coordinator.run({
+    ...job,
+    voiceId: BUILTIN_DFY_VOICE_ID,
+    request: { ...job.request, voiceId: BUILTIN_DFY_VOICE_ID, voiceMode: "rvc" },
+  }, progress());
+  const mounted = inputs[1] as { voice: { mountedVoiceId?: string; modelPath: string } };
+  assert.equal(mounted.voice.mountedVoiceId, "dfy");
+  assert.equal(mounted.voice.modelPath, "");
 });
 
 test("external file delivery without an MP3 remains WAV-valid but file-ineligible", async (t) => {
@@ -713,6 +761,8 @@ test("an external resume uses the persisted source identity instead of choosing 
     externalJobId?: string;
     sourceSongId?: string;
     sourceSha256: string;
+    voice: { name: string; fingerprint?: string };
+    selection: { kind: string; startSec?: number | null; durationSec?: number };
   }> = [];
   const coordinator = new CoverCoordinator({
     repo: f.repo,
@@ -745,6 +795,7 @@ test("an external resume uses the persisted source identity instead of choosing 
             pipelineVersion: "external-v1",
             backend: "external",
             externalJobId: "remote-job-resume",
+            selection: structuredClone(input.selection),
           },
           recipeHash: "e".repeat(64),
         };
@@ -780,6 +831,44 @@ test("an external resume uses the persisted source identity instead of choosing 
   assert.equal(inputs[0]?.sourceSongId, f.asset.id);
   assert.equal(inputs[0]?.sourceSha256, f.asset.sha256);
   assert.equal(result.track.title, f.asset.title);
+
+  const submittedVoice = { name: "提交时的音色", fingerprint: "f".repeat(64) };
+  const voiceId = "no-longer-installed";
+  const resumed = await coordinator.run({
+    ...job, voiceId,
+    request: { ...job.request, voiceId, outputKind: "clip", clipDurationSec: 30 },
+    execution: { ...job.execution, submittedVoice, submittedClipStartSec: 36.5 },
+  }, progress());
+  assert.equal(resumed.track.rangeStartSec, 36.5);
+  assert.equal(resumed.track.voiceId, voiceId);
+  assert.equal(resumed.track.voiceName, submittedVoice.name);
+  assert.equal(inputs[1]?.voice.fingerprint, submittedVoice.fingerprint);
+  assert.equal(inputs[1]?.externalJobId, "remote-job-resume");
+
+  const legacyRandomClip = await coordinator.run({
+    ...job,
+    request: {
+      ...job.request,
+      random: true,
+      outputKind: "clip",
+      clipDurationSec: 30,
+      clipStartSec: undefined,
+    },
+    execution: { ...job.execution, submittedVoice },
+  }, progress());
+  assert.equal(legacyRandomClip.track.rangeStartSec, null);
+  assert.deepEqual(legacyRandomClip.track.recipe.selection, {
+    kind: "clip",
+    startSec: null,
+    durationSec: 30,
+  });
+  assert.deepEqual(inputs[2]?.selection, {
+    kind: "clip",
+    startSec: null,
+    durationSec: 30,
+  });
+  assert.equal(inputs[2]?.externalJobId, "remote-job-resume");
+  assert.equal(f.calls.random.length, 0);
 });
 
 test("an external cancellation uses the frozen config and exact remote job ID", async (t) => {

@@ -8,6 +8,7 @@ import { mkdir, rm, stat } from "node:fs/promises";
 import type { PluginLogger } from "whalelife";
 import type { VoiceChoice, AudioSelection } from "../audio/types.ts";
 import { planVoiceDelivery } from "../audio/wav.ts";
+import { removeStaleBuiltinMount } from "../core/model.ts";
 import type {
   CoverExecution,
   CoverRequest,
@@ -29,6 +30,8 @@ import {
   parseExternalHealth,
   parseExternalJobId,
   parseExternalJobStatus,
+  parseExternalTrainingJobStatus,
+  parseExternalMountedVoices,
 } from "./protocol.ts";
 import { ExternalEngineConfigRepository } from "./repository.ts";
 import {
@@ -43,8 +46,14 @@ import {
   type ExternalEngineConfig,
   type ExternalEngineHealth,
   type ExternalEnginePublicState,
+  type ExternalMountedVoice,
+  type HttpsUpgradeInput,
 } from "./types.ts";
 import { validateExternalEngineUrl } from "./url.ts";
+
+export type ExternalCoverSelection =
+  | AudioSelection
+  | { kind: "clip"; startSec: null; durationSec: number };
 
 export interface ExternalCoverExecutionInput {
   jobId: string;
@@ -58,8 +67,14 @@ export interface ExternalCoverExecutionInput {
   sourceMime: string;
   sourceSha256: string;
   sourceDurationSec?: number;
-  selection: AudioSelection;
-  voice: VoiceChoice;
+  selection: ExternalCoverSelection;
+  voice: VoiceChoice | {
+    resumeOnly: true;
+    kind: VoiceChoice["kind"];
+    id: string;
+    name: string;
+    fingerprint?: string;
+  };
   settings: PluginSettings;
   exportsDir: string;
   workDir: string;
@@ -94,6 +109,7 @@ export interface ExternalTrainingRoute {
 export interface ExternalEngineActivity {
   busy(): Promise<boolean>;
   hasUnknownSubmission(): Promise<boolean>;
+  migrationJobs?(): Array<{ configId: string; externalJobId?: string }>;
 }
 
 interface InternalInspection {
@@ -303,6 +319,7 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
   readonly #cacheTtlMs: number;
   readonly #healthTimeoutMs: number;
   #cache: CacheEntry | undefined;
+  #configRevision = 0;
   #mutationTail: Promise<unknown> = Promise.resolve();
   #operations = 0;
   #activity: ExternalEngineActivity | undefined;
@@ -338,39 +355,142 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
   }
 
   async state(signal?: AbortSignal): Promise<ExternalEnginePublicState> {
+    return (await this.#readStatus(signal)).engine;
+  }
+
+  async stateWithSnapshot(signal?: AbortSignal): Promise<{ engine: ExternalEnginePublicState; state: StateRoot }> {
+    // Probe without blocking configuration changes. Only pair the result
+    // with a voice snapshot if no change committed during the probe.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const revision = this.#configRevision;
+      const { engine, configId } = await this.#readStatus(signal);
+      const snapshot = await this.#serialize(async () => {
+        this.#assertSignal(signal);
+        if (revision !== this.#configRevision) return;
+        const state = engine.reasonCode === "config_invalid"
+          ? await this.#repo.read()
+          : await this.#discardStaleMount(configId);
+        return { engine, state };
+      });
+      if (snapshot) return snapshot;
+    }
+    throw new ExternalEngineError("config_changed");
+  }
+
+  async #readStatus(signal?: AbortSignal): Promise<{ engine: ExternalEnginePublicState; configId?: string }> {
     const busy = await this.#busy();
     const unknownSubmission = await this.#hasUnknownSubmission();
     let config: ExternalEngineConfig | null;
     try {
-      config = await this.#configs.read();
+      config = await this.#configs.readForInspection();
     } catch (error) {
       const checkedAt = this.#now();
       const detail =
         error instanceof ExternalEngineError
           ? externalErrorDetail(error.code)
           : externalErrorDetail("config_invalid");
-      return quotaState(
-        true,
-        null,
-        detail,
-        "config_invalid",
-        checkedAt,
-        busy,
-      );
+      return { engine: quotaState(true, null, detail, "config_invalid", checkedAt, busy) };
     }
     if (!config) {
       this.#cache = undefined;
       const unconfigured = unconfiguredExternalState(busy);
-      return unknownSubmission
-        ? unknownSubmissionState(unconfigured)
-        : unconfigured;
+      return { engine: unknownSubmission ? unknownSubmissionState(unconfigured) : unconfigured };
     }
     const inspected = await this.#inspectConfig(config, false, signal);
     const current = {
       ...publicClone(inspected.state),
       busy: await this.#busy(),
     };
-    return unknownSubmission ? unknownSubmissionState(current) : current;
+    return { engine: unknownSubmission ? unknownSubmissionState(current) : current, configId: config.id };
+  }
+
+  async mountedVoices(signal?: AbortSignal): Promise<ExternalMountedVoice[]> {
+    return this.withMountedVoices(async (voices) => voices, signal);
+  }
+
+  async withMountedVoices<T>(
+    apply: (voices: ExternalMountedVoice[], configId: string) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const config = await this.#configForExecution();
+    const timeout = AbortSignal.timeout(15_000);
+    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const response = await this.#transport.getJson(config, "/v1/voices", {
+      signal: requestSignal,
+      timeoutMs: 15_000,
+    });
+    const voices = parseExternalMountedVoices(response.value);
+    // A slow network request must not block switching engines. Only commit its
+    // result under the same guard as save, clear and cover routing.
+    return this.#mutate(async () => {
+      this.#assertSignal(signal);
+      const current = await this.#configForExecution(config.id);
+      if (current.url !== config.url) throw new ExternalEngineError("config_changed");
+      return apply(voices, config.id);
+    });
+  }
+
+  async reconcileMountedVoice(): Promise<void> {
+    return this.#mutate(async () => {
+      const config = await this.#configs.readForInspection().catch(() => undefined);
+      if (config !== undefined) await this.#discardStaleMount(config?.id);
+    });
+  }
+
+  async #discardStaleMount(configId?: string): Promise<StateRoot> {
+    const snapshot = await this.#repo.read();
+    if (!removeStaleBuiltinMount(snapshot, configId)) return snapshot;
+    await this.#repo.update((state) => {
+      removeStaleBuiltinMount(state, configId, this.#now());
+    });
+    return this.#repo.read();
+  }
+
+  #configChanged(): void {
+    this.#configRevision++;
+    this.#cache = undefined;
+  }
+
+  async upgradeToHttps(input: HttpsUpgradeInput, signal?: AbortSignal): Promise<void> {
+    await this.#mutate(async () => {
+      this.#assertSignal(signal);
+      if (await this.#hasUnknownSubmission()) throw new ExternalEngineError("config_busy");
+      const covers = (await this.#repo.read()).jobs.filter(externalJobBusy).map(executionOf);
+      if (this.#activity && !this.#activity.migrationJobs && await this.#activity.busy()) {
+        throw new ExternalEngineError("config_busy");
+      }
+      const training = this.#activity?.migrationJobs?.() ?? [];
+      const jobs = [
+        ...covers.map((job) => ({ ...job, kind: "cover" as const })),
+        ...training.map((job) => ({ ...job, kind: "training" as const })),
+      ];
+      if (!jobs.length) throw new ExternalEngineError("upgrade_invalid");
+      await this.#configs.upgradeToHttps(input, async (candidate) => {
+        if (
+          this.#cache?.url !== input.sourceUrl || this.#cache.configId !== candidate.id ||
+          this.#cache.error?.code !== "address_blocked"
+        ) throw new ExternalEngineError("upgrade_invalid");
+        if (jobs.some((job) => job.configId !== candidate.id || !job.externalJobId)) {
+          throw new ExternalEngineError("config_busy");
+        }
+        const options = { signal, timeoutMs: this.#healthTimeoutMs };
+        const health = parseExternalHealth(
+          (await this.#transport.getJson(candidate, "/v1/health", options)).value,
+        );
+        for (const job of jobs) {
+          this.#assertSignal(signal);
+          if (!health.capabilities[job.kind]) throw new ExternalEngineError("unsupported");
+          const id = job.externalJobId!;
+          const path = `/v1/${job.kind}-jobs/${encodeURIComponent(id)}`;
+          const { value } = await this.#transport.getJson(candidate, path, options);
+          const status = job.kind === "cover" ? parseExternalJobStatus(value) : parseExternalTrainingJobStatus(value);
+          if (status.id !== id) throw new ExternalEngineError("upgrade_unverified");
+        }
+        this.#assertSignal(signal);
+      });
+      this.#configChanged();
+      await this.#discardStaleMount();
+    });
   }
 
   async save(
@@ -381,7 +501,8 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
       this.#assertSignal(signal);
       await this.#assertNoActiveExternalJobs();
       const config = await this.#configs.save(input);
-      this.#cache = undefined;
+      this.#configChanged();
+      await this.#discardStaleMount(config.id);
       const inspected = await this.#inspectConfig(config, true, signal);
       return publicClone(inspected.state);
     });
@@ -415,7 +536,8 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
       this.#assertSignal(signal);
       await this.#assertNoActiveExternalJobs();
       await this.#configs.clear();
-      this.#cache = undefined;
+      this.#configChanged();
+      await this.#discardStaleMount();
       return unconfiguredExternalState(await this.#jobsBusy());
     });
   }
@@ -630,7 +752,7 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
       voice: {
         kind: input.voice.kind,
         id: input.voice.id,
-        fingerprint: input.voice.fingerprint,
+        ...(input.voice.fingerprint ? { fingerprint: input.voice.fingerprint } : {}),
       },
       voiceOptions: {
         pitchSemitones:
@@ -664,6 +786,11 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
     health: ExternalEngineHealth,
     progress: ExternalCoverProgress,
   ): Promise<string> {
+    if ("resumeOnly" in input.voice) throw new ExternalEngineError("protocol_invalid");
+    const selection = input.selection;
+    if (selection.kind === "clip" && selection.startSec === null) {
+      throw new ExternalEngineError("protocol_invalid");
+    }
     const sourceInfo = await stat(input.sourcePath).catch(() => undefined);
     if (!sourceInfo?.isFile() || sourceInfo.size <= 0) {
       throw new ExternalEngineError("upload_changed");
@@ -672,7 +799,7 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
       protocol: EXTERNAL_ENGINE_PROTOCOL,
       jobId: input.jobId,
       outputKind: input.request.outputKind,
-      selection: structuredClone(input.selection),
+      selection: structuredClone(selection),
       source: {
         filename: cleanFilename(input.sourceName, "source.mp3"),
         mimeType: input.sourceMime || mimeForSource(input.sourceName),
@@ -687,6 +814,13 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
         id: input.voice.id,
         name: input.voice.name,
         fingerprint: input.voice.fingerprint,
+        ...(input.voice.kind === "rvc" && input.voice.mountedVoiceId
+          ? {
+              mountedId: input.voice.mountedVoiceId,
+              modelSha256: input.voice.modelSha256,
+              ...(input.voice.indexSha256 ? { indexSha256: input.voice.indexSha256 } : {}),
+            }
+          : {}),
       },
       processing: {
         keySemitones:
@@ -715,7 +849,7 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
         path: input.sourcePath,
       },
     ];
-    if (input.voice.kind === "rvc") {
+    if (input.voice.kind === "rvc" && !input.voice.mountedVoiceId) {
       parts.push({
         kind: "file",
         name: "model",
@@ -738,6 +872,8 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
     await progress.stage("external-upload", "上传原曲与音色", 10);
     await this.#updateExecution(input.jobId, {
       submitState: "submitting",
+      submittedVoice: { name: input.voice.name, fingerprint: input.voice.fingerprint },
+      ...(selection.kind === "clip" ? { submittedClipStartSec: selection.startSec } : {}),
       sourceSha256: input.sourceSha256,
       ...(input.sourceSongId ? { sourceSongId: input.sourceSongId } : {}),
     });
@@ -1030,6 +1166,7 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
     force: boolean,
     signal?: AbortSignal,
   ): Promise<InternalInspection> {
+    const revision = this.#configRevision;
     const nowMs = Date.now();
     if (
       !force &&
@@ -1067,7 +1204,7 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
         trainingBackend: health.capabilities.training ? "external" : "local",
         status: "ready",
         mode: endpoint.mode,
-        ...(endpoint.mode === "local-docker" ? { displayUrl: endpoint.url } : {}),
+        displayUrl: endpoint.url,
         version: health.version,
         detail: health.capabilities.training
           ? "外部引擎已就绪，可处理翻唱与声音训练。"
@@ -1082,13 +1219,15 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
             : {}),
         },
       };
-      this.#cache = {
-        configId: config.id,
-        url: config.url,
-        checkedAtMs,
-        state: publicClone(state),
-        health: structuredClone(health),
-      };
+      if (revision === this.#configRevision) {
+        this.#cache = {
+          configId: config.id,
+          url: config.url,
+          checkedAtMs,
+          state: publicClone(state),
+          health: structuredClone(health),
+        };
+      }
       return { state, health };
     } catch (error) {
       if (signal?.aborted) {
@@ -1098,21 +1237,26 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
         error instanceof ExternalEngineError
           ? error
           : new ExternalEngineError("network");
-      const state = quotaState(
-        true,
-        endpoint?.mode ?? null,
-        externalErrorDetail(safe.code),
-        safe.code,
-        checkedAt,
-        false,
-      );
-      this.#cache = {
-        configId: config.id,
-        url: config.url,
-        checkedAtMs,
-        state: publicClone(state),
-        error: safe,
+      const state: ExternalEnginePublicState = {
+        ...quotaState(
+          true,
+          endpoint?.mode ?? null,
+          externalErrorDetail(safe.code),
+          safe.code,
+          checkedAt,
+          false,
+        ),
+        ...(endpoint || safe.code === "address_blocked" ? { displayUrl: config.url } : {}),
       };
+      if (revision === this.#configRevision) {
+        this.#cache = {
+          configId: config.id,
+          url: config.url,
+          checkedAtMs,
+          state: publicClone(state),
+          error: safe,
+        };
+      }
       this.#safeLog("外部引擎健康检查失败", safe.code);
       return { state, error: safe };
     }
@@ -1137,6 +1281,8 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
         | "resumeState"
         | "sourceSongId"
         | "sourceSha256"
+        | "submittedVoice"
+        | "submittedClipStartSec"
       >
     >,
   ): Promise<void> {
@@ -1160,6 +1306,8 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
       if (patch.sourceSha256 !== undefined) {
         next.sourceSha256 = patch.sourceSha256;
       }
+      if (patch.submittedVoice) next.submittedVoice = patch.submittedVoice;
+      if (patch.submittedClipStartSec !== undefined) next.submittedClipStartSec = patch.submittedClipStartSec;
       if (Object.hasOwn(patch, "resumeState")) {
         if (patch.resumeState === undefined) delete next.resumeState;
         else next.resumeState = patch.resumeState;
@@ -1235,7 +1383,7 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
   }
 
   #mutate<T>(work: () => Promise<T>): Promise<T> {
-    const run = this.#mutationTail.then(async () => {
+    return this.#serialize(async () => {
       this.#operations += 1;
       try {
         return await work();
@@ -1243,6 +1391,10 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
         this.#operations -= 1;
       }
     });
+  }
+
+  #serialize<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.#mutationTail.then(work);
     this.#mutationTail = run.then(
       () => undefined,
       () => undefined,

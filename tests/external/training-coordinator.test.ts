@@ -16,8 +16,8 @@ import type { IncomingHttpHeaders } from "node:http";
 import { join } from "node:path";
 import test from "node:test";
 import type { VoiceRecord } from "../../src/core/model.ts";
-import { MemoryConfigAccess } from "../../src/core/store.ts";
-import type { ExternalTrainingRoute } from "../../src/external/controller.ts";
+import { MemoryConfigAccess, StateRepository } from "../../src/core/store.ts";
+import { ExternalEngineController, type ExternalTrainingRoute } from "../../src/external/controller.ts";
 import { ExternalEngineError } from "../../src/external/errors.ts";
 import { ExternalEngineConfigRepository } from "../../src/external/repository.ts";
 import { AtomicExternalTrainingRepository } from "../../src/external/training-repository.ts";
@@ -39,7 +39,7 @@ import type {
   TrainingStartRequest,
   TrainingVoiceWriter,
 } from "../../src/training/types.ts";
-import { artifactDescriptor, wavBuffer } from "./fixtures.ts";
+import { FakeExternalTransport, artifactDescriptor, wavBuffer } from "./fixtures.ts";
 
 const REMOTE_JOB_ID = "training-remote-1";
 const SPEC_SECRET_TOKEN = "training-secret-token";
@@ -421,6 +421,7 @@ async function createHarness(
     sourceDirectory,
     outputDirectory,
     statePath,
+    access,
     configs,
     config,
     health,
@@ -779,6 +780,47 @@ test("a POST response without a remote ID becomes uncertain, is never re-sent af
     busy: false,
     unknownSubmission: false,
   });
+});
+
+test("a legacy DNS-blocked training job upgrades in place and resumes without uploading samples twice", async (t) => {
+  const h = await createHarness(t);
+  h.transport.pollResponses.push(new ExternalEngineError("network"));
+  const queued = await h.coordinator.enqueueStart(h.request());
+  await h.coordinator.waitForIdle();
+  await h.coordinator.shutdown();
+  const sourceUrl = "http://engine.example.test:9880";
+  await h.access.save("external-engine.json", { ...h.config, url: sourceUrl });
+  const restarted = h.makeCoordinator();
+  h.transport.pollResponses.push(new ExternalEngineError("address_blocked"));
+  await restarted.initialize();
+  await restarted.waitForIdle();
+  const transport = new FakeExternalTransport();
+  transport.healthError = new ExternalEngineError("address_blocked");
+  const engine = new ExternalEngineController({
+    repo: new StateRepository(h.access), configs: h.configs, transport,
+  });
+  engine.bindActivity({
+    busy: async () => (await restarted.activity()).busy,
+    hasUnknownSubmission: async () => (await restarted.activity()).unknownSubmission,
+    migrationJobs: () => restarted.migrationJobs(),
+  });
+  assert.equal((await engine.state()).reasonCode, "address_blocked");
+  await assert.rejects(engine.clear(), { code: "config_busy" });
+  transport.healthError = undefined;
+  transport.healthValue = trainingHealth();
+  transport.statusResponses.push({ id: REMOTE_JOB_ID, status: "running", progress: 50 });
+  const url = "https://engine.example.test";
+  await engine.upgradeToHttps({ sourceUrl, url });
+  assert.deepEqual(await h.configs.read(), { ...h.config, url, token: null });
+  assert.deepEqual(transport.pollCalls, [REMOTE_PATH]);
+  h.transport.pollResponses.push(completedStatus());
+  await restarted.resume(queued.id);
+  await restarted.waitForIdle();
+  assert.equal(restarted.get(queued.id)?.status, "completed");
+  assert.equal(h.transport.postCalls.length, 1);
+  assert.equal(transport.postCalls.length, 0);
+  await engine.clear();
+  assert.equal(await h.configs.read(), null);
 });
 
 test("restarting with a known remote ID resumes polling and publication without submitting again", async (t) => {

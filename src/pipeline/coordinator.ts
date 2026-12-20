@@ -25,6 +25,8 @@ import {
   BUILTIN_DFY_METADATA,
   BUILTIN_DFY_VOICE_ID,
   DEFAULT_SETTINGS,
+  DEFAULT_VOICE_ID,
+  type CoverExecution,
   resolveBuiltinDfyPaths,
   type CoverRequest,
   type PluginSettings,
@@ -211,23 +213,25 @@ export class CoverCoordinator implements CoverWorker {
         throw new JobError("source_changed", "导入后的原曲内容发生变化，已停止制作。");
       }
 
-      const voice = await this.#voiceChoice(state, job, progress.signal);
       if (execution.backend === "external") {
+        // A job with a remote ID can only poll/download. Its former mount or
+        // local model may no longer exist, especially after a plugin upgrade.
+        const voice: ExternalCoverExecutionInput["voice"] = execution.externalJobId
+          ? {
+              resumeOnly: true,
+              kind: job.request.voiceId === DEFAULT_VOICE_ID ? "source-passthrough" : "rvc",
+              id: job.request.voiceId,
+              name: execution.submittedVoice?.name ??
+                state.voices.find((v) => v.id === job.request.voiceId)?.name ?? job.request.voiceId,
+              fingerprint: execution.submittedVoice?.fingerprint,
+            }
+          : await this.#voiceChoice(state, job, progress.signal, execution.configId);
         return await this.#runExternal(
-          job,
-          progress,
-          asset,
-          sourceSha,
-          voice,
-          settings,
-          exportsDir,
-          workDir,
-          execution.configId,
-          execution.externalJobId,
-          asset.id,
+          job, progress, asset, sourceSha, voice, settings, exportsDir, workDir, execution,
         );
       }
 
+      const voice = await this.#voiceChoice(state, job, progress.signal);
       const tools = await this.#resolveTools(
         settings,
         state,
@@ -420,14 +424,21 @@ export class CoverCoordinator implements CoverWorker {
     progress: WorkerProgress,
     asset: SongAsset,
     sourceSha: string,
-    voice: VoiceChoice,
+    voice: ExternalCoverExecutionInput["voice"],
     settings: PluginSettings,
     exportsDir: string,
     workDir: string,
-    configId?: string,
-    externalJobId?: string,
-    sourceSongId?: string,
+    execution: CoverExecution,
   ): Promise<CoverWorkerResult> {
+    const { configId, externalJobId } = execution;
+    const sourceSongId = asset.id;
+    const request = externalJobId && execution.submittedClipStartSec !== undefined
+      ? { ...job.request, clipStartSec: execution.submittedClipStartSec }
+      : job.request;
+    const legacyUnknownClipStart =
+      Boolean(externalJobId) &&
+      job.request.outputKind !== "full" &&
+      request.clipStartSec === undefined;
     if (!this.#external) {
       throw new JobError("external_unavailable", "外部翻唱服务尚未就绪。");
     }
@@ -437,10 +448,16 @@ export class CoverCoordinator implements CoverWorker {
       asset.durationSec > 0
         ? asset.durationSec
         : undefined;
-    let selection: CoverInput["selection"];
+    let selection: ExternalCoverExecutionInput["selection"];
     let plannedDuration: number | undefined;
     if (duration !== undefined) {
-      selection = this.#selectRange(job.request, duration);
+      selection = legacyUnknownClipStart
+        ? {
+            kind: "clip",
+            startSec: null,
+            durationSec: this.#clipDuration(request, duration),
+          }
+        : this.#selectRange(request, duration);
       plannedDuration =
         selection.kind === "clip" ? selection.durationSec : duration;
     } else if (job.request.outputKind === "full") {
@@ -450,8 +467,8 @@ export class CoverCoordinator implements CoverWorker {
         5,
         Math.min(600, job.request.clipDurationSec ?? 30),
       );
-      const start = job.request.clipStartSec ?? 0;
-      if (!Number.isFinite(start) || start < 0) {
+      const start = legacyUnknownClipStart ? null : request.clipStartSec ?? 0;
+      if (start !== null && (!Number.isFinite(start) || start < 0)) {
         throw new JobError("clip_range", "片段起点无效。");
       }
       selection = {
@@ -535,8 +552,8 @@ export class CoverCoordinator implements CoverWorker {
   #trackFor(options: {
     job: Parameters<CoverWorker["run"]>[0];
     asset: SongAsset;
-    voice: VoiceChoice;
-    rangeStartSec: number;
+    voice: Pick<VoiceChoice, "id" | "name">;
+    rangeStartSec: number | null;
     rangeDurationSec: number;
     durationSec: number;
     wavPath: string;
@@ -890,8 +907,7 @@ export class CoverCoordinator implements CoverWorker {
     sourceDuration: number,
   ): CoverInput["selection"] {
     if (request.outputKind === "full") return { kind: "full" };
-    const requested = Math.max(5, Math.min(600, request.clipDurationSec ?? 30));
-    const duration = Math.min(requested, sourceDuration);
+    const duration = this.#clipDuration(request, sourceDuration);
     let start = request.clipStartSec;
     if (start === undefined) {
       const maxStart = Math.max(0, sourceDuration - duration);
@@ -904,10 +920,16 @@ export class CoverCoordinator implements CoverWorker {
     return { kind: "clip", startSec: Math.min(start, sourceDuration - duration), durationSec: duration };
   }
 
+  #clipDuration(request: CoverRequest, sourceDuration: number): number {
+    const requested = Math.max(5, Math.min(600, request.clipDurationSec ?? 30));
+    return Math.min(requested, sourceDuration);
+  }
+
   async #voiceChoice(
     state: Pick<StateRoot, "voices" | "settings">,
     job: Parameters<CoverWorker["run"]>[0],
     signal: AbortSignal,
+    externalConfigId?: string,
   ): Promise<VoiceChoice> {
     const voice = state.voices.find((entry) => entry.id === job.request.voiceId);
     if (!voice || voice.status !== "ready") throw new JobError("voice", "所选音色尚未就绪。");
@@ -924,9 +946,31 @@ export class CoverCoordinator implements CoverWorker {
         throw new JobError("voice", "内置音色标识无效，已拒绝使用。");
       }
       if (
+        typeof voice.externalMountId === "string" &&
+        /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(voice.externalMountId) &&
+        externalConfigId && voice.externalMountConfigId === externalConfigId
+      ) {
+        const modelSha256 = this.#builtinExpectedHashes.modelSha256;
+        const indexSha256 = this.#builtinExpectedHashes.indexSha256;
+        return {
+          kind: "rvc",
+          id: voice.id,
+          name: voice.name,
+          modelPath: "",
+          modelSha256,
+          indexPath: "",
+          indexSha256,
+          mountedVoiceId: voice.externalMountId,
+          fingerprint: sha256(`external-mount:${voice.externalMountId}:${modelSha256}:${indexSha256}`),
+        };
+      }
+      if (
         typeof voice.storageRoot !== "string" ||
         !isAbsolute(voice.storageRoot)
       ) {
+        if (voice.externalMountId) {
+          throw new JobError("voice", "当前引擎没有可用的挂载声线，请重新检测或在本机安装大肥鱼声线。");
+        }
         throw new JobError(
           "builtin_voice",
           "内置大肥鱼音色尚未下载安装，请先到首次准备页完成一键安装。",
