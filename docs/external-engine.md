@@ -63,7 +63,8 @@
   "capabilities": {
     "cover": true,
     "training": true,
-    "harmony": true
+    "harmony": true,
+    "harmonyRouting": "lead-only-v1"
   },
   "limits": {
     "maxUploadBytes": 524288000,
@@ -87,8 +88,12 @@
 - `version` 是 1–80 字符的安全标识，只能含字母、数字、`.`、`_`、`+`、`-`。
 - `capabilities.cover` 和 `capabilities.training` 都是布尔值，`training` 省略时
   按 `false` 处理；两者至少有一个为 `true`，否则服务不视为能力有效的引擎。
-  `capabilities.harmony` 可选，必须是布尔值，用户要求保留和声时服务必须明确
-  声明 `true`。
+  保留原和声时，必须同时声明 `capabilities.harmony: true` 和
+  `capabilities.harmonyRouting: "lead-only-v1"`。这表示收到 `keepHarmony: true` 后，
+  引擎只将分离出来的主唱轨交给音色转换，将没有换声的独立和声轨混回；拿不到可靠
+  分轨就应失败而不是转换整条。只声明旧的 `harmony: true` 无法确认该行为。
+  旧引擎仍可处理用户明确选择的整条人声换声；不会自动改成这种模式。旧任务恢复
+  不会重新提交已上传的原曲。
 - 可选布尔能力 `capabilities.singingEffects` 只有在引擎支持全部高级参数时才声明为
   `true`。此时请求增加 `processing.effects`，字段和边界见 `src/audio/effects.ts`。
   四个音量按线性倍数传送（1 表示 100%），`soloGain` 用于未分离和声的主唱，

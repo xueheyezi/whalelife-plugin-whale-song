@@ -618,6 +618,31 @@ try {
   await cdp.value(`document.querySelector('[data-fx-reset]').click()`);
   assert.equal(await cdp.value(`document.querySelector('[name=leadGain]').value`), "100");
 
+  // Real browser: this studio must not enqueue combined vocals by default.
+  state.config.runtime.karaokeModelPath=false;
+  await cdp.send("Page.navigate", {url:`${baseUrl}/plugins/whale-song/?stage=create`});
+  await cdp.wait(`document.querySelector('[name="keepHarmony"]')?.disabled`,5000);
+  const beforeCombined=actions.filter(a=>a.action==="start-cover").length;
+  await cdp.value(`(() => {
+    const f=document.querySelector('[data-cover-form]');
+    f.elements.outputFull.checked=true;
+    f.requestSubmit();
+  })()`);
+  await cdp.wait(`document.querySelector('#confirmDialog')?.open && document.querySelector('#confirmTitle').textContent==='不能只换主唱'`,4000);
+  assert.equal(actions.filter(a=>a.action==="start-cover").length,beforeCombined);
+  await captureScreenshot(cdp,"harmony-stop-desktop.png");
+  await cdp.value(`document.querySelector('button[data-confirm-value="cancel"]').click()`);
+  assert.equal(actions.filter(a=>a.action==="start-cover").length,beforeCombined);
+  await cdp.value(`document.querySelector('[data-cover-form]').requestSubmit()`);
+  await cdp.wait(`document.querySelector('#confirmDialog')?.open`,4000);
+  await cdp.value(`document.querySelector('#confirmAccept').click()`);
+  await waitFor(()=>actions.filter(a=>a.action==="start-cover").length===beforeCombined+1,4000,"explicit combined-vocal cover");
+  assert.equal(actions.filter(a=>a.action==="start-cover").at(-1).processing.keepHarmony,false);
+  state.config.runtime.karaokeModelPath=true;
+  await cdp.send("Page.navigate", {url:`${baseUrl}/plugins/whale-song/?stage=create`});
+  await cdp.wait(`document.querySelector('[name="keepHarmony"]') && !document.querySelector('[name="keepHarmony"]').disabled`,5000);
+
+
   await cdp.value(`document.querySelector('[data-stage-nav="player"]').click()`);
   await cdp.wait(`document.querySelector('[data-view="player"]') && document.querySelector('[data-play-track="track-1"]')`, 5_000);
   assert.equal(await cdp.value(`document.querySelectorAll('.queue-row').length`), 2);
@@ -1451,7 +1476,7 @@ try {
   assert.equal(cdp.errors.length, 1, `browser errors other than injected 503: ${cdp.errors.join("; ")}`);
   assert.match(cdp.errors[0], /status of 503/);
   assert.deepEqual(missing, []);
-  await cdp.send("Browser.close").catch(() => {});
+  await Promise.race([cdp.send("Browser.close").catch(() => {}),new Promise(resolve=>setTimeout(resolve,500))]);
   console.log(`PASS: desktop/mobile browser smoke (${browserPath})`);
 } finally {
   for (const timer of runtimePrepareTimers) clearTimeout(timer);
@@ -1582,7 +1607,7 @@ async function handleApi(request, response, url) {
         reasonCode: "",
         checkedAt: "2026-12-18T08:30:00.000Z",
         busy: false,
-        capabilities: { cover: true, training: false, harmony: true },
+        capabilities: { cover: true, training: false, harmony: true, harmonyRouting:"lead-only-v1" },
       };
       state.onboarding.installed = true;
       return json(response, 200, {
@@ -1948,7 +1973,7 @@ function readyExternalEngine(overrides = {}) {
     reasonCode: "",
     checkedAt: "2026-12-18T08:30:00.000Z",
     busy: false,
-    capabilities: { cover: true, training: false, harmony: true },
+    capabilities: { cover: true, training: false, harmony: true, harmonyRouting:"lead-only-v1" },
     ...overrides,
   };
 }

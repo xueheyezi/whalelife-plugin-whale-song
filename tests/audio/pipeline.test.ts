@@ -74,6 +74,10 @@ function fakeRunner(options: { failSeparate?: boolean; writeTail?: string } = {}
         }
         return commandResult(request, { stdout: clipped ? "8\n" : "12.5\n" });
       }
+      if (args.includes("-hash")) {
+        const target = args[args.indexOf("-i")+1]!;
+        return commandResult(request,{stdout:"SHA256="+createHash("sha256").update(await readFile(target)).digest("hex")+"\n"});
+      }
       if (args.includes("--store_dir")) {
         if (options.failSeparate) return commandResult(request, { exitCode: 2, stderr: "separation failed" });
         const output = args[args.indexOf("--store_dir") + 1]!;
@@ -286,6 +290,8 @@ test("CoverPipeline runs RVC with harmony, aligns lead loudness, and mixes three
   assert.ok(rvc.args?.includes(join(stageRoot, "model.pth")));
   assert.ok(rvc.args?.includes(join(stageRoot, "voice.index")));
   assert.equal(rvc.cwd, stageRoot);
+  assert.match(String(rvc.args?.[rvc.args.indexOf("--input")+1]),/verified-harmony-.*[\\/]Vocals\.wav$/i);
+  assert.equal(runner.calls.find(call=>call.executable==="python-karaoke")?.args?.includes("--extract_instrumental"),false);
   assert.match(String(rvc.args?.[0]), /rvc-inference\.py$/);
   const normalize = runner.calls.find((call) =>
     call.args?.some((arg) => typeof arg === "string" && arg.startsWith("volume=")),

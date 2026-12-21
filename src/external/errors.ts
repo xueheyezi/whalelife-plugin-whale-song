@@ -23,6 +23,7 @@ export type ExternalEngineErrorCode =
   | "internal"
   | "protocol_invalid"
   | "unsupported"
+  | "harmony_unverified"
   | "upload_too_large"
   | "upload_changed"
   | "voice_too_long"
@@ -68,6 +69,7 @@ const DETAILS: Record<ExternalEngineErrorCode, string> = {
   internal: "外部训练任务在本地处理时发生内部错误。",
   protocol_invalid: "外部引擎响应不符合鲸鱼歌声协议。",
   unsupported: "外部引擎不支持本次任务所需能力。",
+  harmony_unverified: "外部引擎未明确支持只转换分轨主唱。已停止，未上传音频。请改用支持主唱分轨的引擎，或明确选择转换整条人声。",
   upload_too_large: "上传内容超过外部引擎允许的大小。",
   upload_changed: "上传文件在提交前发生变化。",
   voice_too_long: "外部引擎返回的成品超过当前 QQ 语音条大小上限。",

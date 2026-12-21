@@ -1125,3 +1125,16 @@ test("a ready health response controlling a non-cover capability is rejected", a
   assert.equal(state.readyForCover, false);
   assert.equal(state.capabilities.cover, false);
 });
+
+test("legacy external harmony capability does not silently send whole vocals for a lead-only request",async t=>{
+  const f=await fixture(t);
+  f.transport.healthValue={
+    protocol:"whale-song-engine/v1",status:"ready",version:"1.0.0",
+    capabilities:{cover:true,training:false,harmony:true},limits:{maxUploadBytes:8*1024*1024},
+  };
+  const input=coverInput(f,{voice:{kind:"rvc",id:"fixture-voice",name:"Fixture",modelPath:join(f.root,"dummy-model.pth"),
+    modelSha256:"e".repeat(64),fingerprint:"e".repeat(64)}});
+  input.request={...input.request,keepHarmony:true,autoHarmony:true};
+  await assert.rejects(f.controller.runCover(input,progress()),{code:"harmony_unverified"});
+  assert.equal(f.transport.postCalls.length,0,"no original or model was uploaded");
+});

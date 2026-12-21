@@ -426,32 +426,14 @@ async function discoverManagedRuntimePaths(
       await fileExists(probe, join(candidateRoot, "pretrain", "MelBandRoformer_kim.ckpt")),
       await fileExists(probe, join(candidateRoot, "MelBandRoformer_kim.ckpt")),
     ]);
-    const karaokeConfig = firstExisting([
-      await fileExists(
-        probe,
-        join(candidateRoot, "configs", "config_karaoke_becruily.yaml"),
-      ),
-      await fileExists(
-        probe,
-        join(candidateRoot, "configs", "config_mel_band_roformer_karaoke.yaml"),
-      ),
-      await fileExists(
-        probe,
-        join(candidateRoot, "configs", "config_karaoke_frazer_becruily.yaml"),
-      ),
-    ]);
-    const karaokeModel = firstExisting([
-      await fileExists(
-        probe,
-        join(candidateRoot, "pretrain", "mel_band_roformer_karaoke_becruily.ckpt"),
-      ),
-      await fileExists(probe, join(candidateRoot, "pretrain", "becruily_deux.ckpt")),
-      await fileExists(
-        probe,
-        join(candidateRoot, "pretrain", "karaoke_bs_roformer_anvuew.ckpt"),
-      ),
-      await fileExists(probe, join(candidateRoot, "pretrain", "kar_gabox.ckpt")),
-    ]);
+    // Auto-detect only a known model/config pair rather than independently
+    // joining the first checkpoint and first config from different separator models.
+    const karaokeConfig = await fileExists(
+      probe, join(candidateRoot, "configs", "config_karaoke_becruily.yaml"),
+    );
+    const karaokeModel = await fileExists(
+      probe, join(candidateRoot, "pretrain", "mel_band_roformer_karaoke_becruily.ckpt"),
+    );
     msstRoot = candidateRoot;
     msstPythonPath = interpreter;
     msstScriptPath = script;

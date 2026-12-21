@@ -22,7 +22,7 @@ export const READY_HEALTH: ExternalEngineHealth = {
   protocol: "whale-song-engine/v1",
   status: "ready",
   version: "1.0.0",
-  capabilities: { cover: true, training: false, harmony: true },
+  capabilities: { cover: true, training: false, harmony: true, harmonyRouting: "lead-only-v1" },
   limits: { maxUploadBytes: 16 * 1024 * 1024, maxDurationSec: 600 },
 };
 

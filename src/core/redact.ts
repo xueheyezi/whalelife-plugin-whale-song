@@ -151,6 +151,7 @@ function sanitizeExternalEngine(
       ...(typeof value.capabilities?.harmony === "boolean"
         ? { harmony: value.capabilities.harmony }
         : {}),
+      ...(value.capabilities?.harmonyRouting === "lead-only-v1" ? {harmonyRouting:"lead-only-v1" as const} : {}),
     },
   };
 }

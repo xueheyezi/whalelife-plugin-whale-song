@@ -405,7 +405,13 @@ test("the built-in DFY RVC voice verifies managed assets and uses the recommende
     });
   });
 
-  await coordinator.run(job, progress());
+  // This is the original silent-fallback case: an automatically inherited
+  // setting asks to keep the harmony, but there is no dedicated separator.
+  await assert.rejects(coordinator.run({
+    ...job, request: {...job.request,keepHarmony:true,autoHarmony:true},
+  }, progress()),{code:"harmony_config"});
+  assert.equal(calls.pipeline.length,0,"the all-vocals stem was never routed to RVC");
+  await coordinator.run(job, progress()); // Explicitly selected combined vocals remains supported.
   const input = calls.pipeline[0] as {
     voice: {
       kind: string;

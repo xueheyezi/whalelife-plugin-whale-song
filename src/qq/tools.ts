@@ -325,7 +325,7 @@ export function registerQQTools(
         clip_start_seconds: { type: "integer", minimum: 0, maximum: 86400 },
         voice: { type: "string", maxLength: 80, description: "可选的音色 ID 或用户自定义名称。" },
         key: { type: "integer", minimum: -12, maximum: 12 },
-        keep_harmony: { type: "boolean" },
+        keep_harmony: { type: "boolean", description: "true 尝试只换分轨主唱并保留原和声；没有兼容分轨能力时停止。false 明确允许将主唱和和声整条转换。" },
         eq_and_deartifact: { type: "boolean" },
         loudness_target: { type: "boolean" },
         delivery_format: {

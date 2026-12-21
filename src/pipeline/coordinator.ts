@@ -243,9 +243,14 @@ export class CoverCoordinator implements CoverWorker {
 
       const voice = await this.#voiceChoice(state, job, progress.signal);
       const effects = singingEffects(job.request.effects ?? settings.effects);
-      const keepHarmony = (job.request.keepHarmony ?? settings.keepHarmony) &&
-        (Boolean(settings.runtime.karaokeModelPath) ||
-          (job.request.keepHarmony === true && !job.request.autoHarmony));
+      const wantsHarmony = job.request.keepHarmony ?? settings.keepHarmony;
+      const configuredHarmony = Boolean(settings.runtime.karaokeModelPath && settings.runtime.karaokeScriptPath);
+      if (wantsHarmony && voice.kind === "rvc" && !configuredHarmony) {
+        throw new JobError("harmony_config",
+          "未配置主唱与和声分离模型，已停止，不会把和声送进换声。请配置模型，或明确选择转换整条人声（QQ 可将 keep_harmony 设为 false）。");
+      }
+      const keepHarmony = wantsHarmony &&
+        (configuredHarmony || (job.request.keepHarmony === true && !job.request.autoHarmony));
       const tools = await this.#resolveTools(
         settings,
         state,
@@ -1403,6 +1408,7 @@ function mapError(error: unknown): JobError {
       CANCELLED: "任务已取消。",
       MISSING_OUTPUT: "音频工具没有生成预期文件。",
       HARMONY_MODEL_MISSING: "保留和声需要配置和声分离模型。",
+      HARMONY_UNRELIABLE: "未得到可靠的主唱与和声分轨；没有执行换声。",
       RVC_MODEL_REQUIRED: "所选 RVC 音色需要先配置本机 RVC 推理环境。",
       EXPORT_FAILED: "成品导出失败。",
       PUBLISH_FAILED: "成品发布失败，未发布不完整文件。",

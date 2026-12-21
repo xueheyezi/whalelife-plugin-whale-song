@@ -16,6 +16,7 @@ export interface ExternalEngineCapabilities {
   cover: boolean;
   training: boolean;
   harmony?: boolean;
+  harmonyRouting?: "lead-only-v1";
 }
 
 export interface ExternalEnginePublicState {
@@ -80,6 +81,7 @@ export interface ExternalEngineHealth {
     cover: boolean;
     training: boolean;
     harmony?: boolean;
+    harmonyRouting?: "lead-only-v1";
   };
   limits: ExternalEngineLimits;
 }

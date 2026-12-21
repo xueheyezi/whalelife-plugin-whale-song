@@ -8,6 +8,7 @@ import { createReadStream } from "node:fs";
 import {
   copyFile,
   mkdir,
+  mkdtemp,
   readdir,
   rename,
   rm,
@@ -18,6 +19,7 @@ import { ProcessRunner, type ProcessRunResult } from "./runner.ts";
 import { renderStudioMix } from "./studio.ts";
 import { singingEffects } from "./effects.ts";
 import {
+  canonicalAudioDigestCommand,
   cleanVocalCommand,
   clipCommand,
   exportMp3Command,
@@ -40,7 +42,7 @@ import {
   type CoverStage,
 } from "./types.ts";
 
-export const COVER_PIPELINE_VERSION = "1.2.0";
+export const COVER_PIPELINE_VERSION = "1.3.0";
 
 const STAGE_TIMEOUTS: Record<CoverStage, number> = {
   probe: 30_000,
@@ -182,27 +184,54 @@ export class CoverPipeline {
       "separate",
       msstSeparateCommand(input.toolchain.msst, separationInputDir, separationOutputDir),
     );
-    const separatedVocals = await locate("separate", separationOutputDir, ["vocals.wav"]);
-    const separatedInstrumental = await locate("separate", separationOutputDir, ["instrumental.wav"]);
+    const sourceStem = basename(sourceCopy).replace(/\.[^./]+$/,"");
+    const separatedVocals = await locate("separate", separationOutputDir, ["vocals.wav",sourceStem+"_vocals.wav"]);
+    const separatedInstrumental = await locate("separate", separationOutputDir, ["instrumental.wav",sourceStem+"_instrumental.wav"]);
 
-    emit("harmony", 34, input.mix.preserveHarmony ? "正在拆分主唱与原唱和声" : "保留原唱和人声混合");
+    emit("harmony", 34, input.mix.preserveHarmony ? "正在拆分主唱与原唱和声" :
+      input.voice.kind === "rvc" ? "按设置转换整条人声（含主唱与和声）" : "不换声，使用原曲人声");
     let leadForConversion = separatedVocals;
     let harmony: string | undefined;
     if (input.mix.preserveHarmony) {
-      const harmonyInputDir = join(stageRoot, "harmony-input");
-      const harmonyOutputDir = join(stageRoot, "harmony-output");
-      await mkdir(harmonyInputDir, { recursive: true });
-      await mkdir(harmonyOutputDir, { recursive: true });
-      await copyFile(separatedVocals, join(harmonyInputDir, "vocals.wav"));
+      const fresh = await mkdtemp(join(stageRoot, "verified-harmony-"));
+      const harmonyInputDir = join(fresh, "input");
+      const harmonyOutputDir = join(fresh, "output");
+      const inputStem = "original-voices";
+      await mkdir(harmonyInputDir);
+      await mkdir(harmonyOutputDir);
+      // Do not give the mixed input a filename accepted for the lead output.
+      await copyFile(separatedVocals, join(harmonyInputDir, inputStem+".wav"));
       await runCommand(
         "harmony",
         karaokeSeparateCommand(input.toolchain.karaoke!, harmonyInputDir, harmonyOutputDir),
       );
-      leadForConversion = await locate("harmony", harmonyOutputDir, ["Vocals.wav", "vocals.wav", "lead.wav"]);
-      harmony = await locate("harmony", harmonyOutputDir, ["harmony.wav", "instrumental.wav"]);
+      const stemNames = (names: string[]) => names.flatMap(name=>[name+".wav",inputStem+"_"+name+".wav"]);
+      leadForConversion = await findFileByName(harmonyOutputDir,
+        stemNames(["vocals","lead","lead_vocals","lead vocals"]), "harmony", true);
+      harmony = await findFileByName(harmonyOutputDir,
+        stemNames(["harmony","backing","backing_vocals","backing vocals","instrumental"]), "harmony", true);
+      const duration = async (path: string) => {
+        const out = await runCommand("harmony",ffprobeDurationCommand(input.toolchain,path));
+        return parseDuration(out.stdout) ?? parseDuration(out.stderr);
+      };
+      const digest = async (path: string) => {
+        const out = await runCommand("harmony",canonicalAudioDigestCommand(input.toolchain,path));
+        return /^SHA256=([a-f0-9]{64})$/i.exec(out.stdout.trim())?.[1].toLowerCase();
+      };
+      const mixedSec=await duration(separatedVocals), leadSec=await duration(leadForConversion), harmonySec=await duration(harmony);
+      if (mixedSec === null || leadSec === null || harmonySec === null ||
+          Math.abs(mixedSec-leadSec) > .25 || Math.abs(mixedSec-harmonySec) > .25) {
+        throw unreliableHarmony("分轨时长与原人声不对齐");
+      }
+      const original=await digest(separatedVocals), lead=await digest(leadForConversion), backing=await digest(harmony);
+      if (!original || !lead || !backing || new Set([original,lead,backing]).size !== 3) {
+        throw unreliableHarmony("主唱、和声与混合人声未能识别为不同的音频");
+      }
     }
 
-    emit("convert", 51, input.voice.kind === "rvc" ? "正在把主唱换成所选音色" : "正在使用默认原声处理");
+    emit("convert", 51, input.voice.kind === "rvc"
+      ? (input.mix.preserveHarmony ? "正在把分轨主唱换成所选音色" : "正在把整条人声换成所选音色")
+      : "正在使用默认原声处理");
     let converted = leadForConversion;
     if (input.voice.kind === "rvc") {
       const rvcOutput = join(stageRoot, "lead_rvc.wav");
@@ -400,7 +429,12 @@ export function parseDuration(text: string): number | null {
   return Number.isFinite(value) && value > 0 ? value : null;
 }
 
-async function findFileByName(root: string, names: readonly string[], stage: CoverStage): Promise<string> {
+function unreliableHarmony(reason: string) {
+  return new AudioPipelineError("HARMONY_UNRELIABLE",
+    `无法确认可靠的主唱与和声分轨（${reason}），未送入换声。请更换兼容的双轨分离模型，或明确选择转换整条人声。`, {stage:"harmony"});
+}
+
+async function findFileByName(root: string, names: readonly string[], stage: CoverStage, unique = false): Promise<string> {
   const wanted = new Set(names.map((name) => name.toLowerCase()));
   const found: string[] = [];
   const walk = async (directory: string, depth: number): Promise<void> => {
@@ -422,6 +456,7 @@ async function findFileByName(root: string, names: readonly string[], stage: Cov
   };
   await walk(root, 0);
   found.sort((a, b) => a.localeCompare(b));
+  if (unique && found.length !== 1) throw unreliableHarmony(found.length ? "同一输出角色有多份文件" : "缺少模型直接输出的主唱或和声轨");
   if (!found.length) {
     throw new AudioPipelineError(
       "MISSING_OUTPUT",

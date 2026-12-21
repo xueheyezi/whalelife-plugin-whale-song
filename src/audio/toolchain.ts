@@ -103,7 +103,22 @@ export function karaokeSeparateCommand(
   inputDir: string,
   outputDir: string,
 ): CommandSpec {
-  return msstSeparateCommand(profile, inputDir, outputDir);
+  const base = msst(profile);
+  return {
+    ...base,
+    // This stage takes the isolated vocal mix and requires two actual model outputs.
+    // MSST's optional residual adds an "instrumental" stem; it can shadow an existing
+    // "Instrumental" stem on case-insensitive filesystems.
+    args: [...base.args,"--input_folder",inputDir,"--store_dir",outputDir,"--disable_detailed_pbar"],
+  };
+}
+
+export function canonicalAudioDigestCommand(toolchain: RuntimeToolchain, path: string): CommandSpec {
+  return {
+    executable: toolchain.ffmpeg,
+    args: ["-v","error","-nostdin","-i",path,"-map","0:a:0","-vn","-ar","44100","-ac","2",
+      "-c:a","pcm_s16le","-f","hash","-hash","sha256","-"],
+  };
 }
 
 export function rvcConvertCommand(

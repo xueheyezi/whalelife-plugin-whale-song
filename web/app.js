@@ -283,6 +283,7 @@
         cover: Boolean(capabilities.cover),
         training: capabilitiesTraining,
         harmony: Boolean(capabilities.harmony),
+        harmonyRouting: capabilities.harmonyRouting === "lead-only-v1" ? "lead-only-v1" : "",
         singingEffects: capabilities.singingEffects === true,
       },
     };
@@ -1430,7 +1431,7 @@
           <span class="external-engine-chip ${backend.external ? "ready" : "local"}" data-external-engine-effective-backend="${esc(backend.effectiveBackend)}">${icon(backend.external ? "link" : "cpu")}当前翻唱后端：${backend.label}</span>
           <span class="external-engine-chip ${coverReady ? "ready" : ""}" data-external-engine-capability="cover">${icon(coverReady ? "check" : "info")}${coverReady ? "外部翻唱可用" : active ? (backend.external ? "外部翻唱不可用" : "外部翻唱未就绪") : "外部翻唱未启用"}</span>
           <span class="external-engine-chip ${trainingReady ? "ready" : "local"}" data-external-engine-capability="training">${icon(trainingReady ? "check" : "cpu")}${trainingReady ? "外部声音训练可用" : engine.trainingBackend === "external" ? "外部声音训练未就绪" : "声音训练本机执行"}</span>
-          ${engine.capabilities.harmony ? `<span class="external-engine-chip ready">${icon("audio-lines")}支持和声处理</span>` : ""}
+          ${engine.capabilities.harmonyRouting === "lead-only-v1" ? `<span class="external-engine-chip ready">${icon("audio-lines")}服务声明支持只换分轨主唱</span>` : ""}
           <span class="external-engine-chip">${icon("link")}${esc(externalEngineModeLabel(engine.mode))}</span>
         </div>
         <div class="external-engine-meta-line">
@@ -1984,7 +1985,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     return !backend.external || backend.engine.capabilities.singingEffects;
   }
   function canSeparate(backend) {
-    return backend.external ? backend.engine.capabilities.harmony
+    return backend.external ? (backend.engine.capabilities.harmony && backend.engine.capabilities.harmonyRouting === "lead-only-v1")
       : Boolean(viewState.runtimeConfigured.karaokeModelPath && viewState.runtimeConfigured.karaokeScriptPath);
   }
   function renderEffects(backend) {
@@ -2286,7 +2287,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
               <div class="mix-section-a fx-panel">
                 <div class="option-heading"><h3>演唱效果</h3><span data-fx-name></span></div>
                 <div class="switch-list-a">
-                  <label class="switch-row compact"><span class="switch-copy"><strong>保留原曲和声</strong><span>${canSeparate(backend) ? "开启时只换主唱，关闭时一起转换和声。" : backend.external ? "外部引擎未提供和声分离。" : "未配置和声分离模型，将一起转换和声。"}</span></span><input class="switch" type="checkbox" name="keepHarmony"></label>
+                  <label class="switch-row compact"><span class="switch-copy"><strong>保留原曲和声</strong><span>${canSeparate(backend) ? "只把模型分出的主唱送去换声，原和声单独混回。分离干净程度取决于音频和模型；关闭时会转换整条人声。" : backend.external ? "外部引擎未明确支持只换分轨主唱；需另行确认是否转换整条人声。" : "未设置主唱/和声分离模型；需另行确认是否转换整条人声。"}</span></span><input class="switch" type="checkbox" name="keepHarmony"></label>
                   <label class="switch-row compact"><span class="switch-copy"><strong>人声优化</strong><span>${fxAvailable(backend) ? "均衡、轻度降噪和动态去齿音" : "使用外部引擎提供的人声处理"}</span></span><input class="switch" type="checkbox" name="eqDeblur"></label>
                   <label class="switch-row compact"><span class="switch-copy"><strong>自动响度匹配</strong><span>让新主唱接近原唱的整体响度</span></span><input class="switch" type="checkbox" name="loudnessMatch"></label>
                   <label class="switch-row compact"><span class="switch-copy"><strong>混入伴奏</strong><span>关闭后只导出人声</span></span><input class="switch" type="checkbox" name="instrumental"></label>
@@ -2974,6 +2975,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         engine.capabilities.cover,
         engine.capabilities.training,
         engine.capabilities.harmony,
+        engine.capabilities.harmonyRouting,
       ],
     });
   }
@@ -3598,6 +3600,13 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     if (!songId || !voiceId || !Object.values(outputs).some(Boolean)) {
       toast("请选择原曲、音色，并至少勾选一种成品。", "error");
       return;
+    }
+    if (!canSeparate(backend)) {
+      const combined = await chooseConfirm("不能只换主唱",
+        "当前引擎没有可用的主唱／和声分离。继续会把主唱和和声一起用所选音色转换。想保留原和声，请先配置适用的分离模型。",
+        "转换整条人声");
+      if (!combined) return;
+      processing.keepHarmony = false;
     }
     await withBusy("cover-start", async () => {
       await runAction("start-cover", {

@@ -210,6 +210,8 @@ export function parseExternalHealth(raw: unknown): ExternalEngineHealth {
       ...(typeof capabilities.harmony === "boolean"
         ? { harmony: capabilities.harmony }
         : {}),
+      ...(capabilities.harmony === true && capabilities.harmonyRouting === "lead-only-v1"
+        ? { harmonyRouting: "lead-only-v1" as const } : {}),
     },
     limits: {
       maxUploadBytes,

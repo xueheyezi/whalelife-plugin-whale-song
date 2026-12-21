@@ -681,9 +681,15 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
       if (!inspected.health.capabilities.cover) {
         throw new ExternalEngineError("unsupported");
       }
-      if (wantsHarmony && inspected.health.capabilities.harmony !== true) {
-        if (input.request.keepHarmony === true && !input.request.autoHarmony) throw new ExternalEngineError("unsupported");
-        wantsHarmony = false;
+      const leadOnlySupported = inspected.health.capabilities.harmony === true &&
+        inspected.health.capabilities.harmonyRouting === "lead-only-v1";
+      if (wantsHarmony && !leadOnlySupported) {
+        // An advertised mix or generic harmony flag is not a promise that
+        // only a separated lead stem reaches the selected voice.
+        if (input.voice.kind === "rvc" || (input.request.keepHarmony === true && !input.request.autoHarmony)) {
+          throw new ExternalEngineError("harmony_unverified");
+        }
+        wantsHarmony = false; // Original voice passthrough makes no voice conversion.
       }
       if (inspected.health.capabilities.singingEffects === true) {
         submittedEffects = singingEffects(input.request.effects ?? input.settings.effects);
@@ -1235,6 +1241,7 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
           ...(health.capabilities.harmony !== undefined
             ? { harmony: health.capabilities.harmony }
             : {}),
+          ...(health.capabilities.harmonyRouting === "lead-only-v1" ? {harmonyRouting:"lead-only-v1" as const} : {}),
         },
       };
       if (revision === this.#configRevision) {
