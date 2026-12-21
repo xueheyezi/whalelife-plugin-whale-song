@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
+import { singingEffects } from "../audio/effects.ts";
 import {
   TRAINING_SELECTION_MAX,
   TRAINING_SELECTION_MIN,
@@ -403,6 +404,8 @@ export class WhaleSongActions implements WebActions {
       "defaultOutputKind",
       "defaultClipSeconds",
       "voiceClipSeconds",
+      "effects",
+      "instrumental",
       "keepHarmony",
       "eqAndDeartifact",
       "loudnessTarget",
@@ -526,7 +529,8 @@ export class WhaleSongActions implements WebActions {
     const voiceMode = voiceOptions.mode ?? "clip";
     if (voiceMode !== "clip" && voiceMode !== "full") throw new Error("语音条范围无效。");
     const voiceSeconds = Math.round(finite(voiceOptions.seconds, "语音条长度", 5, 600, 30));
-    const pitch = Math.round(finite(processing.pitch, "升降调", -12, 12, 0));
+    const pitch = Math.round(finite(processing.pitch, "升降调", -12, 12, state.settings.defaultKeySemitones));
+    const effects = singingEffects(processing.effects, state.settings.effects);
     const keepHarmony = bool(processing.keepHarmony, "保留和声", state.settings.keepHarmony);
     const eqAndDeartifact = bool(
       processing.eqDeblur,
@@ -538,13 +542,15 @@ export class WhaleSongActions implements WebActions {
       "响度平衡",
       state.settings.loudnessTarget,
     );
-    const instrumental = bool(processing.instrumental, "混入伴奏", true);
+    const instrumental = bool(processing.instrumental, "混入伴奏", state.settings.instrumental);
 
     const base = {
       songId,
       voiceId,
       voiceMode: "rvc" as const,
       keySemitones: pitch,
+      effects,
+      autoHarmony: processing.keepHarmony === undefined,
       keepHarmony,
       eqAndDeartifact,
       loudnessTarget,

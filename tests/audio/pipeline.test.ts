@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { NATURAL_EFFECTS, singingEffects } from "../../src/audio/effects.ts";
 import {
   computeRecipeHash,
   CoverPipeline,
@@ -106,7 +107,7 @@ function fakeRunner(options: { failSeparate?: boolean; writeTail?: string } = {}
         await mkdir(dirname(output), { recursive: true });
         await writeFile(output, options.writeTail ?? `fake-audio:${args.join("|")}`);
       }
-      return commandResult(request);
+      return commandResult(request, output?.endsWith("mix-float.wav") ? { stderr: "Peak level dB: -0.446" } : {});
     },
   };
 }
@@ -295,6 +296,30 @@ test("CoverPipeline runs RVC with harmony, aligns lead loudness, and mixes three
   assert.ok(mix);
   assert.equal(mix.args?.filter((arg) => arg === "-i").length, 3);
   assert.ok(mix.args?.some((arg) => typeof arg === "string" && arg.includes("amix=inputs=3")));
+});
+
+test("natural mix uses a stereo bus, freezes effects in the cache and skips disabled DSP", async (t) => {
+  const { root, input, pipeline, runner } = await fixture(t);
+  const modelPath = join(root, "voice.pth");
+  await writeFile(modelPath, "model");
+  const digest = createHash("sha256").update("model").digest("hex");
+  input.voice = { kind:"rvc", id:"studio", name:"test", modelPath, modelSha256:digest, fingerprint:digest };
+  input.voiceOptions = { pitchSemitones:0, speakerId:0, indexRate:0, rmsMixRate:.75, protect:.33, f0Method:"rmvpe", preset:"natural" };
+  input.mix.effects = { ...NATURAL_EFFECTS };
+  const key = computeRecipeHash(input);
+  const first = await pipeline.run(input, { signal: new AbortController().signal });
+  assert.equal(first.recipeHash, key);
+  assert.ok(runner.calls.some(c => c.args?.includes("room") && c.args.at(-1) === "-32"));
+  assert.ok(runner.calls.some(c => c.args?.includes("deess") && c.args.at(-1) === "3.2"));
+  assert.ok(runner.calls.some(c => c.args?.some(a => a.includes("channel_layouts=stereo") && a.includes("alimiter"))));
+  const rvc = runner.calls.find(c => c.args?.includes("--model"))!;
+  assert.ok(rvc.args?.includes("rmvpe") && !rvc.args.includes("--index"));
+  runner.calls.length = 0;
+  input.artifactId = "cover-22345678";
+  input.mix.effects = singingEffects({ roomDb:-60, deEssDb:0 });
+  assert.notEqual(key, computeRecipeHash(input));
+  await pipeline.run(input, { signal: new AbortController().signal });
+  assert.equal(runner.calls.some(c => c.args?.includes("room") || c.args?.includes("deess")), false);
 });
 
 test("CoverPipeline refuses to overwrite an existing artifact", async (t) => {

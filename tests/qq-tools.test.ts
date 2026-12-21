@@ -156,6 +156,7 @@ test("QQ tool maps a named request or random request into a persistent cover tas
       personaId: "persona-1",
     });
 
+    await repo.update(s => { s.settings.effects.soloGain = .84; });
     const random = await callTool(
       tools,
       "whale_song_sing",
@@ -168,6 +169,9 @@ test("QQ tool maps a named request or random request into a persistent cover tas
     assert.ok(job);
     assert.equal(job.request.songQuery, undefined);
     assert.equal(job.request.random, true);
+    assert.equal(job.request.effects?.soloGain, .84);
+    assert.equal(job.request.effects?.rmsMixRate, .75);
+    assert.equal(job.request.effects?.indexRate, 0);
     assert.equal(job.request.outputKind, "clip");
 
     const builtin = await callTool(

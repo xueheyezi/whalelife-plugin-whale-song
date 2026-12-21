@@ -89,6 +89,11 @@
   按 `false` 处理；两者至少有一个为 `true`，否则服务不视为能力有效的引擎。
   `capabilities.harmony` 可选，必须是布尔值，用户要求保留和声时服务必须明确
   声明 `true`。
+- 可选布尔能力 `capabilities.singingEffects` 只有在引擎支持全部高级参数时才声明为
+  `true`。此时请求增加 `processing.effects`，字段和边界见 `src/audio/effects.ts`。
+  四个音量按线性倍数传送（1 表示 100%），`soloGain` 用于未分离和声的主唱，
+  `roomDb=-60` 关闭混响，`deEssDb=0` 关闭去齿音，`gateThreshold=0` 关闭噪声门。
+  `eqAndDeartifact=false` 绕过均衡、噪声门和去齿音。未声明此能力时使用原有请求结构。
 - `limits.maxUploadBytes` 是必填正整数，表示单次 multipart 请求总字节上限。
   `limits.maxDurationSec` 可选，是正整数或正有限小数，用于插件在已知原曲时长
   时提前拒绝超长任务。

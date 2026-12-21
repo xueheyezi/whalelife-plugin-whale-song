@@ -2,9 +2,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
+import { singingEffects } from "../audio/effects.ts";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { access, lstat, mkdir, rm, stat } from "node:fs/promises";
+import { access, copyFile, lstat, mkdir, rm, rmdir, stat, unlink } from "node:fs/promises";
 import { constants } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
@@ -50,6 +51,7 @@ import {
 } from "../jobs/queue.ts";
 import {
   SongSource,
+  previewWarning,
   SourceError,
   type AcquireResult,
   type SongAsset,
@@ -146,6 +148,12 @@ export class CoverCoordinator implements CoverWorker {
       options.source ??
       new SongSource({
         maxLocalBytes: DEFAULT_SETTINGS.maxUploadBytes,
+        probeDuration: async (path, { signal }) => {
+          const { settings } = await this.#repo.read();
+          if (!settings.runtime.ffprobePath) return undefined;
+          const tools = await this.#resolveProbeOnly(settings);
+          return this.#probeDuration(tools, path, signal ?? AbortSignal.timeout(30_000));
+        },
       });
   }
 
@@ -194,6 +202,13 @@ export class CoverCoordinator implements CoverWorker {
         );
       }
       const asset = acquired.asset;
+      const known = state.songs.find(song => song.id === asset.id);
+      if (known && acquired.matched === "local" && !job.request.uploadIds?.length) {
+        asset.title = known.title;
+        asset.artist = known.artist;
+        if (known.source === "jbsou") asset.legacyWebImport = true;
+        if (known.durationSec) asset.durationSec ??= known.durationSec;
+      }
       await this.#recordSong(
         asset,
         job.request.uploadIds?.length ? "upload" : undefined,
@@ -208,6 +223,7 @@ export class CoverCoordinator implements CoverWorker {
       }
 
       if (execution.backend === "external") {
+        if (!execution.externalJobId) this.#checkFull(job.request, asset, asset.durationSec);
         // A job with a remote ID can only poll/download. Its former mount or
         // local model may no longer exist, especially after a plugin upgrade.
         const voice: ExternalCoverExecutionInput["voice"] = execution.externalJobId
@@ -226,16 +242,25 @@ export class CoverCoordinator implements CoverWorker {
       }
 
       const voice = await this.#voiceChoice(state, job, progress.signal);
+      const effects = singingEffects(job.request.effects ?? settings.effects);
+      const keepHarmony = (job.request.keepHarmony ?? settings.keepHarmony) &&
+        (Boolean(settings.runtime.karaokeModelPath) ||
+          (job.request.keepHarmony === true && !job.request.autoHarmony));
       const tools = await this.#resolveTools(
         settings,
         state,
-        job.request.keepHarmony ?? settings.keepHarmony,
+        keepHarmony,
       );
       await progress.stage("probe", "正在读取原曲时长", 7);
       const duration = await this.#probeDuration(tools.toolchain, asset.hostPath, progress.signal);
       if (!duration || duration <= 0) {
         throw new JobError("probe", "无法读取这首歌曲的有效时长。");
       }
+      if (asset.durationSec !== duration) {
+        asset.durationSec = duration;
+        await this.#recordSong(asset);
+      }
+      this.#checkFull(job.request, asset, duration);
       const selection = this.#selectRange(job.request, duration);
       const plannedDuration =
         selection.kind === "clip" ? selection.durationSec : duration;
@@ -277,28 +302,22 @@ export class CoverCoordinator implements CoverWorker {
         voiceOptions: {
           pitchSemitones: job.request.keySemitones ?? settings.defaultKeySemitones,
           speakerId: selectedVoiceRecord?.speakerId ?? 0,
-          indexRate:
-            voice.kind === "rvc" &&
-            selectedVoiceRecord?.origin !== "trained"
-              ? 0.75
-              : 0.33,
-          protect: 0.33,
-          rmsMixRate:
-            voice.kind === "rvc" &&
-            selectedVoiceRecord?.origin !== "trained"
-              ? 0.25
-              : 1,
-          preset: job.request.eqAndDeartifact === false ? "none" : "clean",
+          indexRate: voice.kind === "rvc" && voice.indexPath ? effects.indexRate : 0,
+          protect: effects.protect,
+          rmsMixRate: effects.rmsMixRate,
+          f0Method: effects.f0Method,
+          preset: (job.request.eqAndDeartifact ?? settings.eqAndDeartifact) ? "natural" : "none",
         },
         mix: {
-          leadGain: 1,
-          instrumentalGain: job.request.instrumental === false ? 0 : 1,
-          harmonyGain: 0.95,
-          preserveHarmony: job.request.keepHarmony ?? settings.keepHarmony,
+          effects,
+          leadGain: keepHarmony ? effects.leadGain : effects.soloGain,
+          instrumentalGain: (job.request.instrumental ?? settings.instrumental) ? effects.instrumentalGain : 0,
+          harmonyGain: effects.harmonyGain,
+          preserveHarmony: keepHarmony,
           alignLeadToOriginal: job.request.loudnessTarget ?? settings.loudnessTarget,
-          limiterLimit: 0.95,
+          limiterLimit: effects.limiterLimit,
           sampleRate: mixEncoding.sampleRate,
-          channels: mixEncoding.channels === 1 ? 1 : 2,
+          channels: mixEncoding.channels === 1 || !effects.stereo ? 1 : 2,
         },
         toolchain: tools.toolchain,
         exportMp3: true,
@@ -308,12 +327,32 @@ export class CoverCoordinator implements CoverWorker {
       let output: CoverOutput;
       if (cached) {
         await progress.stage("cached", "已复用相同原曲与音色的成品", 96);
+        const directory = join(exportsDir, job.id);
+        assertChild(exportsDir, directory);
+        if (dirname(directory) !== resolve(exportsDir)) throw new JobError("storage", "成品目录无效。");
+        const wavPath = join(directory, "final.wav");
+        const mp3Path = cached.mp3Path ? join(directory, "final.mp3") : null;
+        const created: string[] = [];
+        await mkdir(directory);
+        try {
+          const copy = async (from: string, to: string, hash: string | undefined) => {
+            await copyFile(from, to, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+            created.push(to);
+            if (await this.#sha256(to) !== hash) throw new JobError("storage", "复用的成品内容发生变化，请重试。");
+          };
+          await copy(cached.filePath, wavPath, cached.sha256);
+          if (cached.mp3Path && mp3Path) await copy(cached.mp3Path, mp3Path, cached.mp3Sha256);
+        } catch (error) {
+          for (const file of created) await unlink(file).catch(() => {});
+          await rmdir(directory).catch(() => {});
+          throw error;
+        }
         output = {
           id: job.id,
           recipeHash,
           recipe: structuredClone(cached.recipe as unknown as CoverOutput["recipe"]),
-          wavPath: cached.filePath,
-          mp3Path: cached.mp3Path ?? null,
+          wavPath,
+          mp3Path,
           wavBytes: cached.sizeBytes,
           mp3Bytes: cached.mp3SizeBytes ?? null,
           wavSha256: cached.sha256,
@@ -364,6 +403,13 @@ export class CoverCoordinator implements CoverWorker {
     } finally {
       await this.#cleanupWork(workDir);
     }
+  }
+
+  #checkFull(request: CoverRequest, asset: SongAsset, seconds?: number) {
+    // A known legacy web import may be a brief sample; a new local clip of the same length is valid.
+    if (request.outputKind !== "full" || !asset.legacyWebImport) return;
+    const warning = previewWarning(seconds);
+    if (warning) throw new JobError("preview_only", warning);
   }
 
   async #ensureWorkRoot(): Promise<void> {
@@ -490,6 +536,7 @@ export class CoverCoordinator implements CoverWorker {
     }
 
     const externalProgress: ExternalCoverProgress = {
+      validateDuration: seconds => this.#checkFull(request, asset, seconds),
       signal: progress.signal,
       stage: (name, label, value, status) =>
         progress.stage(name, label, value, status),
@@ -518,6 +565,7 @@ export class CoverCoordinator implements CoverWorker {
       },
       externalProgress,
     );
+    this.#checkFull(request, asset, output.audio.durationSec);
     const fallbackDuration =
       plannedDuration ?? output.audio.durationSec;
     return {
@@ -773,6 +821,7 @@ export class CoverCoordinator implements CoverWorker {
       title: song.title,
       artist: song.artist,
       source: "local",
+      ...(song.source === "jbsou" ? { legacyWebImport: true } : {}),
       filename: song.localPath.split(/[\\/]/).at(-1) ?? song.id,
       hostPath: song.localPath,
       extension: extensionFor(song.localPath),
@@ -789,7 +838,11 @@ export class CoverCoordinator implements CoverWorker {
     sourceOverride?: SongRecord["source"],
   ): Promise<void> {
     await this.#repo.update((state) => {
-      if (state.songs.some((song) => song.id === asset.id)) return;
+      const known = state.songs.find(song => song.id === asset.id);
+      if (known) {
+        if (asset.durationSec) known.durationSec = asset.durationSec;
+        return;
+      }
       const record: SongRecord = {
         id: asset.id,
         title: asset.title,
@@ -1015,7 +1068,7 @@ export class CoverCoordinator implements CoverWorker {
     };
     let karaoke: RuntimeToolchain["karaoke"];
     let karaokeModelSha256: string | undefined;
-    if (runtime.karaokeScriptPath || runtime.karaokeModelPath) {
+    if (wantsHarmony && (runtime.karaokeScriptPath || runtime.karaokeModelPath)) {
       const karaokePython = await requireFile(
         runtime.msstPythonPath,
         "和声分离 Python",

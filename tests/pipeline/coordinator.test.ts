@@ -213,6 +213,7 @@ test("a named QQ or web request reuses the selected songs directory and finds a 
   const result = await coordinator.run(job, progress());
   assert.equal(calls.find.length, 1);
   assert.equal(calls.find[0]?.query, "夜航");
+  assert.equal(Object.hasOwn(calls.find[0] ?? {}, "siteUrl"), false, "QQ must not configure a website");
   assert.equal(calls.find[0]?.localDirectory, songs);
   assert.equal(calls.random.length, 0);
   assert.equal(calls.pipeline.length, 1);
@@ -331,11 +332,29 @@ test("cache reuse verifies and reconstructs old MP3 metadata without rerunning t
   const second = await f.coordinator.run(makeJob("job-cache-second"), progress());
   assert.equal(pipelineRuns, 1);
   assert.equal(second.track.recipe.cacheReused, true);
-  assert.equal(second.track.mp3Path, mp3Path);
+  assert.equal(second.track.mp3Path, join(f.exports, "job-cache-second", "final.mp3"));
+  assert.equal(second.track.filePath, join(f.exports, "job-cache-second", "final.wav"));
   assert.equal(second.track.mp3SizeBytes, mp3Bytes.length);
   assert.equal(second.track.mp3Sha256, mp3Sha);
   assert.equal(second.track.delivery.format, "file");
   assert.equal(second.track.delivery.fileSha256, mp3Sha);
+});
+
+test("a QQ full song must not turn a 30 second legacy web import into a complete MP3", async (t) => {
+  const f = await fixture(t);
+  const song = { id: f.asset.id, source: "jbsou" as const, title: "夜航", artist: "歌手",
+    localPath: f.asset.hostPath, sizeBytes: f.asset.bytes, sha256: f.asset.sha256, durationSec: null, createdAt: f.asset.acquiredAt };
+  await f.repo.update(state => { state.songs.push(song); });
+  const run = f.runner.run.bind(f.runner);
+  f.runner.run = async spec => ({ ...await run(spec), stdout: "30.000000\n" });
+  await assert.rejects(f.coordinator.run({
+    id: "short-source", createdAt: song.createdAt, updatedAt: song.createdAt, status: "resolving",
+    progress: 1, stage: { name: "resolving", label: "finding", progress: 1 },
+    voiceId: "source-passthrough", cancelRequested: false,
+    request: request({ outputKind: "full", songId: song.id, deliverToQQ: true, deliveryFormat: "file" }),
+  }, progress()), /30 秒/);
+  assert.equal(f.calls.pipeline.length, 0);
+  assert.equal((await f.repo.read()).songs[0]?.durationSec, 30);
 });
 
 test("the built-in DFY RVC voice verifies managed assets and uses the recommended index rate", async (t) => {
@@ -404,13 +423,13 @@ test("the built-in DFY RVC voice verifies managed assets and uses the recommende
   assert.equal(input.voice.indexPath, paths.indexPath);
   assert.equal(input.voice.modelSha256, modelSha256);
   assert.equal(input.voice.indexSha256, indexSha256);
-  assert.equal(input.voiceOptions.indexRate, 0.75);
+  assert.equal(input.voiceOptions.indexRate, 0);
   assert.equal(input.voiceOptions.speakerId, 0);
   assert.equal(input.voiceOptions.protect, 0.33);
-  assert.equal(input.voiceOptions.rmsMixRate, 0.25);
+  assert.equal(input.voiceOptions.rmsMixRate, 0.75);
 });
 
-test("imported RVC voices use the general 0.75 index rate while remaining hash-verified", async (t) => {
+test("imported RVC voices default to the natural mix without an index while remaining hash-verified", async (t) => {
   const f = await fixture(t);
   const voiceId = "imported-voice-1";
   const voiceDir = join(f.voices, voiceId);
@@ -473,9 +492,9 @@ test("imported RVC voices use the general 0.75 index rate while remaining hash-v
   assert.equal(input.voice.kind, "rvc");
   assert.equal(input.voice.id, voiceId);
   assert.equal(input.voice.modelPath, modelPath);
-  assert.equal(input.voiceOptions.indexRate, 0.75);
+  assert.equal(input.voiceOptions.indexRate, 0);
   assert.equal(input.voiceOptions.speakerId, 0);
-  assert.equal(input.voiceOptions.rmsMixRate, 0.25);
+  assert.equal(input.voiceOptions.rmsMixRate, 0.75);
 });
 
 test("a free-choice QQ request scans the local library first and forwards configured random terms", async (t) => {

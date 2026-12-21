@@ -12,6 +12,7 @@ export type ExternalEngineMode = "local-docker" | "remote-https";
 export type ExternalEngineStatus = "unconfigured" | "checking" | "ready" | "error";
 
 export interface ExternalEngineCapabilities {
+  singingEffects?: boolean;
   cover: boolean;
   training: boolean;
   harmony?: boolean;
@@ -75,6 +76,7 @@ export interface ExternalEngineHealth {
   status: "ok" | "ready";
   version: string;
   capabilities: {
+    singingEffects?: boolean;
     cover: boolean;
     training: boolean;
     harmony?: boolean;

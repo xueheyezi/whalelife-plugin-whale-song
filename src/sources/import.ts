@@ -28,7 +28,12 @@ const DEFAULT_MAX_LOCAL_BYTES = 256 * 1024 * 1024;
 export type DurationProbe = (
   hostPath: string,
   options: { signal?: AbortSignal },
-) => Promise<number | null>;
+) => Promise<number | null | undefined>;
+
+export function previewWarning(duration: number | undefined): string | undefined {
+  if (!duration || duration <= 0 || duration > 31) return;
+  return `原曲只有 ${Math.round(duration)} 秒，可能是试听片段，已停止整首翻唱。请导入有权使用的完整原曲，或改选片段。`;
+}
 
 export type SongSourceOptions = {
   probeDuration?: DurationProbe;
@@ -187,7 +192,8 @@ export class SongSource {
       throw new SourceError("storage", "无法复制选择的音频文件。", { cause: error });
     }
     const sha256 = hash.digest("hex");
-    const title = (options.title ?? local.name).trim() || local.name;
+    let title = (options.title ?? local.name).trim() || local.name;
+    while (title.length > 65 && title.endsWith("-" + sha256)) title = title.slice(0, -65);
     const stem = sanitizeFileStem(title, local.name);
     return await this.#publishTemp(
       temp,
@@ -209,6 +215,7 @@ export class SongSource {
     if (!this.#probeDuration) return true;
     try {
       const duration = await this.#probeDuration(song.hostPath, { signal });
+      if (duration === undefined) return true; // External-only installation without FFprobe.
       return typeof duration === "number" && Number.isFinite(duration) && duration > 0;
     } catch (error) {
       if (signal?.aborted) throw abortError(signal);

@@ -3,6 +3,7 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import type { ExternalEnginePublicState } from "../external/types.ts";
+import { NATURAL_EFFECTS, type SingingEffects } from "../audio/effects.ts";
 import { join, resolve } from "node:path";
 
 export const STATE_VERSION = 2;
@@ -85,6 +86,8 @@ export interface PluginSettings {
   defaultOutputKind: OutputKind;
   defaultClipSeconds: number;
   voiceClipSeconds: number;
+  effects: SingingEffects;
+  instrumental: boolean;
   keepHarmony: boolean;
   eqAndDeartifact: boolean;
   loudnessTarget: boolean;
@@ -255,6 +258,9 @@ export interface CoverRequest {
   voiceId: string;
   voiceMode?: "rvc" | "source-passthrough";
   keySemitones?: number;
+  effects?: SingingEffects;
+  /** Explicit harmony requests must never silently fall back when a separator is missing. */
+  autoHarmony?: boolean;
   keepHarmony?: boolean;
   eqAndDeartifact?: boolean;
   loudnessTarget?: boolean;
@@ -406,6 +412,9 @@ export interface RedactedState {
     defaultOutputKind: OutputKind;
     defaultClipSeconds: number;
     voiceClipSeconds: number;
+    effects: SingingEffects;
+    naturalEffects: SingingEffects;
+    instrumental: boolean;
     keepHarmony: boolean;
     eqAndDeartifact: boolean;
     loudnessTarget: boolean;
@@ -470,7 +479,9 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   defaultOutputKind: "voice",
   defaultClipSeconds: 30,
   voiceClipSeconds: 30,
-  keepHarmony: false,
+  effects: { ...NATURAL_EFFECTS },
+  instrumental: true,
+  keepHarmony: true,
   eqAndDeartifact: true,
   loudnessTarget: true,
   maxDownloadBytes: 120 * 1024 * 1024,

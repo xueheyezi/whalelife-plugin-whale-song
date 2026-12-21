@@ -319,6 +319,7 @@ export interface TrackServiceOptions {
 }
 
 export class TrackService {
+  #deletions = Promise.resolve();
   readonly #repo: StateRepository;
   readonly #isJobBusy: (jobId: string) => boolean;
 
@@ -327,7 +328,13 @@ export class TrackService {
     this.#isJobBusy = options.isJobBusy ?? (() => false);
   }
 
-  async remove(payload: Record<string, unknown>): Promise<{
+  remove(payload: Record<string, unknown>) {
+    const pending = this.#deletions.then(() => this.#remove(payload));
+    this.#deletions = pending.then(() => {}, () => {});
+    return pending;
+  }
+
+  async #remove(payload: Record<string, unknown>): Promise<{
     deleted: true;
     trackId: string;
     filesRemoved: boolean;
@@ -341,12 +348,21 @@ export class TrackService {
     const track = snapshot.tracks.find((entry) => entry.id === trackId);
     if (!track) throw new Error("找不到这首歌的成品。");
     assertDeletable(snapshot, track, this.#isJobBusy);
+    // Older cache hits point at the original job's directory. Only the
+    // original record can transfer file ownership to a verified alias.
+    const ownerId = track.recipe?.cacheReused === true && safePathText(track.filePath)
+      ? basename(dirname(resolve(track.filePath))) : track.id;
+    const artifact = { ...track, id: ownerId };
     const paths = validateArtifactRecord(
-      track,
+      artifact,
       snapshot.settings.directories.exports,
     );
-    const validated = await validateFiles(paths, track);
-    const directoryExists = validated.exists;
+    const validated = await validateFiles(paths, artifact);
+    const sharesFiles = (other: TrackRecord) => other.id !== trackId &&
+      (samePath(other.filePath, paths.wavPath) ||
+        Boolean(paths.mp3Path && other.mp3Path && samePath(other.mp3Path, paths.mp3Path)));
+    const ownsFiles = ownerId === trackId || track.recipe.sharedArtifactOwnerId === ownerId;
+    const directoryExists = validated.exists && ownsFiles && !snapshot.tracks.some(sharesFiles);
     // Windows redirected/virtualized directories can expose two absolute
     // spellings for the same directory. Rename both sides through the
     // canonical root validated above so the tombstone stays on one volume
@@ -370,6 +386,17 @@ export class TrackService {
           throw new Error("成品在删除前发生了变化，已取消删除。");
         }
         assertDeletable(state, current, this.#isJobBusy);
+        if (tombstone && state.tracks.some(sharesFiles)) {
+          throw new Error("其他成品正在复用这些文件，请刷新后重试。");
+        }
+        if (validated.exists && ownsFiles && !tombstone) {
+          for (const other of state.tracks.filter(sharesFiles)) {
+            if (other.recipe.cacheReused === true && other.sha256 === track.sha256 &&
+                other.mp3Sha256 === track.mp3Sha256 && samePath(other.filePath, paths.wavPath)) {
+              other.recipe.sharedArtifactOwnerId = ownerId;
+            }
+          }
+        }
         state.tracks = state.tracks.filter((entry) => entry.id !== trackId);
         for (const playlist of state.playlists) {
           const retained = playlist.trackIds.filter((id) => id !== trackId);

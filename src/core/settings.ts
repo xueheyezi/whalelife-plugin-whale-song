@@ -3,6 +3,7 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import { constants } from "node:fs";
+import { singingEffects, type SingingEffects } from "../audio/effects.ts";
 import { access, mkdir, stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import {
@@ -77,6 +78,8 @@ export function sanitizeVoiceName(value: unknown, existing: string[], ownId?: st
 }
 
 export interface SettingsPatch {
+  effects?: Partial<SingingEffects>;
+  instrumental?: boolean;
   directories?: Partial<DirectoryConfig>;
   runtime?: Partial<RuntimeSettings>;
   defaultVoiceId?: string;
@@ -96,6 +99,8 @@ export function applySettingsPatch(
 ): PluginSettings {
   const patch = object(rawPatch, "设置");
   const next = structuredClone(state.settings);
+  if (patch.effects !== undefined) next.effects = singingEffects(patch.effects, next.effects);
+  if (patch.instrumental !== undefined) next.instrumental = boolean(patch.instrumental, "混入伴奏");
 
   if (patch.directories !== undefined) {
     const directories = object(patch.directories, "目录设置");

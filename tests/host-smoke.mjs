@@ -336,6 +336,21 @@ async function runScenario(withQQ) {
       assert.equal(configured.state.config.directories.tools.configured, true);
       assert.equal(configured.state.paths.tools, toolsDir);
 
+      const effectsSaved = await fetch(`${baseUrl}/plugins/whale-song/api/action`, {
+        method: "POST", headers: { ...headers, "Content-Type": "application/json", Origin: baseUrl,
+          "x-whale-song-csrf": csrfToken },
+        body: JSON.stringify({ action: "save-config", patch: {
+          defaultKeySemitones: 3, effects: { stereo: false, leadGain: 0.84, roomDb: -28 },
+        } }),
+      });
+      assert.equal(effectsSaved.status, 200, await effectsSaved.text());
+      const effectsConfig = (await (await fetch(`${baseUrl}/plugins/whale-song/api/state`, { headers })).json()).state.config;
+      assert.equal(effectsConfig.defaultKeySemitones, 3);
+      assert.equal(effectsConfig.effects.stereo, false);
+      assert.equal(effectsConfig.effects.leadGain, 0.84);
+      assert.equal(effectsConfig.effects.roomDb, -28);
+      assert.equal(effectsConfig.naturalEffects.stereo, true);
+
       const uploaded = await fetch(
         `${baseUrl}/plugins/whale-song/api/upload?purpose=voice-model&batch=smoke-upload-batch&name=smoke.pth`,
         {

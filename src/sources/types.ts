@@ -19,6 +19,8 @@ export type SongAsset = {
   title: string;
   artist: string;
   source: "local";
+  /** The local file predates retirement of website downloads. */
+  legacyWebImport?: boolean;
   filename: string;
   hostPath: string;
   extension: AudioExtension;

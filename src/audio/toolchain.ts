@@ -172,7 +172,11 @@ export function rvcConvertCommand(
     "--rms-mix-rate",
     String(rmsMixRate),
   ];
-  if (options.indexPath) args.push("--index", commandPath(options.indexPath));
+  if (options.voice.f0Method) {
+    if (!["pm", "rmvpe"].includes(options.voice.f0Method)) throw new Error("音高算法无效。");
+    args.push("--f0-method", options.voice.f0Method);
+  }
+  if (indexRate > 0 && options.indexPath) args.push("--index", commandPath(options.indexPath));
   return { executable, args, cwd };
 }
 
@@ -281,7 +285,7 @@ export function mixCommand(
   }
   const channels = options.harmony ? 3 : 2;
   const filters = [
-    `[0:a]volume=${options.leadGain}[lead]`,
+    `[0:a]aresample=44100,aformat=channel_layouts=stereo,volume=${options.leadGain}[lead]`,
     `[1:a]volume=${options.instrumentalGain}[inst]`,
   ];
   if (options.harmony) filters.push(`[2:a]volume=${options.harmonyGain}[harmony]`);

@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
+import { singingEffects, type SingingEffects } from "../audio/effects.ts";
 import { createHash } from "node:crypto";
 import { basename, join, resolve } from "node:path";
 import { mkdir, rm, stat } from "node:fs/promises";
@@ -88,6 +89,7 @@ export interface ExternalCoverExecutionOutput {
 }
 
 export interface ExternalCoverProgress {
+  validateDuration?(seconds: number): void;
   readonly signal: AbortSignal;
   stage(
     name: string,
@@ -664,7 +666,8 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
       }
       throw error;
     }
-    const wantsHarmony =
+    let submittedEffects: SingingEffects | undefined;
+    let wantsHarmony =
       input.request.keepHarmony ?? input.settings.keepHarmony;
     if (externalJobId === undefined) {
       const inspected = await this.#inspectConfig(
@@ -679,7 +682,11 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
         throw new ExternalEngineError("unsupported");
       }
       if (wantsHarmony && inspected.health.capabilities.harmony !== true) {
-        throw new ExternalEngineError("unsupported");
+        if (input.request.keepHarmony === true && !input.request.autoHarmony) throw new ExternalEngineError("unsupported");
+        wantsHarmony = false;
+      }
+      if (inspected.health.capabilities.singingEffects === true) {
+        submittedEffects = singingEffects(input.request.effects ?? input.settings.effects);
       }
       const sourceInfo = await stat(input.sourcePath).catch(() => undefined);
       if (!sourceInfo?.isFile() || sourceInfo.size <= 0) {
@@ -696,7 +703,7 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
         throw new ExternalEngineError("upload_too_large");
       }
       externalJobId = await this.#submitAndWait(
-        input,
+        { ...input, request: { ...input.request, keepHarmony: wantsHarmony, effects: submittedEffects } },
         config,
         inspected.health,
         progress,
@@ -758,13 +765,15 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
         pitchSemitones:
           input.request.keySemitones ?? input.settings.defaultKeySemitones,
         speakerId: 0,
-        indexRate: 0.33,
-        protect: 0.33,
-        rmsMixRate: 0.25,
-        preset: input.request.eqAndDeartifact === false ? "none" : "clean",
+        ...(submittedEffects ? {
+          indexRate: submittedEffects.indexRate, protect: submittedEffects.protect,
+          rmsMixRate: submittedEffects.rmsMixRate, f0Method: submittedEffects.f0Method,
+        } : {}),
+        preset: input.request.eqAndDeartifact === false ? "none" : submittedEffects ? "natural" : "engine",
       },
       processing: {
         keepHarmony: wantsHarmony,
+        ...(submittedEffects ? { effects: submittedEffects } : {}),
         eqAndDeartifact:
           input.request.eqAndDeartifact ?? input.settings.eqAndDeartifact,
         loudnessTarget:
@@ -823,6 +832,8 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
           : {}),
       },
       processing: {
+        ...(health.capabilities.singingEffects === true && input.request.effects
+          ? { effects: input.request.effects } : {}),
         keySemitones:
           input.request.keySemitones ?? input.settings.defaultKeySemitones,
         keepHarmony:
@@ -1046,6 +1057,12 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
         maxBytes,
         expectedDurationSec,
       });
+      try {
+        progress.validateDuration?.(verifiedWav.wavInfo.durationSec);
+      } catch (error) {
+        await this.#setResumeState(input.jobId, undefined).catch(() => undefined);
+        throw error;
+      }
 
       let verifiedMp3: VerifiedExternalArtifact | undefined;
       const mp3Response = await this.#retryTransient(
@@ -1214,6 +1231,7 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
         capabilities: {
           cover: health.capabilities.cover,
           training: health.capabilities.training,
+          ...(health.capabilities.singingEffects === true ? { singingEffects: true } : {}),
           ...(health.capabilities.harmony !== undefined
             ? { harmony: health.capabilities.harmony }
             : {}),

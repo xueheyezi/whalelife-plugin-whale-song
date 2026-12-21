@@ -3,6 +3,7 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import { randomBytes } from "node:crypto";
+import { singingEffects } from "../audio/effects.ts";
 import { isAbsolute, join, resolve } from "node:path";
 import {
   BUILTIN_DFY_METADATA,
@@ -357,9 +358,13 @@ export function validateState(raw: unknown): StateRoot {
   }
 
   const state = raw as unknown as StateRoot;
+  // Initialize new effect fields without overwriting saved harmony and other preferences.
+  state.settings.effects = singingEffects(state.settings.effects);
+  state.settings.instrumental ??= true;
   state.version = STATE_VERSION;
   // Discard retired remote lookup settings while preserving existing files and library identities.
   Reflect.deleteProperty(state.settings, "siteUrl");
+  Reflect.deleteProperty(state.settings, "siteUrlConfigured");
   Reflect.deleteProperty(state.settings, "randomSearchTerms");
   state.voices = validateAndMigrateVoices(state.voices, state.updatedAt);
   const configuredDefaultReady = state.voices.some(
@@ -551,11 +556,14 @@ export class StateRepository {
           ? (raw as Record<string, unknown>)
           : undefined;
       const rawVersion = rawRecord?.version;
+      const migrateSettings = isObject(rawRecord?.settings) &&
+        (rawRecord.settings.effects === undefined || rawRecord.settings.instrumental === undefined ||
+          ["siteUrl", "siteUrlConfigured", "randomSearchTerms"].some((key) => Object.hasOwn(rawRecord.settings as object, key)));
       const empty =
         !raw || (rawRecord !== undefined && Object.keys(rawRecord).length === 0);
       const state = empty ? initialiseState() : validateState(raw);
       this.#cached = state;
-      if (empty || rawVersion !== STATE_VERSION) {
+      if (empty || rawVersion !== STATE_VERSION || migrateSettings) {
         await this.#access.save(this.#file, state);
       }
       this.#notify(state);

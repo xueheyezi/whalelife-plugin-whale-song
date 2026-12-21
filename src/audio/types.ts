@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
+import type { SingingEffects } from "./effects.ts";
 
 export type AudioErrorCode =
   | "INVALID_INPUT"
@@ -81,6 +82,7 @@ export type VoiceChoice =
     };
 
 export interface VoiceProcessingOptions {
+  f0Method?: SingingEffects["f0Method"];
   pitchSemitones: number;
   speakerId: number;
   indexRate: number;
@@ -90,6 +92,7 @@ export interface VoiceProcessingOptions {
 }
 
 export interface MixOptions {
+  effects?: SingingEffects;
   leadGain: number;
   instrumentalGain: number;
   harmonyGain: number;

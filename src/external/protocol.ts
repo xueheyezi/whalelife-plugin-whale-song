@@ -132,6 +132,9 @@ export function parseExternalHealth(raw: unknown): ExternalEngineHealth {
     throw new ExternalEngineError("protocol_invalid");
   }
   const training = capabilities.training ?? false;
+  if (capabilities.singingEffects !== undefined && typeof capabilities.singingEffects !== "boolean") {
+    throw new ExternalEngineError("protocol_invalid");
+  }
   if (
     capabilities.harmony !== undefined &&
     typeof capabilities.harmony !== "boolean"
@@ -202,6 +205,7 @@ export function parseExternalHealth(raw: unknown): ExternalEngineHealth {
     version,
     capabilities: {
       cover: capabilities.cover,
+      ...(capabilities.singingEffects === true ? { singingEffects: true } : {}),
       training,
       ...(typeof capabilities.harmony === "boolean"
         ? { harmony: capabilities.harmony }

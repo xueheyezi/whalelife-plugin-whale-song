@@ -596,6 +596,27 @@ try {
   })()`), true);
   assert.equal(await cdp.value(`!!document.querySelector('[data-source-tab="site"], [data-site-search-form]')`), false);
   await captureScreenshot(cdp, "create-desktop.png");
+  assert.equal(await cdp.value(`(() => {
+    const f = document.querySelector('[data-cover-form]');
+    const el = f.elements;
+    if (!el.keepHarmony.checked || !el.stereo.checked || el.rmsMixRate.value !== '0.75'
+      || el.leadGain.value !== '100' || el.instrumentalGain.value !== '100') return [...el].map(e => [e.name,e.value,e.checked,e.disabled]);
+    f.querySelector('[data-fx-group="gain"]').open = true;
+    const slider = f.querySelector('[data-slider="leadGain"]');
+    slider.value = '87';
+    slider.dispatchEvent(new Event('input',{bubbles:true}));
+    el.keepHarmony.click();
+    if (!el.leadGain.closest('.fx-control').hidden || el.soloGain.closest('.fx-control').hidden) return "harmony rows failed to switch";
+    el.keepHarmony.click();
+    if (!f.checkValidity()) return [...f.querySelectorAll(':invalid')].map(e => [e.name,e.value,e.validationMessage]);
+    return el.leadGain.value === '87' || el.leadGain.value;
+  })()`), true);
+  await cdp.value(`document.querySelector('[data-fx-group="gain"]').scrollIntoView({block:"center"})`);
+  await captureScreenshot(cdp, "effects-desktop.png");
+  await cdp.value(`document.querySelector('[data-fx-save]').click()`);
+  await waitFor(() => actions.some(a => a.action === "save-config" && a.patch?.effects?.leadGain === .87), 4000, "save singing defaults");
+  await cdp.value(`document.querySelector('[data-fx-reset]').click()`);
+  assert.equal(await cdp.value(`document.querySelector('[name=leadGain]').value`), "100");
 
   await cdp.value(`document.querySelector('[data-stage-nav="player"]').click()`);
   await cdp.wait(`document.querySelector('[data-view="player"]') && document.querySelector('[data-play-track="track-1"]')`, 5_000);
@@ -705,6 +726,18 @@ try {
   assert.equal(await cdp.value(`document.querySelector('#audioEngine').readyState >= 1`), true);
   await cdp.value(`document.querySelector('[data-player-control="play"]').click()`);
   await cdp.wait(`document.querySelector('#audioEngine').paused`, 4_000);
+  assert.equal(await cdp.value(`document.querySelector('.album-sleeve use').getAttribute('href')`), "#sea-print");
+  await cdp.value(`(() => { const d=document.querySelector('#volume');d.value='0';d.dispatchEvent(new Event('input',{bubbles:true})); })()`);
+  await cdp.value(`document.querySelector('[data-stage-nav="create"]').click()`);
+  await cdp.wait(`document.querySelector('[data-view="create"]')`, 4000);
+  await cdp.value(`document.querySelector('[data-stage-nav="player"]').click()`);
+  await cdp.wait(`document.querySelector('[data-view="player"] #volume')`, 4000);
+  assert.equal(await cdp.value(`document.querySelector('#volume').value`), "0");
+  await cdp.value(`(() => { const d=document.querySelector('#volume');d.value='0.8';d.dispatchEvent(new Event('input',{bubbles:true})); })()`);
+  await cdp.value(`document.querySelector('[data-player-control="play"]').click()`);
+  await cdp.wait(`document.querySelector('#nowSourceState').textContent==='正在播放'`, 4000);
+  await cdp.value(`document.querySelector('[data-player-control="play"]').click()`);
+  await cdp.wait(`document.querySelector('#nowSourceState').textContent==='已暂停'`, 4000);
   await captureScreenshot(cdp, "player-desktop.png");
   const beforeExportDirectory = actions.filter((item) => item.action === "save-config").length;
   await cdp.value(`document.querySelector('.delivery-dir-editor > summary').click()`);
@@ -901,6 +934,17 @@ try {
       && getComputedStyle(repeat, '::after').display === 'none';
   })()`), true);
   await captureScreenshot(cdp, "player-mobile.png");
+  for (const [label, glyph, active] of [["单曲循环", "repeat-one", true], ["关闭循环", "repeat", false], ["列表循环", "repeat", true]]) {
+    const mode = await cdp.value(`(() => {
+      const selector = '[data-player-control="repeat"]';
+      document.querySelector(selector).click();
+      const button = document.querySelector(selector);
+      const text = document.querySelector('.mode-label');
+      return [text.offsetWidth > 0 && text.textContent, button.querySelector('use').getAttribute('href'),
+        button.classList.contains('active'), button.getAttribute('aria-label')];
+    })()`);
+    assert.deepEqual(mode, [label, `#i-${glyph}`, active, `循环模式：${label}`]);
+  }
   const mobileDeliveryDebug = await cdp.value(`(() => {
     const panel = document.querySelector('.delivery-panel');
     const action = panel.querySelector('.delivery-actions-a');
@@ -1014,6 +1058,10 @@ try {
   assert.equal(await cdp.value(`!!document.querySelector('[data-source-tab="site"], [data-site-search-form]')`), false);
   await cdp.value(`document.querySelector('[data-source-tab="file"]').click()`);
   await cdp.wait(`document.querySelector('[data-pick-song]')`, 4_000);
+  assert.equal(await cdp.value(`document.querySelector('[data-select-song="song-download"]').textContent.includes('历史导入')`), true);
+  await cdp.value(`document.querySelector('[data-select-song="song-folder"]').click()`);
+  assert.equal(await cdp.value(`document.querySelector('.source-current').textContent.includes('时长待检测') &&
+    !document.querySelector('.source-current').textContent.includes('local-folder')`), true);
   assert.equal(await cdp.value(`document.querySelector('[data-pitch-hint]').textContent.includes('女声唱男声歌曲时，可先尝试升 2 个半音（+2）')`), true);
   assert.equal(await cdp.value(`Boolean(document.querySelector('[data-pick-song-folder]'))`), false);
   await cdp.value(`document.querySelector('[data-source-tab="folder"]').click()`);
@@ -1036,6 +1084,13 @@ try {
   assert.equal(importAction.collectionId, uploads[1].batch);
   assert.equal(await cdp.value(`document.documentElement.scrollWidth <= window.innerWidth + 1`), true);
   await captureScreenshot(cdp, "create-mobile.png");
+  await cdp.value(`(() => {
+    const panel=document.querySelector('[data-fx-group="tone"]');
+    panel.open=true;
+    panel.scrollIntoView({block:"center"});
+  })()`);
+  assert.equal(await cdp.value(`document.documentElement.scrollWidth <= innerWidth + 1`), true);
+  await captureScreenshot(cdp, "effects-mobile.png");
 
   state.components.find((component) => component.id === "rvc").trainingReady = false;
   state.components.find((component) => component.id === "rvc").message = "RVC 推理入口已就绪，原声伴唱可用；训练脚本或预训练资源尚不完整，补全后才能训练音色。";
@@ -1633,6 +1688,7 @@ async function handleApi(request, response, url) {
       return json(response, 200, { ok: true, result: voice });
     }
     if (input.action === "save-config") {
+      if (input.patch?.effects) state.config.effects = input.patch.effects;
       if (input.patch?.runtime && typeof input.patch.runtime === "object") {
         for (const key of Object.keys(input.patch.runtime)) state.config.runtime[key] = true;
       }
@@ -1812,7 +1868,11 @@ function fixtureState() {
         deletable: true,
       },
     ],
-    songs: [{ id: "song-1", title: "晚风告白", artist: "测试歌手", durationSec: 214, source: "local" }],
+    songs: [
+      { id: "song-1", title: "晚风告白", artist: "测试歌手", durationSec: 214, source: "upload" },
+      { id: "song-download", title: "历史原曲", artist: "合成测试", durationSec: 45, source: "jbsou" },
+      { id: "song-folder", title: "文件夹原曲", artist: "", durationSec: null, source: "local-folder" },
+    ],
     tracks: [
       { id: "track-1", title: "晚风告白", artist: "测试歌手", voiceName: "海盐", durationSec: 2, voiceEligible: true, fileEligible: true, qqDeliveryAvailable: true },
       { id: "track-2", title: "潮汐来信", artist: "测试歌手", voiceName: "清澈原声", durationSec: 180, voiceEligible: true, fileEligible: false },
@@ -1840,6 +1900,8 @@ function fixtureState() {
         msstScriptPath: true,
         msstConfigPath: true,
         msstModelPath: true,
+        karaokeModelPath: true,
+        karaokeScriptPath: true,
         rvcPythonPath: true,
         rvcRoot: true,
         rvcCliPath: true,

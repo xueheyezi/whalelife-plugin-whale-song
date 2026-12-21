@@ -34,7 +34,39 @@
     <symbol id="i-prev" viewBox="0 0 24 24"><path d="M6 5v14m12-13-9 6 9 6V6Z"/></symbol>
     <symbol id="i-next" viewBox="0 0 24 24"><path d="M18 5v14M6 6l9 6-9 6V6Z"/></symbol>
     <symbol id="i-shuffle" viewBox="0 0 24 24"><path d="M4 7h3c5 0 5 10 10 10h3m-3-4 3 4-3 4M4 17h3c2 0 3-1 4-2m2-6c1-1 2-2 4-2h3M18 3l3 4-3 4"/></symbol>
-    <symbol id="i-repeat" viewBox="0 0 24 24"><path d="m17 2 4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4m14-3v2a3 3 0 0 1-3 3H3"/></symbol>
+    <symbol id="i-repeat" viewBox="0 0 24 24"><path d="M18 2l3.5 3.5L18 9M2.5 12V10A4.5 4.5 0 0 1 7 5.5H21.5M6 22l-3.5-3.5L6 15M21.5 12v2a4.5 4.5 0 0 1-4.5 4.5H2.5"/></symbol>
+    <symbol id="i-repeat-one" viewBox="0 0 24 24">
+      <use href="#i-repeat"/>
+      <path d="M10 10.5 12.5 8.5V15.5M10.5 15.5h4"/>
+    </symbol>
+    <defs>
+      <linearGradient id="sea-sunset" x2="0" y2="1"><stop stop-color="#493980"/><stop offset=".35" stop-color="#df7080"/><stop offset=".62" stop-color="#ffd691"/></linearGradient>
+      <linearGradient id="sea-mint" x2="0" y2="1"><stop stop-color="#0a4381"/><stop offset=".38" stop-color="#32b8c3"/><stop offset=".62" stop-color="#fff2c2"/></linearGradient>
+      <linearGradient id="sea-night" x2="0" y2="1"><stop stop-color="#171d55"/><stop offset=".35" stop-color="#5462c5"/><stop offset=".62" stop-color="#f7a6aa"/></linearGradient>
+      <linearGradient id="sea-water" x2=".2" y2="1"><stop stop-color="#37bcc5"/><stop offset=".46" stop-color="#106497"/><stop offset="1" stop-color="#071833"/></linearGradient>
+      <linearGradient id="sea-fluke" x2=".6" y2="1"><stop stop-color="#246a9c"/><stop offset=".58" stop-color="#0a2c58"/><stop offset="1" stop-color="#051a38"/></linearGradient>
+    </defs>
+    <symbol id="sea-print" viewBox="0 0 300 300">
+      <g fill="#fff4ca">
+        <circle cx="207" cy="110" r="79" opacity=".09"/><circle cx="207" cy="110" r="61" opacity=".13"/>
+        <circle cx="207" cy="110" r="46"/>
+        <path d="M48 36l2 8 7 2-7 2-2 8-2-8-7-2 7-2zm64 22 1 5 5 1-5 1-1 5-1-5-5-1 5-1zm148-32 1 5 5 1-5 1-1 5-1-5-5-1 5-1z"/>
+        <circle cx="82" cy="21" r="1.5"/><circle cx="141" cy="39" r="1.3"/><circle cx="27" cy="80" r="1.7"/><circle cx="171" cy="20" r="1.6"/><circle cx="67" cy="63" r="1.4"/>
+        <path opacity=".65" d="M0 111q24-6 31-2l59 3H0zm172 17 96-4 32-8v11zm-18 17 83-3 63 3z"/>
+      </g>
+      <path fill="#385086" opacity=".72" d="M0 143l28 12 13-3 56 22h100l41-13 14 1 48-22v55H0z"/>
+      <path fill="url(#sea-water)" d="M0 172q44 10 105 4t111-1 84-6v131H0z"/>
+      <path fill="#f9efd3" opacity=".8" d="M178 175h75l-60 3zm19 8h55l-68 3zm13 7h22l-27 3zm-26 9h31l-33 3z"/>
+      <path fill="url(#sea-fluke)" stroke="#9aebed" stroke-width="1.4" d="M101 201c5-25-6-43-32-53-22-8-25-36-41-47 48 4 74 15 89 42 11-38 53-45 83-67-3 45-26 66-44 73-21 9-27 32-20 53z"/>
+      <path fill="#5ca9d0" opacity=".65" d="M34 103q51 10 72 42-27-29-60-31zm88 42q19-32 73-64-13 17-38 30z"/>
+      <path fill="none" stroke="#e0ffff" stroke-width="1.7" stroke-linecap="round" d="M61 142v14m6-7v13m99-18v18m7-24v13m-17 5v10M74 194q7-12 20-4m43 1q14-15 21-8"/>
+      <path fill="#93ebeb" d="M0 181q49 34 102 15t98 17q-58-15-101 1T0 204z"/>
+      <path fill="#11527c" d="M0 185q54 31 98 15t103 13 99-14v101H0z"/>
+      <path fill="#0b305c" d="M0 218q75 28 169 1t131-4v85H0z"/>
+      <path fill="#071e42" d="M0 238q51-25 143 4t157-2v60H0z"/>
+      <path fill="none" stroke="#69ced9" stroke-width="1.6" opacity=".8" d="M-5 230q28 13 76 5m-23-20q21 1 43-6m100 27q42-21 118-12M0 257q40-19 85-11m73 21q59 18 147-8"/>
+      <path fill="#d0ffff" d="M109 222l26-5-9 5zm89 27 36-5-18 5zM40 275l31-3-9 3zm176-1 9 3-23-2z"/>
+    </symbol>
     <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 10v4h4l5 4V6l-5 4H4Zm12-2a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/></symbol>
     <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v11H3V6Z"/></symbol>
     <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6V3Zm8 0v5h4M9 13h6m-6 4h6"/></symbol>

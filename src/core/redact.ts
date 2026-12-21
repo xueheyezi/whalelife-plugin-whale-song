@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
+import { NATURAL_EFFECTS } from "../audio/effects.ts";
 import { basename } from "node:path";
 import type {
   DeliveryState,
@@ -146,6 +147,7 @@ function sanitizeExternalEngine(
     capabilities: {
       cover: Boolean(value.capabilities?.cover),
       training: Boolean(value.capabilities?.training),
+      ...(value.capabilities?.singingEffects === true ? { singingEffects: true } : {}),
       ...(typeof value.capabilities?.harmony === "boolean"
         ? { harmony: value.capabilities.harmony }
         : {}),
@@ -290,6 +292,9 @@ export function redactedState(
       defaultOutputKind: state.settings.defaultOutputKind,
       defaultClipSeconds: state.settings.defaultClipSeconds,
       voiceClipSeconds: state.settings.voiceClipSeconds,
+      effects: { ...state.settings.effects },
+      naturalEffects: { ...NATURAL_EFFECTS },
+      instrumental: state.settings.instrumental,
       keepHarmony: state.settings.keepHarmony,
       eqAndDeartifact: state.settings.eqAndDeartifact,
       loudnessTarget: state.settings.loudnessTarget,

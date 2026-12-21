@@ -234,7 +234,8 @@ test("cover studio accepts only local song inputs", () => {
 });
 
 test("cover studio exposes independent outputs and audio processing choices", () => {
-  for (const name of ["outputFull", "outputClip", "outputVoice", "clipStartSec", "clipSeconds", "voiceDeliveryMode", "voiceSeconds", "vocalMode", "keepHarmony", "eqDeblur", "loudnessMatch", "instrumental"]) {
+  assert.doesNotMatch(js, /name="vocalMode"/, "the single harmony switch determines lead handling");
+  for (const name of ["outputFull", "outputClip", "outputVoice", "clipStartSec", "clipSeconds", "voiceDeliveryMode", "voiceSeconds", "keepHarmony", "eqDeblur", "loudnessMatch", "instrumental", "stereo", "f0Method"]) {
     assert.match(js, new RegExp(`name="${name}"`));
   }
   assert.match(js, /runAction\("start-cover"/);
@@ -252,7 +253,9 @@ test("pitch control explains the +2 semitone starting point for female singer to
 
 test("player uses a real HTMLAudioElement and real Web Audio spectrum", () => {
   assert.match(html, /<audio id="audioEngine" preload="metadata" playsinline><\/audio>/);
-  assert.match(html, /<symbol id="i-repeat" viewBox="0 0 24 24"><path d="m17 2 4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4m14-3v2a3 3 0 0 1-3 3H3"\/><\/symbol>/);
+  assert.match(html, /<symbol id="i-repeat" viewBox="0 0 24 24">/);
+  assert.match(html, /<symbol id="i-repeat-one"[^>]*>\s*<use href="#i-repeat"\/>\s*<path/);
+  assert.match(js, /ui\.repeatMode === "one" \? "repeat-one" : "repeat"/);
   assert.doesNotMatch(html, /M5 8h12l3 3-3 3M8 16h11l3 3m0-3v4M15 5l3 3-3 3/);
   assert.match(js, /GET|fetch|audio\.src/);
   assert.match(js, /createMediaElementSource\(audio\)/);
@@ -284,7 +287,7 @@ test("playlists use many-to-many memberships and play within the selected queue"
   assert.match(js, /runAction\("delete-playlist"/);
   assert.match(js, /data-delete-track/);
   assert.match(js, /runAction\("delete-track", \{ trackId \}\)/);
-  assert.match(js, /将永久删除本机成品文件、作品记录和歌单归属，无法恢复；不会撤回已发送到 QQ 的消息，也不会影响音色模型。/);
+  assert.match(js, /将永久删除本机成品文件、作品记录和歌单归属，无法恢复。其他作品还在使用的文件会保留。不会撤回已发送到 QQ 的消息，也不会影响音色模型。/);
   assert.match(js, /每首歌都可管理歌单或删除成品。删除前会再次确认；歌单不会影响你的音色模型。/);
   assert.match(js, /作品本身不会被删除/);
   assert.match(js, /随机播放/);
@@ -663,6 +666,6 @@ test("strict WhaleLife host CSP compatibility avoids runtime inline styles", () 
   assert.equal(/\bsetAttribute\s*\(\s*["']style["']/i.test(js), false);
   assert.match(js, /timelineProgress/);
   assert.match(css, /progress\.progress-track/);
-  assert.match(css, /progress\.storage-track/);
+  assert.doesNotMatch(js, /tracks\.length \* 12/);
   assert.match(css, /\.seek-progress::-webkit-progress-value/);
 });

@@ -283,6 +283,7 @@
         cover: Boolean(capabilities.cover),
         training: capabilitiesTraining,
         harmony: Boolean(capabilities.harmony),
+        singingEffects: capabilities.singingEffects === true,
       },
     };
   }
@@ -750,6 +751,8 @@
 
   function renderStage(options = {}) {
     if (!viewState) return;
+    const previousCover = app.querySelector("[data-cover-form]");
+    if (previousCover && !previousCover.dataset.discard) rememberCover(previousCover);
     const focusKey = options.restoreFocus ? document.activeElement?.dataset?.focusKey : "";
     document.body.dataset.stage = stage;
     document.title = `${stageTitle(stage)} · 鲸鱼歌声`;
@@ -1960,6 +1963,168 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     </article>`;
   }
 
+  // One set of control definitions drives display units, input steps and serialization.
+  const effectFields = [
+    ["leadGain", "主唱音量", 0, 200, 1, "%", 100],
+    ["soloGain", "主唱音量 · 不分和声", 0, 200, 1, "%", 100],
+    ["harmonyGain", "原唱和声", 0, 200, 1, "%", 100],
+    ["instrumentalGain", "伴奏音量", 0, 200, 1, "%", 100],
+    ["rmsMixRate", "动态跟随 · RMS", 0, 1, .01, "", 1, "越低越跟随原唱强弱，越高越保留转换后的动态。"],
+    ["indexRate", "音色索引", 0, 100, 1, "%", 100, "0% 关闭索引。音色需要配套的 .index 文件。"],
+    ["protect", "辅音保护", 0, .5, .01, "", 1, "数值越小保护越强，0.5 关闭保护。"],
+    ["highPassHz", "低频截止", 40, 180, 1, "Hz"],
+    ["lowPassHz", "高频截止", 8000, 19000, 100, "Hz"],
+    ["presenceDb", "清晰度 · 3.2 kHz", -6, 3, .1, "dB"],
+    ["gateThreshold", "降噪门限", 0, .04, .001, "", 1, "设为 0 关闭。偏低能保留更轻的气息与尾音。"],
+    ["deEssDb", "动态去齿音", 0, 8, .1, "dB", 1, "只处理突出的齿音，设为 0 关闭。"],
+    ["roomDb", "房间混响", -60, -16, 1, "dB", 1, "最左侧关闭，向右增加空间感。"],
+    ["limiterLimit", "限幅阈值", 70, 99, 1, "%", 100],
+  ].map(([key,title,min,max,step,unit,scale=1,help]) => ({ key,title,min,max,step,unit,scale,help }));
+  function fxAvailable(backend) {
+    return !backend.external || backend.engine.capabilities.singingEffects;
+  }
+  function canSeparate(backend) {
+    return backend.external ? backend.engine.capabilities.harmony
+      : Boolean(viewState.runtimeConfigured.karaokeModelPath && viewState.runtimeConfigured.karaokeScriptPath);
+  }
+  function renderEffects(backend) {
+    if (!fxAvailable(backend)) return `<p class="fx-info">此外部引擎只支持基础设置。切换到本机引擎后可调整自然演唱参数。</p>`;
+    const controls = (start,end) => effectFields.slice(start,end).map(({key,title,min,max,step,unit,help}) => `
+      <div class="fx-control" data-effect-row="${key}">
+        <label for="fx-${key}">${title}</label>
+        <div class="fx-value"><input type="number" required min="${min}" max="${max}" step="${step}" name="${key}" id="fx-${key}" aria-label="${title}${unit}"><small>${unit}</small></div>
+        <input type="range" min="${min}" max="${max}" step="${step}" data-slider="${key}" aria-label="调节${title}">
+        ${help ? `<small>${help}</small>` : ""}
+      </div>`).join("");
+    return `<div class="fx-groups">
+      <details name="studio-effects" data-fx-group="gain"><summary>分轨音量 <span data-fx-summary="gain"></span></summary>
+        <div class="fx-body">${controls(0,4)}
+          <label class="switch-row compact"><span class="switch-copy"><strong>立体声</strong><span>主唱居中，保留左右声场。QQ 语音条可能转为单声道。</span></span><input class="switch" type="checkbox" name="stereo"></label>
+        </div>
+      </details>
+      <details name="studio-effects" data-fx-group="voice"><summary>换声与动态 <span data-fx-summary="voice"></span></summary>
+        <div class="fx-body"><label class="fx-method">音高提取<select name="f0Method"><option value="rmvpe">RMVPE</option><option value="pm">PM</option></select></label>
+          ${controls(4,7)}<small data-no-index hidden>当前音色没有索引文件，本次将关闭索引。</small></div>
+      </details>
+      <details name="studio-effects" data-fx-group="tone"><summary>音质与空间 <span data-fx-summary="tone"></span></summary>
+        <div class="fx-body">${controls(7)}</div>
+      </details>
+    </div>`;
+  }
+
+  function rememberCover(form) {
+    const values = {};
+    for (const el of form.elements) {
+      if (!el.name || ["songId","voiceId"].includes(el.name)) continue;
+      values[el.name] = el.type === "checkbox" ? el.checked : el.value;
+    }
+    ui.coverDraft = { values, open: [...form.querySelectorAll("details[open]")].map(d => d.dataset.fxGroup),
+      backend: form.dataset.backend };
+  }
+
+  function readProcessing(form) {
+    const field = name => form.elements.namedItem(name);
+    const processing = {
+      pitch: Number(field("pitch").value), keepHarmony: field("keepHarmony").checked,
+      eqDeblur: field("eqDeblur").checked, loudnessMatch: field("loudnessMatch").checked,
+      instrumental: field("instrumental").checked,
+    };
+    if (field("f0Method")) {
+      const effects = { f0Method: field("f0Method").value, stereo: field("stereo").checked };
+      for (const {key,scale} of effectFields) effects[key] = Number(field(key).value) / scale;
+      processing.effects = effects;
+    }
+    return processing;
+  }
+
+  function syncEffects(form) {
+    const p = readProcessing(form);
+    const name = form.querySelector("[data-fx-name]");
+    if (!p.effects) { name.textContent = "外部引擎"; return; }
+    const fx = p.effects;
+    const voice = viewState.voices.find(v => v.id === ui.selectedVoiceId);
+    const noIndex = Boolean(voice && !voice.indexSha256 && !voiceIsBuiltin(voice));
+    form.querySelector("[data-no-index]").hidden = !noIndex;
+    for (const {key} of effectFields) {
+      const row = form.querySelector(`[data-effect-row="${key}"]`);
+      const isTone = ["highPassHz","lowPassHz","presenceDb","deEssDb","gateThreshold"].includes(key);
+      const hidden = (isTone && !p.eqDeblur) || (["leadGain","harmonyGain"].includes(key) && !p.keepHarmony)
+        || (key === "soloGain" && p.keepHarmony) || (key === "instrumentalGain" && !p.instrumental);
+      row.hidden = hidden;
+      const input = row.querySelector("input[type=number]");
+      const range = row.querySelector("input[type=range]");
+      if (hidden && !input.validity.valid) input.value = range.value;
+      range.value = input.value;
+      input.disabled = range.disabled = key === "indexRate" && noIndex;
+    }
+    name.textContent = Object.entries(viewState.config.naturalEffects ?? naturalEffectsFallback).every(([key,v]) => fx[key] === v)
+      && p.eqDeblur && p.loudnessMatch && p.instrumental && (p.keepHarmony || form.elements.keepHarmony.disabled)
+      ? "自然演唱 · 默认" : "自定义";
+    form.querySelector('[data-fx-summary="gain"]').textContent = fx.stereo ? "立体声" : "单声道";
+    form.querySelector('[data-fx-summary="voice"]').textContent = fx.f0Method.toUpperCase() + " · " + fx.rmsMixRate.toFixed(2);
+    form.querySelector('[data-fx-summary="tone"]').textContent = fx.roomDb <= -60 ? "混响关闭" : "混响 " + fx.roomDb + " dB";
+  }
+
+  const naturalEffectsFallback = { leadGain:1, soloGain:1, harmonyGain:1, instrumentalGain:1,
+    indexRate:0, rmsMixRate:.75, protect:.33, f0Method:"rmvpe", stereo:true, highPassHz:65,
+    lowPassHz:16000, presenceDb:-.8, gateThreshold:.009, deEssDb:3.2, roomDb:-32, limiterLimit:.95 };
+
+  function initEffects(form) {
+    const backend = coverBackendMeta(viewState);
+    const config = viewState.config;
+    const field = name => form.elements.namedItem(name);
+    const natural = config.naturalEffects ?? naturalEffectsFallback;
+    function fill(reset) {
+      const fx = reset ? natural : { ...natural, ...config.effects };
+      if (field("stereo")) {
+        field("stereo").checked = fx.stereo;
+        field("f0Method").value = fx.f0Method;
+        for (const {key,scale} of effectFields) field(key).value = String(Number((fx[key]*scale).toFixed(4)));
+      }
+      field("keepHarmony").checked = canSeparate(backend) && (reset || config.keepHarmony !== false);
+      field("keepHarmony").disabled = !canSeparate(backend);
+      field("eqDeblur").checked = reset || config.eqAndDeartifact !== false;
+      field("loudnessMatch").checked = reset || config.loudnessTarget !== false;
+      field("instrumental").checked = reset || config.instrumental !== false;
+      syncPitchUi(reset ? 0 : config.defaultKeySemitones ?? 0);
+    }
+    fill(false);
+    if (ui.coverDraft?.backend === form.dataset.backend) {
+      for (const [key,value] of Object.entries(ui.coverDraft.values)) {
+        const el = field(key);
+        if (!el || el.disabled) continue;
+        if (el.type === "checkbox") el.checked = value;
+        else el.value = value;
+      }
+      form.querySelectorAll("details").forEach(el => el.open = ui.coverDraft.open.includes(el.dataset.fxGroup));
+    }
+    form.addEventListener("input", event => {
+      const key = event.target.dataset.slider;
+      if (key) field(key).value = event.target.value;
+      syncEffects(form);
+    });
+    form.addEventListener("change", () => syncEffects(form));
+    form.addEventListener("invalid", e => { const group = e.target.closest("details"); if (group) group.open=true; },true);
+    form.querySelector("[data-fx-reset]")?.addEventListener("click", () => {
+      fill(true);
+      syncEffects(form);
+      toast("本次已恢复自然演唱和原调。点「设为默认」可长期使用。");
+    });
+    form.querySelector("[data-fx-save]").addEventListener("click", () => {
+      if (!form.reportValidity()) return;
+      const p = readProcessing(form);
+      const patch = { defaultKeySemitones:p.pitch, eqAndDeartifact:p.eqDeblur,
+        loudnessTarget:p.loudnessMatch, instrumental:p.instrumental, effects:p.effects };
+      if (!field("keepHarmony").disabled) patch.keepHarmony = p.keepHarmony;
+      void withBusy("save-effects", async () => {
+        await runAction("save-config", { patch });
+        await getState();
+        toast("已保存演唱设置，之后创作和 QQ 点歌都会使用。");
+      }, false);
+    });
+    syncEffects(form);
+  }
+
   function renderCreate() {
     const songs = viewState.songs;
     const readyVoices = viewState.voices.filter((voice) => voice.status === "ready");
@@ -2015,8 +2180,8 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
       <header class="create-hero">
         <div>
           <div class="eyebrow">创作室</div>
-          <h1>选一首歌，让大肥鱼开唱。</h1>
-          <p>选择有权使用的本地音频或文件夹；声音处理会随选择实时更新。</p>
+          <h1>选一首歌，开始翻唱。</h1>
+          <p>选择原曲和音色，再调节这次演唱的效果。</p>
           <div class="create-health">
             <span class="dark-pill" data-create-effective-backend="${esc(backend.effectiveBackend)}"><span class="env-dot"></span>${esc(environmentLabel)}</span>
             ${viewState.qq.version ? `<span class="dark-pill">官方 QQ 插件 v${esc(viewState.qq.version)}</span>` : ""}
@@ -2064,11 +2229,11 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         </div>
 
         <aside class="create-aside">
-          <form id="coverForm" class="output-form" data-cover-form>
+          <form id="coverForm" class="output-form" data-cover-form data-backend="${esc(backend.effectiveBackend)}">
             <article class="output-create-card mix-panel-a">
               <div class="panel-title-row">
-                <div><h2>演唱设置</h2><p>只影响这次生成的成品。</p></div>
-                <span class="panel-count-a">${esc(voiceLabel)}</span>
+                <div><h2>演唱设置</h2><p>单次调整不会覆盖已保存的默认值。</p></div>
+                <span class="panel-count-a" data-active-voice>${esc(voiceLabel)}</span>
               </div>
 
               <label class="visually-hidden" for="coverSong">原曲</label>
@@ -2085,7 +2250,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
                 <div class="cover-art art-${songCoverTone(selectedSong, songs.indexOf(selectedSong))}"><span class="art-word">SEA<br>SONG</span></div>
                 <div class="mix-preview-copy">
                   <strong>${esc(selectedSong?.title ?? selectedSong?.name ?? "等待选择原曲")}</strong>
-                  <span>${selectedSong ? `${esc(selectedSong.artist || "本地音频")} · ${formatTime(selectedSong.durationSec)}` : "先选择一首原曲"}</span>
+                  <span>${selectedSong ? `${esc(selectedSong.artist || songSourceLabel(selectedSong))} · ${songDuration(selectedSong)}` : "先选择一首原曲"}</span>
                   <div class="mix-wave-a" aria-hidden="true">${Array.from({ length: 30 }, (_, index) => `<i class="bar-${(index % 6) + 1}"></i>`).join("")}</div>
                 </div>
               </div>
@@ -2114,22 +2279,24 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
                 </div>
                 <div class="output-detail-a" data-voice-detail hidden>
                   <div class="field"><label for="voiceDeliveryMode">语音发送范围</label><select id="voiceDeliveryMode" name="voiceDeliveryMode"><option value="clip">片段语音</option><option value="full">整首语音</option></select></div>
-                  <div class="field"><label for="voiceSeconds">片段语音秒数</label><input id="voiceSeconds" name="voiceSeconds" type="number" min="15" max="60" step="15" value="30"></div>
+                  <div class="field"><label for="voiceSeconds">片段语音秒数</label><input id="voiceSeconds" name="voiceSeconds" type="number" min="5" max="600" step="1" value="30"></div>
                 </div>
               </div>
 
-              <div class="mix-section-a">
-                <div class="option-heading"><h3>声音处理</h3><span>可自由组合</span></div>
-                <div class="processing-select-row">
-                  <div class="field"><label for="vocalMode">主唱处理</label><select id="vocalMode" name="vocalMode"><option value="main_only">只让我唱主唱</option><option value="lead">主唱与和声都转换</option></select></div>
-                  <div class="field"><span>失败策略</span><small>缺少可靠分离结果时不会发布半成品。</small></div>
-                </div>
+              <div class="mix-section-a fx-panel">
+                <div class="option-heading"><h3>演唱效果</h3><span data-fx-name></span></div>
                 <div class="switch-list-a">
-                  <label class="switch-row compact"><span class="switch-copy"><strong>保留原曲和声</strong><span>转换主唱并保留伴唱层次</span></span><input class="switch" type="checkbox" name="keepHarmony" checked></label>
-                  <label class="switch-row compact"><span class="switch-copy"><strong>EQ + 去伪影</strong><span>清理转换后的电子感与底噪</span></span><input class="switch" type="checkbox" name="eqDeblur" checked></label>
-                  <label class="switch-row compact"><span class="switch-copy"><strong>自动响度平衡</strong><span>把成品响度拉回主唱参考值</span></span><input class="switch" type="checkbox" name="loudnessMatch" checked></label>
-                  <label class="switch-row compact"><span class="switch-copy"><strong>混入伴奏</strong><span>完成后与保留的伴奏合轨</span></span><input class="switch" type="checkbox" name="instrumental" checked></label>
+                  <label class="switch-row compact"><span class="switch-copy"><strong>保留原曲和声</strong><span>${canSeparate(backend) ? "开启时只换主唱，关闭时一起转换和声。" : backend.external ? "外部引擎未提供和声分离。" : "未配置和声分离模型，将一起转换和声。"}</span></span><input class="switch" type="checkbox" name="keepHarmony"></label>
+                  <label class="switch-row compact"><span class="switch-copy"><strong>人声优化</strong><span>${fxAvailable(backend) ? "均衡、轻度降噪和动态去齿音" : "使用外部引擎提供的人声处理"}</span></span><input class="switch" type="checkbox" name="eqDeblur"></label>
+                  <label class="switch-row compact"><span class="switch-copy"><strong>自动响度匹配</strong><span>让新主唱接近原唱的整体响度</span></span><input class="switch" type="checkbox" name="loudnessMatch"></label>
+                  <label class="switch-row compact"><span class="switch-copy"><strong>混入伴奏</strong><span>关闭后只导出人声</span></span><input class="switch" type="checkbox" name="instrumental"></label>
                 </div>
+                ${renderEffects(backend)}
+                <div class="fx-actions">
+                  ${fxAvailable(backend) ? `<button type="button" data-fx-reset>恢复默认</button>` : ""}
+                  <button type="button" data-fx-save>设为默认</button>
+                </div>
+                <p class="fx-info">保存后，创作室和 QQ 点歌将沿用这些效果和升降调。</p>
               </div>
 
               <div class="output-summary" data-output-summary aria-live="polite"></div>
@@ -2151,6 +2318,16 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     return tones[(Math.max(0, index) + (Number(song?.durationSec ?? 0) % 3)) % tones.length] ?? "mint";
   }
 
+  function songDuration(song) {
+    return Number(song.durationSec) > 0 ? formatTime(song.durationSec) : "时长待检测";
+  }
+
+  function songSourceLabel(song) {
+    if (["folder", "local-folder"].includes(song.source)) return "本地文件夹";
+    if (["site", "jbsou"].includes(song.source)) return "历史导入";
+    return "本地音频";
+  }
+
   function renderLocalSource(songs, mode = "file") {
     const imported = songs; // Existing library entries already refer to local files, including legacy imports.
     const mobile = matchMedia("(max-width:760px)").matches;
@@ -2168,10 +2345,10 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
           : `<button class="outline-aqua" type="button" data-pick-song>${icon("upload")}选择本机音频</button>`}
       </div>
       ${ui.songImporting ? `<div class="summary-note import-progress" data-song-import-progress><b>正在上传原曲 ${Math.round(ui.songImportProgress * 100)}%</b><progress class="progress-track" max="100" value="${clamp(ui.songImportProgress * 100, 0, 100)}" aria-label="原曲上传进度"></progress></div>` : ""}
-      ${imported.length ? `<div class="site-results-head"><span>${imported.length} 首本地原曲</span><span>点击选用</span></div><div class="site-results">${imported.map((song, index) => `<button class="search-result site-result ${String(song.id) === String(ui.selectedSongId) ? "selected active" : ""}" type="button" data-select-song="${idAttr(song.id)}">
+      ${songs.length ? `<div class="site-results-head"><span>${songs.length} 首本地原曲</span><span>点击选用</span></div><div class="site-results local-songs">${songs.map((song) => `<button class="search-result site-result ${String(song.id) === String(ui.selectedSongId) ? "selected active" : ""}" type="button" data-select-song="${idAttr(song.id)}">
         <span class="result-icon site-result-icon">${icon("file")}</span>
-        <span class="result-copy site-result-copy"><b>${esc(song.title ?? song.name)}</b><span>${esc(song.artist || "本地音频")} · ${formatTime(song.durationSec)}</span></span>
-        <span class="site-result-meta"><b>${formatTime(song.durationSec)}</b>${String(song.source ?? "local").toUpperCase()}</span>
+        <span class="result-copy site-result-copy"><b>${esc(song.title ?? song.name)}</b><span>${esc([song.artist, songSourceLabel(song)].filter(Boolean).join(" · "))}</span></span>
+        <span class="site-result-meta"><b>${songDuration(song)}</b></span>
       </button>`).join("")}</div>` : ""}
     </div>`;
   }
@@ -2179,8 +2356,8 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
   function renderCurrentSource(songs, selected = songs.find((song) => String(song.id) === String(ui.selectedSongId)) ?? null) {
     return selected ? `<div class="selected-track source-current">
       <div class="cover-art art-${songCoverTone(selected, songs.indexOf(selected))}"><span class="art-word">SONG</span></div>
-      <div class="selected-copy"><strong>${esc(selected.title ?? selected.name)}</strong><span>${esc(selected.artist || String(selected.source ?? "本地来源"))} · ${formatTime(selected.durationSec)} · 当前创作原曲</span></div>
-      <span class="selected-source">${esc(selected.source === "folder" ? "本地文件夹" : "本地音频")}</span>
+      <div class="selected-copy"><strong>${esc(selected.title ?? selected.name)}</strong><span>${esc(selected.artist || songSourceLabel(selected))} · ${songDuration(selected)} · 当前创作原曲</span></div>
+      <span class="selected-source">${songSourceLabel(selected)}</span>
     </div>` : `<div class="site-status"><strong>还没有选择原曲</strong>请选择有权使用的本地音频或文件夹。</div>`;
   }
 
@@ -2259,7 +2436,6 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
           </div>
           <div class="library-foot">
             <div class="storage-label"><span>本机成品</span><span>${tracks.length} 首</span></div>
-            <progress class="storage-track" max="100" value="${clamp(tracks.length * 12, 0, 100)}" aria-label="曲库占用"></progress>
             <p>每首歌都可管理歌单或删除成品。删除前会再次确认；歌单不会影响你的音色模型。</p>
           </div>
         </aside>
@@ -2334,7 +2510,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     const searchText = queueTrackSearchText(track);
     return `<div class="queue-row ${active ? "current active" : ""}" data-queue-row data-queue-search-text="${esc(searchText)}" ${queueTrackMatches(track, query) ? "" : "hidden"}>
       <button class="queue-play queue-item" type="button" data-play-track="${idAttr(track.id)}" aria-label="播放 ${esc(track.title)}">
-        <span class="cover-art mini-cover art-${trackCoverTone(track, index)}"><span class="art-word">SONG</span></span>
+        <span class="cover-art mini-cover sea-cover">${seaPrint(trackCoverTone(track, index))}</span>
         <span class="queue-copy">
           <b title="${esc(track.title)}">${esc(track.title)}</b>
           <span class="queue-meta">
@@ -2375,7 +2551,11 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
   function trackCoverTone(track, index = 0) {
     const tones = ["sunset", "mint", "night"];
     const seed = String(track?.id ?? track?.title ?? index).split("").reduce((sum, character) => sum + character.charCodeAt(0), 0);
-    return tones[(Math.max(0, index) + seed) % tones.length] ?? "sunset";
+    return tones[seed % tones.length] ?? "sunset";
+  }
+
+  function seaPrint(tone) {
+    return `<svg viewBox="0 0 300 300" aria-hidden="true"><rect width="300" height="300" fill="url(#sea-${tone})"/><use href="#sea-print"/></svg>`;
   }
 
   function emptyState(title, description) {
@@ -2387,15 +2567,17 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     const voiceName = track.voiceName || track.artist || "鲸鱼歌声";
     return `<section class="player-panel now-playing" aria-label="当前成品播放器">
       <div class="now-head">
-        <span class="eyebrow">NOW PLAYING · ${String(queueIndex + 1).padStart(2, "0")} / ${String(Math.max(1, queueLength)).padStart(2, "0")}</span>
-        <span class="now-source" id="nowSourceState">${esc(queueLabel())} · ${repeatLabel()}</span>
+        <span class="eyebrow" title="${esc(queueLabel())}">${icon("audio-lines")} ${String(queueIndex + 1).padStart(2, "0")} / ${String(Math.max(1, queueLength)).padStart(2, "0")}</span>
+        <span class="now-source" id="nowSourceState">已暂停</span>
       </div>
       <div class="now-hero">
-        <div class="cover-art now-cover art-${tone}"><span class="art-word">SEA<br>SONG</span></div>
+        <div class="album-stage" aria-hidden="true">
+          <div class="album-disc"></div>
+          <div class="sea-cover album-sleeve">${seaPrint(tone)}</div>
+        </div>
         <div class="now-copy">
-          <div class="track-index">SIDE A · WHALELIFE ORIGINAL</div>
-          <h1 class="now-title">${esc(track.title)}<span>${esc(voiceName)}声线</span></h1>
-          <div class="now-sub"><i></i><span>${esc(track.artist || "本机翻唱")}${track.createdAt ? ` · ${esc(formatDate(track.createdAt))}` : ""}</span></div>
+          <h1 class="now-title">${esc(track.title)}</h1>
+          <div class="now-sub"><strong>${esc(voiceName)} · 翻唱</strong>${track.artist && track.artist !== voiceName ? `<span>${esc(track.artist)}</span>` : ""}${track.createdAt ? `<time>${esc(formatDate(track.createdAt))}</time>` : ""}</div>
           <div class="now-wave"><canvas id="spectrumCanvas" aria-label="${esc(track.title)} 的实时频谱"></canvas></div>
         </div>
       </div>
@@ -2406,15 +2588,15 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
           <span class="time right" id="durationTime">${formatTime(track.durationSec)}</span>
         </div>
         <div class="transport-main">
-          <div class="volume-zone">${icon("volume")}<input id="volume" class="volume" type="range" min="0" max="1" step="0.01" value="${clamp(audio.volume || 0.8, 0, 1)}" aria-label="音量"></div>
+          <div class="volume-zone">${icon("volume")}<input id="volume" class="volume" type="range" min="0" max="1" step="0.01" value="${clamp(audio.volume, 0, 1)}" aria-label="音量"></div>
           <div class="control-cluster">
             <button class="transport-button transport-btn ${ui.shuffle ? "active" : ""}" type="button" data-player-control="shuffle" aria-pressed="${ui.shuffle}" aria-label="随机播放">${icon("shuffle")}</button>
             <button class="transport-button transport-btn" type="button" data-player-control="prev" aria-label="上一首">${icon("prev")}</button>
             <button class="transport-button transport-btn play-main" type="button" data-player-control="play" aria-label="播放"><span id="playIcon">${icon("play")}</span></button>
             <button class="transport-button transport-btn" type="button" data-player-control="next" aria-label="下一首">${icon("next")}</button>
-            <button class="transport-button transport-btn ${ui.repeatMode !== "off" ? "active" : ""}" type="button" data-player-control="repeat" aria-label="循环模式：${repeatLabel()}">${icon("repeat")}</button>
+            <button class="transport-button transport-btn ${ui.repeatMode !== "off" ? "active" : ""}" type="button" data-player-control="repeat" aria-label="循环模式：${repeatLabel()}" title="${repeatLabel()}，点击切换">${icon(ui.repeatMode === "one" ? "repeat-one" : "repeat")}</button>
           </div>
-          <div class="mode-zone"><span class="mode-label">${repeatLabel()} · ${ui.shuffle ? "随机播放" : "顺序播放"}</span></div>
+          <div class="mode-zone"><span class="mode-label" aria-live="polite">${repeatLabel()}</span></div>
         </div>
       </div>
     </section>`;
@@ -2432,7 +2614,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
   }
 
   function repeatLabel() {
-    return ui.repeatMode === "one" ? "单曲循环" : ui.repeatMode === "list" ? "列表循环" : "顺序播放";
+    return ui.repeatMode === "one" ? "单曲循环" : ui.repeatMode === "list" ? "列表循环" : "关闭循环";
   }
 
   function generationLocationForTrack(track) {
@@ -2485,13 +2667,12 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     const exportHref = track?.audioUrl || "";
     const exportName = safeAudioFilename(track);
     const disabledReasons = [
-      voiceDisabled && track ? `<div class="delivery-reason-a">${icon("info")}<span><b>语音条</b>${esc(voiceReason)}</span></div>` : "",
-      fileDisabled && track ? `<div class="delivery-reason-a">${icon("info")}<span><b>附件</b>${esc(fileReason)}</span></div>` : "",
+      !voiceAvailable && track && !voiceDelivery ? `<div class="delivery-reason-a">${icon("info")}<span>${trustedTarget ? "<b>语音条</b>" : ""}${esc(voiceReason)}</span></div>` : "",
+      !fileAvailable && track && !fileDelivery && (trustedTarget || voiceDelivery) ? `<div class="delivery-reason-a">${icon("info")}<span><b>附件</b>${esc(fileReason)}</span></div>` : "",
     ].join("");
     return `<aside class="player-panel side-panel delivery-panel send-card-a" aria-labelledby="deliveryTitle">
       <div class="delivery-inner send-card-inner">
-        <div class="delivery-title-row"><div><span class="eyebrow">交付给主人</span><h2 id="deliveryTitle">发给 QQ 或导出</h2></div><span class="delivery-source-tag">${track ? esc(generationLocationForTrack(track)) : "等待成品"}</span></div>
-        <p class="delivery-copy">${esc(interfaceCopy)}</p>
+        <div class="delivery-title-row"><h2 id="deliveryTitle">发给 QQ 或导出</h2><span class="delivery-source-tag">${track ? esc(generationLocationForTrack(track)) : "等待成品"}</span></div>
 
         <div class="delivery-actions-a">
           <button class="send-action delivery-button-a delivery-button-primary" type="button" data-send-track="voice" title="${esc(voiceReason)}" ${voiceDisabled ? "disabled" : ""}>${icon("send")}<span>${voiceActionLabel}</span></button>
@@ -2511,12 +2692,16 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
               </details>`}
         </div>
 
+        <details class="delivery-notes">
+        <summary>格式与发送说明</summary>
+        <p class="delivery-copy">${esc(interfaceCopy)}</p>
         <div class="delivery-capabilities-a">
           <div class="capability-line-a ${voiceAvailable ? "ready" : "is-off"}">${icon(voiceAvailable ? "check" : "info")}<span>WAV 语音条：${voiceAvailable ? "可用" : "当前不可发送"}</span></div>
           <div class="capability-line-a ${qq.file && track?.fileEligible ? "ready" : "is-off"}">${icon(qq.file && track?.fileEligible ? "check" : "info")}<span>${qq.file ? "官方 QQ 文件接口已经可用" : "当前官方 QQ 插件尚未公开文件发送能力"} · ${track?.fileEligible ? "默认 20 MiB，最高可配置 25 MiB" : "生成后自动检查大小"}</span></div>
           <div class="capability-line-a ready">${icon("download")}<span>本地导出：${track ? esc(safeAudioFilename(track).split(".").pop().toUpperCase()) : "WAV"} 原文件</span></div>
         </div>
 
+        </details>
         ${disabledReasons ? `<div class="delivery-reasons-a" aria-live="polite">${disabledReasons}</div>` : ""}
         <div class="delivery-outcomes-a">
           ${renderDeliveryOutcome("QQ 语音条", voiceDelivery)}
@@ -3051,7 +3236,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     }
     const accepted = await chooseConfirm(
       "删除成品",
-      `确定删除“${track.title}”吗？将永久删除本机成品文件、作品记录和歌单归属，无法恢复；不会撤回已发送到 QQ 的消息，也不会影响音色模型。`,
+      `确定删除“${track.title}”吗？将永久删除本机成品文件、作品记录和歌单归属，无法恢复。其他作品还在使用的文件会保留。不会撤回已发送到 QQ 的消息，也不会影响音色模型。`,
       "删除成品",
     );
     if (!accepted) return;
@@ -3403,6 +3588,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     const form = event.currentTarget;
     const data = new FormData(form);
     const songId = String(data.get("songId") ?? "");
+    const processing = readProcessing(form);
     const voiceId = String(data.get("voiceId") ?? ui.selectedVoiceId);
     const outputs = {
       full: data.has("outputFull"),
@@ -3418,17 +3604,13 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         songId,
         voiceId,
         outputs,
-        clip: { startSec: asNumber(data.get("clipStartSec")), seconds: asNumber(data.get("clipSeconds"), 30) },
-        voice: { mode: String(data.get("voiceDeliveryMode") ?? "clip"), seconds: asNumber(data.get("voiceSeconds"), 30) },
-        processing: {
-          vocalMode: String(data.get("vocalMode") ?? "main_only"),
-          pitch: asNumber(data.get("pitch"), 0),
-          keepHarmony: data.has("keepHarmony"),
-          eqDeblur: data.has("eqDeblur"),
-          loudnessMatch: data.has("loudnessMatch"),
-          instrumental: data.has("instrumental"),
-        },
+        clip: { startSec: asNumber(data.get("clipStartSec") ?? 0), seconds: asNumber(data.get("clipSeconds") ?? 30, 30) },
+        voice: { mode: String(data.get("voiceDeliveryMode") ?? "clip"), seconds: asNumber(data.get("voiceSeconds") ?? 30, 30) },
+        processing,
       });
+      ui.coverDraft = null;
+      const live = app.querySelector("[data-cover-form]");
+      if (live) live.dataset.discard = "true";
       ui.draftDirty = false;
       await getState();
       ui.notice = "";
@@ -4012,14 +4194,20 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     const ratio = Math.min(2, window.devicePixelRatio || 1);
     const bounds = canvas.getBoundingClientRect();
     if (!bounds.width || !bounds.height) return;
-    canvas.width = Math.round(bounds.width * ratio);
-    canvas.height = Math.round(bounds.height * ratio);
+    const width = Math.round(bounds.width * ratio);
+    const height = Math.round(bounds.height * ratio);
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
     context.setTransform(ratio, 0, 0, ratio, 0, 0);
-    const bars = bounds.width >= 460 ? 56 : bounds.width >= 320 ? 44 : 34;
-    const gap = bounds.width >= 380 ? 3 : 2;
+    const bars = Math.max(20, Math.min(64, Math.floor(bounds.width / 6)));
+    const gap = 2.5;
     const barWidth = Math.max(2, (bounds.width - gap * (bars - 1)) / bars);
     const data = analyser ? new Uint8Array(analyser.frequencyBinCount) : null;
-    const baseline = bounds.height;
+    const gradient = context.createLinearGradient(0, 0, bounds.width, 0);
+    gradient.addColorStop(0, "#5b94eb");
+    gradient.addColorStop(0.47, "#65f1d8");
+    gradient.addColorStop(1, "#87b9ff");
+    context.fillStyle = gradient;
     context.clearRect(0, 0, bounds.width, bounds.height);
     if (!audio.paused && !audio.ended && analyser && data) {
       analyser.getByteFrequencyData(data);
@@ -4027,22 +4215,18 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         const bin = Math.min(data.length - 1, Math.floor(index * data.length / bars));
         const magnitude = Math.max(0.06, data[bin] / 255);
         const barHeight = Math.max(5, magnitude * (bounds.height - 8));
-        const x = index * (barWidth + gap);
-        const gradient = context.createLinearGradient(0, baseline, 0, baseline - barHeight);
-        gradient.addColorStop(0, "rgba(99, 228, 215, .3)");
-        gradient.addColorStop(1, index % 5 === 0 ? "rgba(239, 118, 107, .96)" : "rgba(238, 230, 217, .9)");
-        context.fillStyle = gradient;
-        fillRoundedRect(context, x, baseline - barHeight, barWidth, barHeight, 3);
+        fillRoundedRect(context, index * (barWidth + gap), (bounds.height - barHeight) / 2, barWidth, barHeight, 3);
       }
       spectrumFrame = requestAnimationFrame(drawSpectrum);
     } else {
+      context.globalAlpha = 0.68;
       for (let index = 0; index < bars; index += 1) {
         const wave = (Math.sin(index * 1.7) + Math.sin(index * 0.57 + 1.2) + 2) / 4;
-        const height = 7 + wave * Math.max(12, bounds.height * 0.48);
-        const x = index * (barWidth + gap);
-        context.fillStyle = index % 5 === 0 ? "rgba(239, 118, 107, .78)" : "rgba(238, 230, 217, .42)";
-        fillRoundedRect(context, x, baseline - height, barWidth, height, 2);
+        const envelope = Math.sin(Math.PI * index / (bars - 1));
+        const barHeight = 4 + wave * envelope * bounds.height * 0.78;
+        fillRoundedRect(context, index * (barWidth + gap), (bounds.height - barHeight) / 2, barWidth, barHeight, 2);
       }
+      context.globalAlpha = 1;
     }
   }
 
@@ -4089,7 +4273,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     const button = document.querySelector('[data-player-control="play"]');
     if (button) button.setAttribute("aria-label", audio.paused ? "播放" : "暂停");
     const sourceState = document.getElementById("nowSourceState");
-    if (sourceState) sourceState.textContent = `${playing ? "正在播放" : "已暂停"} · ${queueLabel()} · ${repeatLabel()}`;
+    if (sourceState) sourceState.textContent = playing ? "正在播放" : "已暂停";
     const elapsed = document.getElementById("elapsedTime");
     const duration = document.getElementById("durationTime");
     const timeline = document.getElementById("timeline");
@@ -4294,6 +4478,10 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     const voiceDetail = form.querySelector("[data-voice-detail]");
     if (clipDetail) clipDetail.hidden = !outputState.Clip;
     if (voiceDetail) voiceDetail.hidden = !outputState.Voice;
+    const fullVoice = form.elements.voiceDeliveryMode.value === "full";
+    form.elements.voiceSeconds.closest(".field").hidden = fullVoice;
+    form.elements.voiceSeconds.disabled = fullVoice || !outputState.Voice;
+    form.elements.clipStartSec.disabled = form.elements.clipSeconds.disabled = !outputState.Clip;
     const selected = [
       ["outputFull", "整首歌曲 MP3"],
       ["outputClip", "精选片段"],
@@ -4489,10 +4677,17 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         ui.selectedVoiceId = button.dataset.selectCoverVoice;
         const select = document.getElementById("coverVoice");
         if (select) select.value = ui.selectedVoiceId;
+        const selected = viewState.voices.find(v => v.id === ui.selectedVoiceId);
+        const badge = app.querySelector("[data-active-voice]");
+        if (badge && selected) badge.textContent = selected.name;
+        const submit = app.querySelector(".start-sing[data-cover-ready=true]:enabled");
+        if (submit && selected) submit.innerHTML = icon("spark") + esc("用" + selected.name + "开始演唱");
+        if (select?.form) syncEffects(select.form);
         app.querySelectorAll("[data-select-cover-voice]").forEach((item) => {
           const active = item.dataset.selectCoverVoice === ui.selectedVoiceId;
           item.classList.toggle("active", active);
           item.setAttribute("aria-pressed", String(active));
+          item.querySelector(".voice-choice-state").innerHTML = icon(active ? "check" : "info") + (active ? "已选" : "可用");
         });
         ui.draftDirty = true;
       });
@@ -4512,9 +4707,10 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     });
     pitchInput?.addEventListener("input", () => syncPitchUi(pitchInput.value));
     pitchInput?.addEventListener("change", () => syncPitchUi(pitchInput.value));
-    if (pitchInput) syncPitchUi(pitchInput.value);
     const coverForm = app.querySelector("[data-cover-form]");
     if (coverForm) {
+      initEffects(coverForm);
+      if (pitchInput) syncPitchUi(pitchInput.value);
       coverForm.addEventListener("submit", startCoverFromUi);
       coverForm.addEventListener("input", () => { ui.draftDirty = true; });
       coverForm.addEventListener("change", () => {

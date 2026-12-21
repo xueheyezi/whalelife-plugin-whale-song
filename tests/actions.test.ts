@@ -203,6 +203,8 @@ test("combined cover outputs expand into independent requests and keep processin
   await h.repo.update((state) => {
     state.voices.find((voice) => voice.id === BUILTIN_DFY_VOICE_ID)!.status = "ready";
   });
+  await actions.action("save-config", { patch: { effects: { leadGain: 1.12, roomDb: -33 } } }, LOCAL);
+  await assert.rejects(actions.action("save-config", { patch: { effects: { leadGain: 9 } } }, LOCAL), /范围/);
   await actions.action(
     "start-cover",
     {
@@ -213,6 +215,7 @@ test("combined cover outputs expand into independent requests and keep processin
       voice: { mode: "clip", seconds: 300 },
       processing: {
         vocalMode: "main_only",
+        effects: { roomDb: -50, stereo: false },
         pitch: 3,
         keepHarmony: false,
         eqDeblur: true,
@@ -227,6 +230,8 @@ test("combined cover outputs expand into independent requests and keep processin
   assert.equal(h.requests[1]?.clipDurationSec, 45);
   assert.equal(h.requests[2]?.clipDurationSec, 300);
   assert.ok(h.requests.every((request) => request.instrumental === false && request.deliverToQQ === false));
+  assert.ok(h.requests.every(r => r.effects?.leadGain === 1.12 && r.effects.roomDb === -50 && !r.effects.stereo));
+  assert.equal((await h.repo.read()).settings.effects.roomDb, -33);
 });
 
 test("training and runtime adapters receive host-selected directories and bounded inputs", async () => {
@@ -1049,6 +1054,26 @@ test("delete-track removes only the verified published artifact and its library 
   assert.equal(state.songs[0]?.id, "song-delete-1");
   assert.equal(state.jobs[0]?.trackId, trackId);
   await assert.rejects(stat(fixture.directory), { code: "ENOENT" });
+});
+
+test("delete-track removes stale cache aliases and preserves audio until the last reference", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "whale-song-shared-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const h = harness();
+  const actions = actionHarness(h.repo, h);
+  const owner = await trackFixture(root, "00000000-0000-4000-8000-000000000031");
+  const alias = { ...owner.track, id: "00000000-0000-4000-8000-000000000032", recipe: { cacheReused: true } };
+  await h.repo.update((state) => {
+    state.settings.directories.exports = root;
+    state.tracks.push(owner.track, alias);
+  });
+  await actions.action("delete-track", { trackId: owner.track.id }, LOCAL);
+  assert.equal((await stat(owner.filePath)).size, owner.bytes.wav.length);
+  await actions.action("delete-track", { trackId: alias.id }, LOCAL);
+  await assert.rejects(stat(owner.directory), { code: "ENOENT" });
+  await h.repo.update((state) => { state.tracks.push(structuredClone(alias)); });
+  await actions.action("delete-track", { trackId: alias.id }, LOCAL);
+  assert.equal((await h.repo.read()).tracks.length, 0);
 });
 
 test("delete-track rejects forged paths, changed files, extra files and missing IDs", async (t) => {

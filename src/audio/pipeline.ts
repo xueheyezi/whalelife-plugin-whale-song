@@ -15,6 +15,8 @@ import {
 } from "node:fs/promises";
 import { basename, join, relative, resolve } from "node:path";
 import { ProcessRunner, type ProcessRunResult } from "./runner.ts";
+import { renderStudioMix } from "./studio.ts";
+import { singingEffects } from "./effects.ts";
 import {
   cleanVocalCommand,
   clipCommand,
@@ -38,7 +40,7 @@ import {
   type CoverStage,
 } from "./types.ts";
 
-export const COVER_PIPELINE_VERSION = "1.1.0";
+export const COVER_PIPELINE_VERSION = "1.2.0";
 
 const STAGE_TIMEOUTS: Record<CoverStage, number> = {
   probe: 30_000,
@@ -150,7 +152,7 @@ export class CoverPipeline {
     }
     if (input.voice.kind === "rvc") {
       await verifyExpectedFile(input.voice.modelPath, input.voice.modelSha256, "RVC 模型", "convert");
-      if (input.voice.indexPath) {
+      if (input.voice.indexPath && input.voiceOptions.indexRate > 0) {
         await verifyExpectedFile(
           input.voice.indexPath,
           input.voice.indexSha256!,
@@ -241,50 +243,58 @@ export class CoverPipeline {
     }
 
     emit("postprocess", 68, "正在清理电音毛刺并对齐人声电平");
-    const clean = join(stageRoot, "lead_clean.wav");
-    await runCommand(
-      "postprocess",
-      cleanVocalCommand(input.toolchain, converted, clean, input.voiceOptions.preset),
-    );
-    await requireCommandOutput("postprocess", clean);
-    let leadForMix = clean;
+    const finalWavWork = join(stageRoot, "final.wav");
+    if (input.mix.effects && input.voice.kind === "rvc") {
+      await renderStudioMix({
+        input, stageRoot, converted, reference: leadForConversion,
+        instrumental: separatedInstrumental, harmony, output: finalWavWork,
+        run: runCommand, onMix: () => emit("mix", 84, "正在混合主唱、伴奏与和声"),
+      });
+    } else {
+      const clean = join(stageRoot, "lead_clean.wav");
+      await runCommand(
+        "postprocess",
+        cleanVocalCommand(input.toolchain, converted, clean, input.voiceOptions.preset),
+      );
+      await requireCommandOutput("postprocess", clean);
+      let leadForMix = clean;
 
-    if (input.mix.alignLeadToOriginal) {
-      const original = await runCommand("postprocess", measureLufsCommand(input.toolchain, leadForConversion));
-      const processed = await runCommand("postprocess", measureLufsCommand(input.toolchain, clean));
-      const originalLufs = parseIntegratedLufs(original.stderr);
-      const processedLufs = parseIntegratedLufs(processed.stderr);
-      if (originalLufs !== null && processedLufs !== null) {
-        const gainDb = Math.abs(originalLufs - processedLufs) >= 0.2 ? originalLufs - processedLufs : 0;
-        if (Math.abs(gainDb) >= 0.2) {
-          const normalized = join(stageRoot, "lead_norm.wav");
-          await runCommand(
-            "postprocess",
-            normalizeGainCommand(input.toolchain, clean, normalized, gainDb),
-          );
-          await requireCommandOutput("postprocess", normalized);
-          leadForMix = normalized;
+      if (input.mix.alignLeadToOriginal) {
+        const original = await runCommand("postprocess", measureLufsCommand(input.toolchain, leadForConversion));
+        const processed = await runCommand("postprocess", measureLufsCommand(input.toolchain, clean));
+        const originalLufs = parseIntegratedLufs(original.stderr);
+        const processedLufs = parseIntegratedLufs(processed.stderr);
+        if (originalLufs !== null && processedLufs !== null) {
+          const gainDb = Math.abs(originalLufs - processedLufs) >= 0.2 ? originalLufs - processedLufs : 0;
+          if (Math.abs(gainDb) >= 0.2) {
+            const normalized = join(stageRoot, "lead_norm.wav");
+            await runCommand(
+              "postprocess",
+              normalizeGainCommand(input.toolchain, clean, normalized, gainDb),
+            );
+            await requireCommandOutput("postprocess", normalized);
+            leadForMix = normalized;
+          }
         }
       }
-    }
 
-    emit("mix", 84, "正在混合新主唱、伴奏与原唱和声");
-    const finalWavWork = join(stageRoot, "final.wav");
-    await runCommand(
-      "mix",
-      mixCommand(input.toolchain, {
-        lead: leadForMix,
-        instrumental: separatedInstrumental,
-        harmony,
-        output: finalWavWork,
-        leadGain: input.mix.leadGain,
-        instrumentalGain: input.mix.instrumentalGain,
-        harmonyGain: input.mix.harmonyGain,
-        limiterLimit: input.mix.limiterLimit,
-        sampleRate: input.mix.sampleRate,
-        channels: input.mix.channels,
-      }),
-    );
+      emit("mix", 84, "正在混合新主唱、伴奏与原唱和声");
+      await runCommand(
+        "mix",
+        mixCommand(input.toolchain, {
+          lead: leadForMix,
+          instrumental: separatedInstrumental,
+          harmony,
+          output: finalWavWork,
+          leadGain: input.mix.leadGain,
+          instrumentalGain: input.mix.instrumentalGain,
+          harmonyGain: input.mix.harmonyGain,
+          limiterLimit: input.mix.limiterLimit,
+          sampleRate: input.mix.sampleRate,
+          channels: input.mix.channels,
+        }),
+      );
+    }
     await requireCommandOutput("mix", finalWavWork);
 
     emit("export", 90, "正在验证成品 WAV");
@@ -576,13 +586,14 @@ function validateInput(input: CoverInput): void {
   ) {
     throw new AudioPipelineError("INVALID_INPUT", "说话人编号无效。");
   }
-  if (input.voiceOptions.indexRate < 0 || input.voiceOptions.indexRate > 1) {
+  if (input.mix.effects) singingEffects(input.mix.effects);
+  if (!Number.isFinite(input.voiceOptions.indexRate) || input.voiceOptions.indexRate < 0 || input.voiceOptions.indexRate > 1) {
     throw new AudioPipelineError("INVALID_INPUT", "索引混合比例必须在 0 到 1 之间。");
   }
-  if (input.voiceOptions.protect < 0 || input.voiceOptions.protect > 0.5) {
+  if (!Number.isFinite(input.voiceOptions.protect) || input.voiceOptions.protect < 0 || input.voiceOptions.protect > 0.5) {
     throw new AudioPipelineError("INVALID_INPUT", "清辅音保护比例必须在 0 到 0.5 之间。");
   }
-  if (input.voiceOptions.rmsMixRate < 0 || input.voiceOptions.rmsMixRate > 1) {
+  if (!Number.isFinite(input.voiceOptions.rmsMixRate) || input.voiceOptions.rmsMixRate < 0 || input.voiceOptions.rmsMixRate > 1) {
     throw new AudioPipelineError("INVALID_INPUT", "响度混合比例必须在 0 到 1 之间。");
   }
   if (!["clean", "natural", "none"].includes(input.voiceOptions.preset)) {
