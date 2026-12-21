@@ -87,8 +87,6 @@ export interface SettingsPatch {
   keepHarmony?: boolean;
   eqAndDeartifact?: boolean;
   loudnessTarget?: boolean;
-  siteUrl?: string;
-  randomSearchTerms?: string[];
   lan?: Partial<PluginSettings["lan"]>;
 }
 
@@ -182,28 +180,6 @@ export function applySettingsPatch(
   }
   if (patch.loudnessTarget !== undefined) {
     next.loudnessTarget = boolean(patch.loudnessTarget, "响度对齐");
-  }
-  if (patch.siteUrl !== undefined) {
-    if (typeof patch.siteUrl !== "string") throw new Error("音乐网站地址必须是文字。");
-    let url: URL;
-    try {
-      url = new URL(patch.siteUrl.trim());
-    } catch {
-      throw new Error("音乐网站地址格式无效。");
-    }
-    if (url.protocol !== "https:" || url.username || url.password || url.port) {
-      throw new Error("音乐网站地址必须是标准 HTTPS 地址，不能包含账号、密码或自定义端口。");
-    }
-    if (url.href.length > 500) throw new Error("音乐网站地址过长。");
-    const clean = `${url.origin}${url.pathname}`;
-    next.siteUrl =
-      ["www.jbsou.cn", "jbsou.cn"].includes(url.hostname) ? "https://www.jbsou.cn/" : clean;
-  }
-  if (patch.randomSearchTerms !== undefined) {
-    if (!Array.isArray(patch.randomSearchTerms)) throw new Error("随机歌曲关键词必须是数组。");
-    const terms = patch.randomSearchTerms.map((term) => cleanName(term, "随机歌曲关键词", 40));
-    if (!terms.length || terms.length > 20) throw new Error("随机歌曲关键词需要 1–20 项。");
-    next.randomSearchTerms = [...new Set(terms)];
   }
   if (patch.lan !== undefined) {
     const lan = object(patch.lan, "局域网设置");

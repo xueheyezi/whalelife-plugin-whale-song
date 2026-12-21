@@ -116,7 +116,7 @@ test("four directory destinations are separate and never guessed as browser path
     assert.match(css + js, new RegExp(key));
   }
   assert.match(js, /工具安装目录/);
-  assert.match(js, /原曲下载目录/);
+  assert.match(js, /原曲保存目录/);
   assert.match(js, /成品导出目录/);
   assert.match(js, /音色模型目录/);
   assert.match(js, /directoryForm\("voices"/);
@@ -227,19 +227,10 @@ test("training steps expose the confirmed default, range and presets", () => {
   assert.match(js, /预计约 <span data-estimate-minutes>/);
 });
 
-test("music website flow is bound to the reviewed jbsou adapter", () => {
-  assert.match(js, /function isJbsouUrl/);
-  assert.match(js, /url\.hostname === "jbsou\.cn" \|\| url\.hostname === "www\.jbsou\.cn"/);
-  assert.match(js, /url\.protocol === "https:"/);
-  assert.match(js, /这个网站尚未适配/);
-  assert.match(js, /runAction\("search-jbsou"/);
-  assert.match(js, /runAction\("import-song"/);
-  assert.match(js, /不保存账号、密码或个人 Cookie/);
-  assert.match(js, /浏览器自动化或账号 Cookie 猜测接口/);
-  assert.match(js, /来源提供时还会显示时长与质量/);
-  assert.match(js, /result\.durationSec \?\? result\.duration/);
-  assert.match(js, /时长待检测/);
-  assert.match(js, /result\.quality/);
+test("cover studio accepts only local song inputs", () => {
+  assert.doesNotMatch(js, /search-jbsou|data-import-search|data-site-search-form|jbsou\.cn/);
+  assert.match(js, /data-pick-song-folder/);
+  assert.match(js, /runAction\("import-local-song"/);
 });
 
 test("cover studio exposes independent outputs and audio processing choices", () => {

@@ -39,7 +39,7 @@
   ];
   const DIRECTORY_META = {
     tools: { label: "工具下载与安装目录", defaultHint: "默认应用数据目录\\tools", icon: "download" },
-    downloads: { label: "原曲下载目录", defaultHint: "默认应用数据目录\\songs", icon: "folder" },
+    downloads: { label: "原曲保存目录", defaultHint: "默认应用数据目录\\songs", icon: "folder" },
     exports: { label: "成品导出目录", defaultHint: "默认应用数据目录\\exports", icon: "export" },
     voices: { label: "音色模型目录", defaultHint: "默认应用数据目录\\voices", icon: "mic" },
   };
@@ -106,13 +106,6 @@
 
   const ui = {
     sourceTab: "file",
-    searchProvider: "netease",
-    siteUrl: "",
-    searchQuery: "",
-    searchResults: [],
-    selectedResultId: "",
-    searching: false,
-    importing: "",
     songImporting: false,
     songImportProgress: 0,
     trainingName: "我的新声音",
@@ -1648,7 +1641,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
             <div class="directory-section-head"><strong id="dirTitle">下载与保存位置</strong><span>${canPaths ? "未设置时沿用主机默认目录，也可在首次安装前更改" : "远端会话已隐藏主机路径"}</span></div>
             ${canPaths ? `<div class="directory-grid">
               ${directoryForm("tools", "工具安装目录", "Python、FFmpeg 的受控安装位置。", state.paths.tools, "默认应用数据目录\\components", runtimeLocked)}
-              ${directoryForm("downloads", "原曲下载目录", "本地导入和网站下载的原始音频。", state.paths.downloads, "默认应用数据目录\\songs")}
+              ${directoryForm("downloads", "原曲保存目录", "保存从本地导入的原始音频。", state.paths.downloads, "默认应用数据目录\\songs")}
               ${directoryForm("exports", "成品导出目录", "整首、片段与可播放文件的最终输出。", state.paths.exports, "默认应用数据目录\\exports")}
               ${directoryForm("voices", "音色模型目录", "自训音色的模型、索引与试听文件。", state.paths.voices, "默认应用数据目录\\voices")}
             </div>` : `<div class="info-box">手机或局域网会话不能查看、修改主机的绝对目录。请回到主机上的 WhaleLife 页面配置。</div>`}
@@ -1998,7 +1991,6 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     const selectedVoice = readyVoices.find((voice) => voice.id === ui.selectedVoiceId) ?? readyVoices[0];
     const selectedSong = songs.find((song) => String(song.id) === String(selectedSongId)) ?? songs[0];
     const sourceTabs = [
-      ["site", "link", "网站链接"],
       ["file", "file", "本地文件"],
       ["folder", "folder", "本地文件夹"],
     ];
@@ -2024,7 +2016,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         <div>
           <div class="eyebrow">创作室</div>
           <h1>选一首歌，让大肥鱼开唱。</h1>
-          <p>网站搜索、本地音频和文件夹都可以用；声音处理会随选择实时更新。</p>
+          <p>选择有权使用的本地音频或文件夹；声音处理会随选择实时更新。</p>
           <div class="create-health">
             <span class="dark-pill" data-create-effective-backend="${esc(backend.effectiveBackend)}"><span class="env-dot"></span>${esc(environmentLabel)}</span>
             ${viewState.qq.version ? `<span class="dark-pill">官方 QQ 插件 v${esc(viewState.qq.version)}</span>` : ""}
@@ -2040,12 +2032,12 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         <div class="create-main studio-stack-a">
           <article class="import-card source-panel-a">
             <div class="import-head">
-              <div><h2>选择原曲</h2><p>可搜索音乐网站，也可选择本地音频。</p></div>
+              <div><h2>选择原曲</h2><p>从文件、文件夹或已有的本地曲库选歌。</p></div>
               <div class="import-tabs" role="tablist" aria-label="歌曲来源">
                 ${sourceTabs.map(([value, iconName, label]) => `<button class="import-tab ${ui.sourceTab === value ? "active" : ""}" type="button" data-source-tab="${value}" role="tab" aria-selected="${ui.sourceTab === value}">${icon(iconName)}${label}</button>`).join("")}
               </div>
             </div>
-            ${ui.sourceTab === "site" ? renderSiteSource() : renderLocalSource(songs, ui.sourceTab === "folder" ? "folder" : "file")}
+            ${renderLocalSource(songs, ui.sourceTab === "folder" ? "folder" : "file")}
             ${renderCurrentSource(songs, selectedSong)}
           </article>
 
@@ -2160,7 +2152,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
   }
 
   function renderLocalSource(songs, mode = "file") {
-    const imported = songs.filter((song) => ["local", "upload", "folder"].includes(String(song.source ?? "").toLowerCase()));
+    const imported = songs; // Existing library entries already refer to local files, including legacy imports.
     const mobile = matchMedia("(max-width:760px)").matches;
     const fromFolder = mode === "folder";
     const processingCopy = coverImportProcessingCopy(coverBackendMeta(viewState));
@@ -2184,112 +2176,12 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     </div>`;
   }
 
-  function renderSiteSource() {
-    const results = ui.searchResults;
-    const enteredUrl = ui.siteUrl || viewState.config.siteUrl || "";
-    const supported = isJbsouUrl(enteredUrl);
-    const downloadPath = viewState.remote ? "主机私有路径已隐藏" : viewState.paths.downloads || "主机默认目录";
-    const providers = [
-      ["netease", "网易云"],
-      ["qq", "QQ 音乐"],
-      ["kugou", "酷狗"],
-      ["kuwo", "酷我"],
-    ];
-    return `<div class="import-panel site-import-panel"><div class="site-builder site-builder-a">
-      <div class="site-url-block">
-        <div class="site-url-head">
-          <div><label for="siteUrlInput">音乐网站地址</label><p>使用你常去的公开音乐搜索网站；第一版启用经过核验的 <strong>jbsou.cn</strong> 适配器。</p></div>
-          <button class="site-quick-fill" type="button" data-fill-jbsou>${icon("link")}填入煎饼音乐</button>
-        </div>
-        <form class="site-url-form" data-site-url-form>
-          <input id="siteUrlInput" name="url" type="url" autocomplete="off" placeholder="https://www.jbsou.cn/" value="${esc(enteredUrl)}" required>
-          <button type="submit">${icon("check")}${enteredUrl ? "更新并适配" : "适配网站"}</button>
-        </form>
-      </div>
-
-      <div class="site-adapter-state">${enteredUrl && !supported
-        ? `<div class="error-box">${icon("alert")}<span><b>这个网站尚未适配。</b> 可以保存地址，但不能搜索或下载；不会借助浏览器自动化或账号 Cookie 猜测接口。</span></div>`
-        : supported
-          ? `<div class="success-box">${icon("check")}<span><b>jbsou.cn 适配器已就绪</b><small>选择音源并搜索；签名地址会由主机重新核对。</small></span></div>`
-          : `<div class="site-status">${icon("info")}<span><b>先填写音乐网站地址</b><small>适配完成后即可在下方搜索歌曲。</small></span></div>`}</div>
-
-      <form class="site-search-row-a" data-site-search-form>
-        <label class="visually-hidden" for="siteProvider">音乐来源</label>
-        <select id="siteProvider" name="provider">${providers.map(([value, label]) => `<option value="${value}" ${ui.searchProvider === value ? "selected" : ""}>${label}</option>`).join("")}</select>
-        <label class="visually-hidden" for="siteQuery">歌曲名称或关键词</label>
-        <input id="siteQuery" name="query" type="search" autocomplete="off" placeholder="输入歌名或歌手" value="${esc(ui.searchQuery)}" required ${supported ? "" : "disabled"}>
-        <button type="submit" ${ui.searching || !supported ? "disabled" : ""}>${icon("search")}${ui.searching ? "搜索中…" : supported ? "搜索" : "先适配网站"}</button>
-      </form>
-
-      ${ui.searching ? `<div class="site-status">${icon("clock")}<span><strong>正在调用 jbsou.cn 适配器</strong><small>主机正在请求站点搜索，并为下载结果建立短期会话…</small></span></div>` : ""}
-      ${results.length
-        ? `<div class="site-results-head"><span>${results.length} 个搜索结果</span><span>来自 jbsou.cn</span></div><div class="site-results">${results.map((result) => renderSearchResult(result)).join("")}</div>`
-        : ui.searchQuery && !ui.searching
-          ? `<div class="site-status">${icon("info")}<span><strong>没有可下载结果</strong><small>可以换一个关键词或音源。</small></span></div>`
-          : supported
-            ? `<div class="site-status">${icon("search")}<span><strong>填写歌名即可搜索</strong><small>结果会显示歌名和歌手；来源提供时还会显示时长与质量，音频类型与大小由主机在下载后校验。</small></span></div>`
-            : ""}
-
-      <div class="site-directory-line">
-        <span>${icon("folder")}</span>
-        <div><small>原曲下载目录</small><code title="${esc(downloadPath)}">${esc(downloadPath)}</code></div>
-        ${viewState.remote
-          ? `<span class="host-only-tag">主机只读</span>`
-          : inlineDirectoryForm("downloads", "原曲下载目录", viewState.paths.downloads, "主机绝对路径", "更改目录")}
-      </div>
-      <p class="site-privacy-note">${icon("info")}不保存账号、密码或个人 Cookie；站点自己的匿名短期访客会话只留在主机内存。仅搜索和下载你有权使用的公开内容。</p>
-    </div></div>`;
-  }
-
-  function isJbsouUrl(value) {
-    try {
-      const url = new URL(String(value));
-      return url.protocol === "https:" && !url.username && !url.password && (url.hostname === "jbsou.cn" || url.hostname === "www.jbsou.cn");
-    } catch {
-      return false;
-    }
-  }
-
-  function renderSearchResult(result) {
-    const resultId = String(result.id ?? result.key ?? result.songid ?? "");
-    const selected = resultId && resultId === String(ui.selectedResultId);
-    const durationSec = Number(result.durationSec ?? result.duration);
-    const durationText = Number.isFinite(durationSec) && durationSec > 0 ? formatTime(durationSec) : "时长待检测";
-    return `<button class="search-result site-result ${selected ? "selected active" : ""}" type="button" data-select-search="${idAttr(resultId)}" aria-pressed="${selected}">
-      <span class="result-icon site-result-icon">${icon("audio-lines")}</span>
-      <span class="result-copy site-result-copy"><b>${esc(result.title ?? result.name)}</b><span>${esc(result.artist ?? "")} · ${esc(result.providerName ?? result.provider ?? ui.searchProvider)}${result.quality ? ` · ${esc(result.quality)}` : ""}</span></span>
-      <span class="site-result-meta"><b>${durationText}</b>${result.size ? esc(result.size) : "可下载"}</span>
-    </button>`;
-  }
-
   function renderCurrentSource(songs, selected = songs.find((song) => String(song.id) === String(ui.selectedSongId)) ?? null) {
-    if (selected && computedSelectedSearchIsSame(selected) && ui.sourceTab === "site") {
-      const searchResult = ui.searchResults.find((result) => String(result.id ?? result.key ?? result.songid) === String(ui.selectedResultId));
-      return `<div class="selected-track source-current">
-        <div class="cover-art art-${songCoverTone(selected, songs.indexOf(selected))}"><span class="art-word">SONG</span></div>
-        <div class="selected-copy"><strong>${esc(selected.title ?? selected.name)}</strong><span>${esc(selected.artist || "原始音频已由主机保存并校验")} · ${formatTime(selected.durationSec)} · 当前创作原曲</span></div>
-        <span class="selected-source">${searchResult ? "已下载校验" : "网站来源"}</span>
-        ${searchResult ? `<button class="site-download-btn" type="button" data-import-search="${idAttr(ui.selectedResultId)}" ${ui.importing ? "disabled" : ""}>${ui.importing ? "下载中…" : "下载并设为原曲"}</button>` : ""}
-      </div>`;
-    }
-    if (ui.sourceTab === "site" && ui.selectedResultId) {
-      const selectedResult = ui.searchResults.find((result) => String(result.id ?? result.key ?? result.songid) === String(ui.selectedResultId));
-      if (selectedResult) {
-        return `<div class="site-download-box" data-site-download-box>
-          <div class="site-download-copy"><b>${esc(selectedResult.title ?? selectedResult.name)}</b><span>${esc(selectedResult.artist ?? "")} · 下载前会把短期签名地址重新核对并校验音频类型。</span></div>
-          <button class="site-download-btn" type="button" data-import-search="${idAttr(ui.selectedResultId)}" ${ui.importing ? "disabled" : ""}>${icon(ui.importing ? "clock" : "download")}${ui.importing ? "下载校验中…" : "下载并设为原曲"}</button>
-        </div>`;
-      }
-    }
     return selected ? `<div class="selected-track source-current">
       <div class="cover-art art-${songCoverTone(selected, songs.indexOf(selected))}"><span class="art-word">SONG</span></div>
       <div class="selected-copy"><strong>${esc(selected.title ?? selected.name)}</strong><span>${esc(selected.artist || String(selected.source ?? "本地来源"))} · ${formatTime(selected.durationSec)} · 当前创作原曲</span></div>
-      <span class="selected-source">${esc(selected.source === "folder" ? "本地文件夹" : selected.source === "site" ? "网站下载" : "本地音频")}</span>
-    </div>` : `<div class="site-status"><strong>还没有选择原曲</strong>先选择本地音频、本地文件夹，或去网站搜索下载。</div>`;
-  }
-
-  function computedSelectedSearchIsSame(selected) {
-    return String(selected.importedSearchId ?? "") !== "" && String(selected.importedSearchId) === String(ui.selectedResultId);
+      <span class="selected-source">${esc(selected.source === "folder" ? "本地文件夹" : "本地音频")}</span>
+    </div>` : `<div class="site-status"><strong>还没有选择原曲</strong>请选择有权使用的本地音频或文件夹。</div>`;
   }
 
   function renderPlayer() {
@@ -2761,7 +2653,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     return {
       queued: "等待中",
       resolving: "查找原曲",
-      searching: "站内搜索",
+      searching: "查找本地原曲",
       downloading: "下载校验中",
       running: "制作中",
       training: "训练中",
@@ -2932,7 +2824,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     pollTimer = window.setInterval(() => {
       if (!viewState) return;
       const enginePolling = viewState.externalEngine.status === "checking" || viewState.externalEngine.busy;
-      if (hasUnsettledJobs(viewState) || ui.searching || ui.trainingUploading || ui.runtimeInstall || enginePolling) void pollNow();
+      if (hasUnsettledJobs(viewState) || ui.trainingUploading || ui.runtimeInstall || enginePolling) void pollNow();
     }, 3000);
   }
 
@@ -3544,75 +3436,6 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     });
   }
 
-  async function startSiteSearch(event) {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const data = new FormData(form);
-    const query = String(data.get("query") ?? "").trim();
-    const provider = String(data.get("provider") ?? "netease");
-    if (!query) return;
-    ui.searchQuery = query;
-    ui.searchProvider = provider;
-    ui.searching = true;
-    ui.searchResults = [];
-    ui.selectedResultId = "";
-    renderStage({ restoreFocus: true });
-    try {
-      const response = await runAction("search-jbsou", {
-        query,
-        provider,
-        siteUrl: ui.siteUrl || viewState.config.siteUrl || "https://www.jbsou.cn/",
-        page: 1,
-      });
-      const result = response.result ?? response;
-      ui.searchResults = (Array.isArray(result) ? result : result.results ?? result.items ?? []).map((item, index) => ({
-        ...item,
-        id: String(item.id ?? item.key ?? item.songid ?? `${provider}:${index}`),
-      }));
-      ui.notice = "";
-      if (!ui.searchResults.length) toast("站点返回了空结果。");
-    } catch (error) {
-      ui.searchResults = [];
-      ui.notice = error.message;
-      toast(error.message, "error");
-    } finally {
-      ui.searching = false;
-      renderStage({ restoreFocus: true });
-    }
-  }
-
-  async function importSelectedSearchResult(resultId) {
-    const result = ui.searchResults.find((item) => String(item.id ?? item.key ?? item.songid) === String(resultId));
-    if (!result) return;
-    ui.importing = String(resultId);
-    renderStage({ restoreFocus: true });
-    try {
-      await runAction("import-song", {
-        resultId: String(result.id ?? result.key ?? result.songid),
-        resultKey: String(result.resultKey ?? result.key ?? result.songid ?? ""),
-        provider: ui.searchProvider,
-        query: ui.searchQuery,
-        title: String(result.title ?? result.name ?? ""),
-        artist: String(result.artist ?? ""),
-        siteUrl: ui.siteUrl || viewState.config.siteUrl || "https://www.jbsou.cn/",
-      });
-      await getState();
-      const matched = viewState.songs.find((song) => String(song.importedSearchId ?? "") === String(resultId))
-        ?? viewState.songs.find((song) => String(song.title ?? song.name ?? "") === String(result.title ?? result.name ?? ""))
-        ?? viewState.songs[viewState.songs.length - 1];
-      if (matched) ui.selectedSongId = String(matched.id);
-      ui.notice = "";
-      toast("歌曲已下载、校验并设为原曲。");
-    } catch (error) {
-      ui.notice = error.message;
-      toast(error.message, "error");
-    } finally {
-      ui.importing = "";
-      ui.draftDirty = false;
-      renderStage({ restoreFocus: true });
-    }
-  }
-
   async function sendCurrentTrack(format) {
     const track = viewState.tracks.find((item) => item.id === ui.currentTrackId);
     if (!track) return;
@@ -3855,7 +3678,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     }
     if (!downloadsDirectoryConfigured()) {
       focusDownloadsDirectory();
-      toast("请先选择并保存原曲下载目录，安装包会先下载到那里。", "error");
+      toast("请先选择并保存原曲保存目录，安装包会先下载到那里。", "error");
       return;
     }
     if (ui.runtimeInstall) {
@@ -3963,7 +3786,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     }
     if (!downloadsDirectoryConfigured()) {
       focusDownloadsDirectory();
-      toast("请先选择并保存原曲下载目录，安装包会先下载到那里。", "error");
+      toast("请先选择并保存原曲保存目录，安装包会先下载到那里。", "error");
       return;
     }
     const missing = viewState.components.filter((component) => isManagedRuntimeComponent(component) && component.status !== "ready");
@@ -4588,7 +4411,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     app.querySelectorAll("[data-focus-downloads]").forEach((button) => {
       button.addEventListener("click", () => {
         focusDownloadsDirectory();
-        toast("先填写原曲下载目录并保存，再返回上方安装或修复。");
+        toast("先填写原曲保存目录并保存，再返回上方安装或修复。");
       });
     });
     app.querySelector("[data-pick-training-audio]")?.addEventListener("click", () => {
@@ -4605,32 +4428,6 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     app.querySelector("[data-pick-song-folder]")?.addEventListener("click", () => {
       configureTrainingInputs();
       localSongFolderInput.click();
-    });
-    app.querySelector("[data-fill-jbsou]")?.addEventListener("click", () => {
-      ui.siteUrl = "https://www.jbsou.cn/";
-      const input = document.getElementById("siteUrlInput");
-      if (input) input.value = ui.siteUrl;
-    });
-    app.querySelector("[data-site-url-form]")?.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const url = String(new FormData(event.currentTarget).get("url") ?? "").trim();
-      ui.siteUrl = url;
-      await withBusy("save-site", async () => {
-        await runAction("save-config", { patch: { siteUrl: url }, siteUrl: url });
-        await getState();
-        ui.notice = "";
-        toast("网站地址已保存；站内搜索只使用已核验的适配器。");
-      });
-    });
-    app.querySelector("[data-site-search-form]")?.addEventListener("submit", startSiteSearch);
-    app.querySelectorAll("[data-select-search]").forEach((button) => {
-      button.addEventListener("click", () => {
-        ui.selectedResultId = button.dataset.selectSearch;
-        renderStage({ restoreFocus: false });
-      });
-    });
-    app.querySelectorAll("[data-import-search]").forEach((button) => {
-      button.addEventListener("click", () => importSelectedSearchResult(button.dataset.importSearch));
     });
     app.querySelectorAll("[data-select-song]").forEach((button) => {
       button.addEventListener("click", () => {

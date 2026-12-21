@@ -69,7 +69,7 @@ async function fixture(
     id: "song-1",
     title: "夜航",
     artist: "测试歌手",
-    source: "jbsou",
+    source: "local",
     filename: "night.mp3",
     hostPath: sourceFile,
     extension: ".mp3",
@@ -91,7 +91,7 @@ async function fixture(
       msstConfigPath: config,
       msstModelPath: model,
     };
-    state.settings.randomSearchTerms = ["夜航", "海风"];
+
   });
   const calls = {
     find: [] as Array<Parameters<SongSource["findOrAcquire"]>[0]>,
@@ -99,14 +99,14 @@ async function fixture(
     pipeline: [] as unknown[],
   };
   const source = {
-    supportedSite: () => "jbsou" as const,
+
     async findOrAcquire(options: Parameters<SongSource["findOrAcquire"]>[0]) {
       calls.find.push(structuredClone(options));
-      return { asset, matched: "jbsou" as const, reused: false };
+      return { asset, matched: "local" as const, reused: false };
     },
     async acquireRandom(options: Parameters<SongSource["acquireRandom"]>[0]) {
       calls.random.push(structuredClone(options));
-      return { asset, matched: "jbsou" as const, reused: false };
+      return { asset, matched: "local" as const, reused: false };
     },
   } as unknown as SongSource;
   const pipeline = {
@@ -207,7 +207,7 @@ test("a named QQ or web request reuses the selected songs directory and finds a 
     cancelRequested: false,
     request: request({
       songQuery: "夜航",
-      siteUrl: "https://www.jbsou.cn/",
+
     }),
   };
   const result = await coordinator.run(job, progress());
@@ -499,7 +499,7 @@ test("a free-choice QQ request scans the local library first and forwards config
   assert.equal(calls.find.length, 0);
   assert.equal(calls.random.length, 1);
   assert.equal(calls.random[0]?.localDirectory, songs);
-  assert.deepEqual(calls.random[0]?.searchTerms, ["夜航", "海风"]);
+  assert.equal("searchTerms" in calls.random[0]!, false);
   assert.deepEqual(
     (calls.pipeline[0] as { selection: unknown }).selection,
     { kind: "clip", startSec: 45, durationSec: 30 },
@@ -619,7 +619,7 @@ test("external execution skips local runtime resolution and publishes the extern
     cancelRequested: false,
     request: request({
       songQuery: "夜航",
-      siteUrl: "https://www.jbsou.cn/",
+
       outputKind: "full",
     }),
     execution: { backend: "external" as const, configId: "config-ext-001" },

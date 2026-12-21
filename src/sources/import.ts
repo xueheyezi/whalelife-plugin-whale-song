@@ -7,14 +7,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { link, mkdir, rename, stat, unlink } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
-import { Readable, Transform } from "node:stream";
+import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import {
-  JbsouClient,
-  rankRemoteSongs,
-  resolveSupportedSiteUrl,
-  scoreRemoteSong,
-} from "./jbsou.ts";
 import {
   findBestLocalSong,
   pickRandomLocalSong,
@@ -26,8 +20,6 @@ import {
   SourceError,
   abortError,
   type LocalSong,
-  type MusicProvider,
-  type RemoteSong,
   type SongAsset,
 } from "./types.ts";
 
@@ -39,7 +31,6 @@ export type DurationProbe = (
 ) => Promise<number | null>;
 
 export type SongSourceOptions = {
-  jbsou?: JbsouClient;
   probeDuration?: DurationProbe;
   random?: () => number;
   maxLocalBytes?: number;
@@ -47,7 +38,7 @@ export type SongSourceOptions = {
 
 export type AcquireResult = {
   asset: SongAsset;
-  matched: "local" | "jbsou";
+  matched: "local";
   reused: boolean;
 };
 
@@ -55,52 +46,26 @@ export type AcquireQueryOptions = {
   query: string;
   destinationDir: string;
   localDirectory?: string;
-  providers?: readonly MusicProvider[];
   signal?: AbortSignal;
 };
 
 /**
  * One deep interface for all song inputs. Browser callers submit selections;
- * the host performs path access, site search and downloads.
+ * the host performs local path access and content-addressed imports.
  */
 export class SongSource {
-  readonly #jbsou: JbsouClient;
   readonly #probeDuration?: DurationProbe;
   readonly #random: () => number;
   readonly #maxLocalBytes: number;
 
   constructor(options: SongSourceOptions = {}) {
-    this.#jbsou = options.jbsou ?? new JbsouClient();
     this.#probeDuration = options.probeDuration;
     this.#random = options.random ?? Math.random;
     this.#maxLocalBytes = options.maxLocalBytes ?? DEFAULT_MAX_LOCAL_BYTES;
   }
 
-  supportedSite(value: string): "jbsou" {
-    return resolveSupportedSiteUrl(value).adapter;
-  }
-
   async scanLocal(directory: string, recursive = false): Promise<LocalSong[]> {
     return scanLocalAudioDirectory(directory, { recursive });
-  }
-
-  async searchSite(
-    query: string,
-    options: {
-      siteUrl?: string;
-      provider?: MusicProvider;
-      page?: number;
-      signal?: AbortSignal;
-    } = {},
-  ): Promise<{ adapter: "jbsou"; songs: RemoteSong[] }> {
-    if (options.siteUrl !== undefined) this.supportedSite(options.siteUrl);
-    const songs = await this.#jbsou.search(query, {
-      provider: options.provider,
-      page: options.page,
-      signal: options.signal,
-    });
-    const ranked = rankRemoteSongs(query, songs);
-    return { adapter: "jbsou", songs: ranked.length ? ranked : songs };
   }
 
   async importLocalFile(
@@ -133,38 +98,7 @@ export class SongSource {
     }
   }
 
-  async importRemote(
-    song: RemoteSong,
-    destinationDir: string,
-    options: { signal?: AbortSignal } = {},
-  ): Promise<SongAsset> {
-    if (options.signal?.aborted) throw abortError(options.signal);
-    const audio = await this.#jbsou.download(song, { signal: options.signal });
-    const stem = sanitizeFileStem(
-      [song.title, song.artist].filter(Boolean).join(" - "),
-      song.title || "歌曲",
-    );
-    const asset = await this.#publishBytes(
-      audio.bytes,
-      {
-        title: song.title,
-        artist: song.artist,
-        source: "jbsou",
-        filenameStem: stem,
-        extension: audio.extension,
-        mime: audio.mime,
-        sha256: audio.sha256,
-      },
-      destinationDir,
-      options.signal,
-    );
-    return asset.asset;
-  }
-
-  /**
-   * Finds a local match first. When absent, searches enabled public providers
-   * and downloads the deterministic best match.
-   */
+  /** Match by name in the local library; never fall back to a network source. */
   async findOrAcquire(options: AcquireQueryOptions): Promise<AcquireResult> {
     const query = options.query.trim();
     if (!query) throw new SourceError("not_found", "请告诉鲸鱼想唱的歌名。");
@@ -185,40 +119,12 @@ export class SongSource {
         excluded.add(hit.hostPath);
       }
     }
-    const providers = options.providers?.length
-      ? [...new Set(options.providers)]
-      : (["netease", "qq", "kugou", "kuwo"] as const);
-    const failures: SourceError[] = [];
-    for (const provider of providers) {
-      if (options.signal?.aborted) throw abortError(options.signal);
-      try {
-        const found = await this.#jbsou.search(query, { provider, signal: options.signal });
-        const ranked = rankRemoteSongs(query, found).filter((item) => scoreRemoteSong(query, item) > 0);
-        if (!ranked.length) continue;
-        const asset = await this.importRemote(ranked[0], options.destinationDir, options);
-        return { asset, matched: "jbsou", reused: false };
-      } catch (error) {
-        if (options.signal?.aborted) throw abortError(options.signal);
-        if (error instanceof SourceError) {
-          if (isTerminalSourceFailure(error)) throw error;
-          failures.push(error);
-        }
-        else failures.push(new SourceError("network", "搜索歌曲时发生错误。", { cause: error }));
-      }
-    }
-    const detail = failures.find((error) => error.code === "network")?.message;
-    throw new SourceError("not_found", detail ? `没有找到可下载的「${query}」：${detail}` : `没有找到可下载的「${query}」。`);
+    throw new SourceError("not_found", `本地曲库未找到「${query}」。请先在创作室导入有权使用的音频。`);
   }
 
-  /**
-   * Implements QQ's “随便唱个片段”: reuse a local song when present; otherwise
-   * choose one configured search term and one real search result at random.
-   */
   async acquireRandom(options: {
     destinationDir: string;
     localDirectory?: string;
-    searchTerms?: readonly string[];
-    providers?: readonly MusicProvider[];
     signal?: AbortSignal;
   }): Promise<AcquireResult> {
     if (options.signal?.aborted) throw abortError(options.signal);
@@ -238,41 +144,7 @@ export class SongSource {
         excluded.push(hit.hostPath);
       }
     }
-    const terms = (options.searchTerms ?? []).map((term) => term.trim()).filter(Boolean);
-    if (!terms.length) {
-      throw new SourceError("not_found", "歌库是空的，也没有配置随机选歌关键词。请先在创作室导入一首歌。");
-    }
-    const order = [...terms];
-    for (let i = order.length - 1; i > 0; i -= 1) {
-      const j = Math.floor(Math.min(0.999999999, Math.max(0, this.#random())) * (i + 1));
-      [order[i], order[j]] = [order[j], order[i]];
-    }
-    const providers = options.providers?.length
-      ? [...new Set(options.providers)]
-      : (["netease", "qq", "kugou", "kuwo"] as const);
-    let lastError: SourceError | undefined;
-    for (const term of order) {
-      for (const provider of providers) {
-        try {
-          const found = await this.#jbsou.search(term, { provider, signal: options.signal });
-          const pool = rankRemoteSongs(term, found);
-          if (!pool.length) continue;
-          const index = Math.floor(Math.min(0.999999999, Math.max(0, this.#random())) * pool.length);
-          const asset = await this.importRemote(pool[index], options.destinationDir, options);
-          return { asset, matched: "jbsou", reused: false };
-        } catch (error) {
-          if (options.signal?.aborted) throw abortError(options.signal);
-          if (error instanceof SourceError) {
-            if (isTerminalSourceFailure(error)) throw error;
-            lastError = error;
-          }
-        }
-      }
-    }
-    throw new SourceError(
-      "not_found",
-      lastError?.message ? `暂时没能随机找到歌曲：${lastError.message}` : "暂时没能随机找到歌曲。",
-    );
+    throw new SourceError("not_found", "本地曲库没有可用音频。请先在创作室导入有权使用的原曲。");
   }
 
   async #copyLocal(
@@ -342,29 +214,6 @@ export class SongSource {
       if (signal?.aborted) throw abortError(signal);
       return false;
     }
-  }
-
-  async #publishBytes(
-    bytes: Uint8Array,
-    metadata: PublishMetadata,
-    destinationDir: string,
-    signal?: AbortSignal,
-  ): Promise<{ asset: SongAsset; reused: boolean }> {
-    if (signal?.aborted) throw abortError(signal);
-    await ensureDirectory(destinationDir);
-    const temp = join(destinationDir, `.import-${randomUUID()}.part`);
-    try {
-      await pipeline(
-        readableFromBytes(bytes),
-        createWriteStream(temp, { flags: "wx" }),
-        signal ? { signal } : {},
-      );
-    } catch (error) {
-      await unlink(temp).catch(() => {});
-      if (signal?.aborted) throw abortError(signal);
-      throw new SourceError("storage", "无法保存下载的歌曲。", { cause: error });
-    }
-    return await this.#publishTemp(temp, metadata, destinationDir, signal);
   }
 
   async #publishTemp(
@@ -447,7 +296,7 @@ export class SongSource {
 type PublishMetadata = {
   title: string;
   artist: string;
-  source: "local" | "jbsou";
+  source: "local";
   filenameStem: string;
   extension: SongAsset["extension"];
   mime: string;
@@ -466,10 +315,6 @@ function mimeForExtension(extension: SongAsset["extension"]): string {
       ".wav": "audio/wav",
     } as const
   )[extension];
-}
-
-function readableFromBytes(bytes: Uint8Array): NodeJS.ReadableStream {
-  return Readable.from([Buffer.from(bytes)]);
 }
 
 async function sha256File(path: string): Promise<string> {
@@ -497,13 +342,6 @@ async function fileExists(path: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-function isTerminalSourceFailure(error: SourceError): boolean {
-  return (
-    ["cancelled", "storage", "path", "unsafe_url", "unsupported_site"].includes(error.code) ||
-    (error.code === "invalid_response" && !error.retryable)
-  );
 }
 
 function ensureSignalOpen(signal?: AbortSignal): void {

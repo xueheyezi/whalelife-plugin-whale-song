@@ -130,7 +130,6 @@ test("QQ tool maps a named request or random request into a persistent cover tas
         clip_seconds: 42,
         key: 2,
         keep_harmony: false,
-        site_url: "https://www.jbsou.cn/?name=夜航&type=netease",
       },
       session,
     );
@@ -147,7 +146,7 @@ test("QQ tool maps a named request or random request into a persistent cover tas
     assert.equal(job.request.clipDurationSec, 42);
     assert.equal(job.request.keySemitones, 2);
     assert.equal(job.request.keepHarmony, false);
-    assert.equal(job.request.siteUrl, "https://www.jbsou.cn/");
+    assert.equal("siteUrl" in job.request, false);
     assert.deepEqual(job.request.qqTarget, {
       channel: "qq",
       account: "robot",
@@ -212,7 +211,7 @@ test("QQ tool blocks untrusted targets, temporary context, unsupported sites and
       [{ song: "夜航" }, qqSession({ peer: "group:123456" }), /QQ 私聊/],
       [{ song: "夜航" }, qqSession({ sender: "abc" }), /QQ 私聊/],
       [{ song: "夜航" }, qqSession({ id: undefined }), /QQ 私聊/],
-      [{ song: "夜航", site_url: "https://example.com/" }, qqSession(), /只适配/],
+      [{ song: "夜航", site_url: "https://example.com/" }, qqSession(), /未知字段/],
       [{ song: "夜航", voice: "原声伴唱" }, qqSession(), /原声伴唱已停用/],
       [{ song: "夜航", voice: "source-passthrough" }, qqSession(), /原声伴唱已停用/],
     ];

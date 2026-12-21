@@ -3,6 +3,5 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 export * from "./types.ts";
-export * from "./jbsou.ts";
 export * from "./local.ts";
 export * from "./import.ts";

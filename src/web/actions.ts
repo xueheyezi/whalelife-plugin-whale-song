@@ -2,7 +2,6 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
-import { randomUUID } from "node:crypto";
 import {
   TRAINING_SELECTION_MAX,
   TRAINING_SELECTION_MIN,
@@ -52,11 +51,9 @@ import { TrackService } from "../library/tracks.ts";
 import type { VoiceImportService } from "../library/voice-import.ts";
 import { VoiceService } from "../library/voices.ts";
 import type { CoverCoordinator } from "../pipeline/coordinator.ts";
-import type { MusicProvider, RemoteSong } from "../sources/index.ts";
 import type { UploadStore } from "./uploads.ts";
 import { HttpError, type WebActions, type WebRequestContext } from "./server.ts";
 
-const PROVIDERS = new Set<MusicProvider>(["netease", "qq", "kugou", "kuwo"]);
 const OUTPUTS = new Set<OutputKind>(["full", "clip", "voice"]);
 
 export interface WebTrainingAdapter {
@@ -117,14 +114,6 @@ export interface WhaleSongActionOptions {
     qq: Omit<RedactedState["qq"], "fileApi"> & { fileApi?: boolean };
   }>;
 }
-
-type SearchEntry = {
-  song: RemoteSong;
-  query: string;
-  provider: MusicProvider;
-  siteUrl: string;
-  expiresAt: number;
-};
 
 function object(value: unknown, name: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -219,8 +208,6 @@ export class WhaleSongActions implements WebActions {
   readonly #runtime?: RuntimeActionAdapter;
   readonly #external?: ExternalEngineActionAdapter;
   readonly #health: WhaleSongActionOptions["health"];
-  readonly #search = new Map<string, SearchEntry>();
-  readonly #searchOrder: string[] = [];
 
   constructor(options: WhaleSongActionOptions) {
     this.#repo = options.repo;
@@ -327,10 +314,6 @@ export class WhaleSongActions implements WebActions {
       case "save-config":
       case "choose-dir":
         return this.#saveConfig(payload, context);
-      case "search-jbsou":
-        return this.#searchJbsou(payload);
-      case "import-song":
-        return this.#importSearchResult(payload);
       case "import-local-song":
         return this.#importLocalSongs(payload);
       case "start-cover":
@@ -423,8 +406,6 @@ export class WhaleSongActions implements WebActions {
       "keepHarmony",
       "eqAndDeartifact",
       "loudnessTarget",
-      "siteUrl",
-      "randomSearchTerms",
     ]);
     for (const key of Object.keys(rawPatch)) {
       if (!allowed.has(key)) throw new Error("设置包含未知字段。");
@@ -471,9 +452,6 @@ export class WhaleSongActions implements WebActions {
         ...directories,
       };
     }
-    if (payload.siteUrl !== undefined && patch.siteUrl === undefined) {
-      patch.siteUrl = payload.siteUrl;
-    }
     const hostOnly =
       patch.directories !== undefined ||
       patch.runtime !== undefined ||
@@ -495,85 +473,6 @@ export class WhaleSongActions implements WebActions {
     });
     await this.#health(true);
     return { saved: true };
-  }
-
-  async #searchJbsou(payload: Record<string, unknown>): Promise<unknown> {
-    const query = queryText(payload.query, "搜索词", 120);
-    const provider = this.#provider(payload.provider ?? "netease");
-    const page = Math.round(finite(payload.page, "页码", 1, 20, 1));
-    const state = await this.#repo.read();
-    const siteUrl =
-      typeof payload.siteUrl === "string" && payload.siteUrl.trim()
-        ? payload.siteUrl.trim()
-        : state.settings.siteUrl;
-    const response = await this.#coordinator.searchSite(query, {
-      siteUrl,
-      provider,
-      page,
-    });
-    this.#expireSearch();
-    const results = response.songs.map((song) => {
-      const id = randomUUID();
-      this.#search.set(id, {
-        song,
-        query,
-        provider,
-        siteUrl,
-        expiresAt: Date.now() + 10 * 60_000,
-      });
-      this.#searchOrder.push(id);
-      return {
-        id,
-        resultKey: id,
-        title: song.title,
-        artist: song.artist,
-        provider: song.provider,
-        providerName:
-          { netease: "网易云", qq: "QQ 音乐", kugou: "酷狗", kuwo: "酷我" }[song.provider],
-        ...(song.durationSec === undefined ? {} : { durationSec: song.durationSec }),
-        ...(song.quality === undefined ? {} : { quality: song.quality }),
-      };
-    });
-    while (this.#searchOrder.length > 1000) {
-      const oldest = this.#searchOrder.shift();
-      if (oldest) this.#search.delete(oldest);
-    }
-    return { adapter: response.adapter, results };
-  }
-
-  async #importSearchResult(payload: Record<string, unknown>): Promise<unknown> {
-    const id =
-      typeof payload.resultId === "string"
-        ? payload.resultId
-        : typeof payload.resultKey === "string"
-          ? payload.resultKey
-          : "";
-    const entry = this.#search.get(id);
-    this.#expireSearch();
-    if (!entry || entry.expiresAt < Date.now()) {
-      throw new Error("搜索结果已经失效，请重新搜索。");
-    }
-    if (
-      payload.siteUrl !== undefined &&
-      (typeof payload.siteUrl !== "string" ||
-        !this.#sameSupportedSite(payload.siteUrl, entry.siteUrl))
-    ) {
-      throw new Error("网站地址与搜索结果不一致，请重新搜索。");
-    }
-    const asset = await this.#coordinator.importRemoteSong(
-      entry.song,
-      { siteUrl: entry.siteUrl },
-      AbortSignal.timeout(5 * 60_000),
-    );
-    this.#search.delete(id);
-    return {
-      id: asset.id,
-      title: asset.title,
-      artist: asset.artist,
-      durationSec: asset.durationSec ?? null,
-      sizeBytes: asset.bytes,
-      sha256: asset.sha256,
-    };
   }
 
   async #importLocalSongs(payload: Record<string, unknown>): Promise<unknown> {
@@ -988,45 +887,10 @@ export class WhaleSongActions implements WebActions {
     };
   }
 
-  #provider(value: unknown): MusicProvider {
-    if (typeof value !== "string" || !PROVIDERS.has(value as MusicProvider)) {
-      throw new Error("音乐平台无效。");
-    }
-    return value as MusicProvider;
-  }
-
   #deliveryFormat(value: unknown): QQDeliveryFormat {
     if (!isQQDeliveryFormat(value)) {
       throw new Error("QQ 投递格式必须是 voice 或 file。");
     }
     return value;
-  }
-
-  #expireSearch(): void {
-    const current = Date.now();
-    for (const [id, entry] of this.#search) {
-      if (entry.expiresAt <= current) this.#search.delete(id);
-    }
-  }
-
-  #sameSupportedSite(left: string, right: string): boolean {
-    try {
-      const a = new URL(left);
-      const b = new URL(right);
-      return (
-        a.protocol === "https:" &&
-        b.protocol === "https:" &&
-        !a.username &&
-        !a.password &&
-        !b.username &&
-        !b.password &&
-        !a.port &&
-        !b.port &&
-        ["www.jbsou.cn", "jbsou.cn"].includes(a.hostname) &&
-        ["www.jbsou.cn", "jbsou.cn"].includes(b.hostname)
-      );
-    } catch {
-      return false;
-    }
   }
 }

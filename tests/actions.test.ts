@@ -94,34 +94,6 @@ function harness(options: {
     },
   } as unknown as JobQueue;
   const coordinator = {
-    async searchSite(_query: string) {
-      return {
-        adapter: "jbsou" as const,
-        songs: [
-          {
-            provider: "netease" as const,
-            id: "external-1",
-            title: "夜曲",
-            artist: "周杰伦",
-            downloadUrl: "https://www.jbsou.cn/private/signed?token=secret",
-            durationSec: 252,
-            quality: "320k",
-            page: 1,
-            sourceIndex: 0,
-          },
-        ],
-      };
-    },
-    async importRemoteSong(_song: unknown, _request: unknown, _signal: AbortSignal) {
-      return options.onImport?.() ?? {
-        id: "imported-song",
-        title: "夜曲",
-        artist: "周杰伦",
-        bytes: 2048,
-        sha256: "b".repeat(64),
-        durationSec: 180,
-      };
-    },
     async importUploadedSong(id: string) {
       return {
         id,
@@ -171,7 +143,7 @@ test("remote state hides host paths and host-only directory writes are denied", 
   );
 });
 
-test("search results never expose signed URLs and import uses the server-held result", async () => {
+test("disabled remote search/import and old site settings are rejected", async () => {
   const h = harness();
   const actions = new WhaleSongActions({
     repo: h.repo,
@@ -184,17 +156,10 @@ test("search results never expose signed URLs and import uses the server-held re
       qq: { available: false, voiceApi: false, detail: "offline" },
     }),
   });
-  const found = await actions.action(
-    "search-jbsou",
-    { query: "夜曲", provider: "netease", siteUrl: "https://www.jbsou.cn/", page: 1 },
-    LOCAL,
-  ) as { results: Array<{ id: string; title: string; durationSec?: number; quality?: string }> };
-  assert.equal(found.results[0]?.title, "夜曲");
-  assert.equal(found.results[0]?.durationSec, 252);
-  assert.equal(found.results[0]?.quality, "320k");
-  assert.equal(JSON.stringify(found).includes("token"), false);
-  const imported = await actions.action("import-song", { resultId: found.results[0]!.id }, LOCAL);
-  assert.match(JSON.stringify(imported), /imported-song/);
+  for (const method of ["search-jbsou", "import-song"]) {
+    await assert.rejects(actions.action(method, {}, LOCAL), /不支持|未知|不存在/);
+  }
+  await assert.rejects(actions.action("save-config", {patch:{siteUrl:"https://example.invalid"}}, LOCAL), /未知字段/);
 });
 
 test("combined cover outputs expand into independent requests and keep processing choices", async () => {

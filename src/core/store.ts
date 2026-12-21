@@ -358,6 +358,9 @@ export function validateState(raw: unknown): StateRoot {
 
   const state = raw as unknown as StateRoot;
   state.version = STATE_VERSION;
+  // Discard retired remote lookup settings while preserving existing files and library identities.
+  Reflect.deleteProperty(state.settings, "siteUrl");
+  Reflect.deleteProperty(state.settings, "randomSearchTerms");
   state.voices = validateAndMigrateVoices(state.voices, state.updatedAt);
   const configuredDefaultReady = state.voices.some(
     (voice) =>
@@ -415,6 +418,7 @@ export function validateState(raw: unknown): StateRoot {
     ) {
       throw new StateFormatError("插件任务结构无效，已阻止覆盖。");
     }
+    Reflect.deleteProperty(job.request, "siteUrl");
     job.execution = validateExecution(
       job.execution ?? job.request.execution,
     );

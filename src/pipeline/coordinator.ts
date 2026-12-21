@@ -49,12 +49,9 @@ import {
   type WorkerProgress,
 } from "../jobs/queue.ts";
 import {
-  JbsouClient,
   SongSource,
   SourceError,
   type AcquireResult,
-  type MusicProvider,
-  type RemoteSong,
   type SongAsset,
 } from "../sources/index.ts";
 import {
@@ -148,7 +145,6 @@ export class CoverCoordinator implements CoverWorker {
     this.#source =
       options.source ??
       new SongSource({
-        jbsou: new JbsouClient(),
         maxLocalBytes: DEFAULT_SETTINGS.maxUploadBytes,
       });
   }
@@ -185,7 +181,7 @@ export class CoverCoordinator implements CoverWorker {
         }
         acquired = {
           asset: this.#assetFromSong(song),
-          matched: song.source === "jbsou" ? "jbsou" : "local",
+          matched: "local",
           reused: true,
         };
       } else {
@@ -200,8 +196,6 @@ export class CoverCoordinator implements CoverWorker {
       const asset = acquired.asset;
       await this.#recordSong(
         asset,
-        job.request,
-        settings,
         job.request.uploadIds?.length ? "upload" : undefined,
       );
       const sourceSha = await this.#sha256(asset.hostPath);
@@ -656,63 +650,13 @@ export class CoverCoordinator implements CoverWorker {
     });
     await this.#recordSong(
       asset,
-      { siteUrl: state.settings.siteUrl },
-      state.settings,
       "upload",
     );
     return asset;
   }
 
-  async searchSite(
-    query: string,
-    options: {
-      siteUrl?: string;
-      provider?: MusicProvider;
-      page?: number;
-      signal?: AbortSignal;
-    } = {},
-  ): Promise<{ adapter: "jbsou"; songs: RemoteSong[] }> {
-    try {
-      return await this.#source.searchSite(query, options);
-    } catch (error) {
-      throw mapError(error);
-    }
-  }
-
-  async importRemoteSong(
-    song: RemoteSong,
-    request: Pick<CoverRequest, "siteUrl">,
-    signal: AbortSignal,
-  ): Promise<SongAsset> {
-    const state = await this.#repo.read();
-    if (request.siteUrl) this.#source.supportedSite(request.siteUrl);
-    if (!state.settings.directories.songs) {
-      throw new JobError("directories", "请先选择原曲保存目录。");
-    }
-    const destination = (await ensureWritableDirectory(state.settings.directories.songs)).path;
-    try {
-      const asset = await this.#source.importRemote(song, destination, { signal });
-      if (state.settings.runtime.ffprobePath) {
-        const duration = await this.#probeDuration(
-          await this.#resolveProbeOnly(state.settings),
-          asset.hostPath,
-          signal,
-        ).catch(() => null);
-        if (duration !== null) asset.durationSec = duration;
-      }
-      await this.#recordSong(
-        asset,
-        { siteUrl: request.siteUrl ?? state.settings.siteUrl },
-        state.settings,
-      );
-      return asset;
-    } catch (error) {
-      throw mapError(error);
-    }
-  }
-
   async acquireForAction(
-    request: Pick<CoverRequest, "songQuery" | "random" | "siteUrl" | "folder">,
+    request: Pick<CoverRequest, "songQuery" | "random" | "folder">,
     signal: AbortSignal,
   ): Promise<AcquireResult> {
     const state = await this.#repo.read();
@@ -720,16 +664,14 @@ export class CoverCoordinator implements CoverWorker {
       throw new JobError("directories", "请先选择原曲保存目录。");
     }
     const destination = (await ensureWritableDirectory(state.settings.directories.songs)).path;
-    if (request.siteUrl) this.#source.supportedSite(request.siteUrl);
     try {
       const result =
         request.folder && request.songQuery
-          ? await this.#acquireFromFolder(request, state.settings, destination, signal)
+          ? await this.#acquireFromFolder(request, destination, signal)
           : !request.songQuery || request.random
             ? await this.#source.acquireRandom({
                 destinationDir: destination,
                 localDirectory: request.folder ?? destination,
-                searchTerms: state.settings.randomSearchTerms,
                 signal,
               })
             : await this.#source.findOrAcquire({
@@ -738,7 +680,7 @@ export class CoverCoordinator implements CoverWorker {
                 localDirectory: request.folder ?? destination,
                 signal,
               });
-      await this.#recordSong(result.asset, request, state.settings);
+      await this.#recordSong(result.asset);
       return result;
     } catch (error) {
       throw mapError(error);
@@ -757,7 +699,7 @@ export class CoverCoordinator implements CoverWorker {
         const song = state.songs.find((entry) => entry.id === request.songId);
         if (!song) throw new JobError("song", "找不到选择的本机歌曲。");
         const asset = this.#assetFromSong(song);
-        return { asset, matched: song.source === "jbsou" ? "jbsou" : "local", reused: true };
+        return { asset, matched: "local", reused: true };
       }
       if (request.uploadIds?.length) {
         if (request.uploadIds.length !== 1) {
@@ -771,12 +713,10 @@ export class CoverCoordinator implements CoverWorker {
         });
         return { asset, matched: "local", reused: false };
       }
-      if (request.siteUrl) this.#source.supportedSite(request.siteUrl);
       if (request.folder && !request.songQuery) {
         return await this.#source.acquireRandom({
           destinationDir: destination,
           localDirectory: request.folder,
-          searchTerms: settings.randomSearchTerms,
           signal,
         });
       }
@@ -792,7 +732,6 @@ export class CoverCoordinator implements CoverWorker {
         return await this.#source.acquireRandom({
           destinationDir: destination,
           localDirectory: destination,
-          searchTerms: settings.randomSearchTerms,
           signal,
         });
       }
@@ -809,8 +748,7 @@ export class CoverCoordinator implements CoverWorker {
   }
 
   async #acquireFromFolder(
-    request: Pick<CoverRequest, "songQuery" | "siteUrl" | "folder">,
-    settings: PluginSettings,
+    request: Pick<CoverRequest, "songQuery" | "folder">,
     destination: string,
     signal: AbortSignal,
   ): Promise<AcquireResult> {
@@ -819,11 +757,7 @@ export class CoverCoordinator implements CoverWorker {
     if (!isAbsolute(folder)) throw new JobError("folder", "原曲文件夹路径无效。");
     const hit = await this.#source.importLocalMatch(query, folder, destination, { signal });
     if (hit) return { asset: hit, matched: "local", reused: false };
-    return this.#source.findOrAcquire({
-      query,
-      destinationDir: destination,
-      signal,
-    });
+    throw new SourceError("not_found", `此本地文件夹未找到「${query}」。请先导入有权使用的音频。`);
   }
 
   #upload(state: StateRoot, id: string, purpose: UploadRecord["purpose"]): UploadRecord {
@@ -838,7 +772,7 @@ export class CoverCoordinator implements CoverWorker {
       id: song.id,
       title: song.title,
       artist: song.artist,
-      source: song.source === "jbsou" ? "jbsou" : "local",
+      source: "local",
       filename: song.localPath.split(/[\\/]/).at(-1) ?? song.id,
       hostPath: song.localPath,
       extension: extensionFor(song.localPath),
@@ -852,25 +786,18 @@ export class CoverCoordinator implements CoverWorker {
 
   async #recordSong(
     asset: SongAsset,
-    request: Pick<CoverRequest, "siteUrl">,
-    settings: PluginSettings,
     sourceOverride?: SongRecord["source"],
   ): Promise<void> {
     await this.#repo.update((state) => {
       if (state.songs.some((song) => song.id === asset.id)) return;
-      const partialJbsou = asset.source === "jbsou";
       const record: SongRecord = {
         id: asset.id,
         title: asset.title,
         artist: asset.artist,
-        source: partialJbsou
-          ? "jbsou"
-          : sourceOverride ??
-            (asset.hostPath.startsWith(`${this.#uploadsRoot}${sep}`)
+        source: sourceOverride ??
+          (asset.hostPath.startsWith(`${this.#uploadsRoot}${sep}`)
               ? "upload"
               : "local-folder"),
-        ...(partialJbsou ? { sourceSite: "jbsou" as const } : {}),
-        ...(partialJbsou ? { sourceUrl: request.siteUrl ?? settings.siteUrl } : {}),
         sha256: asset.sha256,
         durationSec: asset.durationSec ?? null,
         sizeBytes: asset.bytes,
@@ -1380,7 +1307,7 @@ function mapError(error: unknown): JobError {
       unsupported_site: error.message,
       unsafe_url: "歌曲来源没有通过安全地址检查。",
       not_found: error.message,
-      file_type: "下载的文件不是受支持的音频。",
+      file_type: "选择的文件不是受支持的音频。",
       file_size: "歌曲文件超过大小上限。",
       path: "选择的本地音频路径无效。",
       storage: "无法把歌曲保存到所选目录。",

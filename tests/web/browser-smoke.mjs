@@ -594,54 +594,7 @@ try {
       && Math.abs(refreshBox.width - refreshBox.height) <= 1
       && getComputedStyle(start).marginTop === '0px';
   })()`), true);
-  await cdp.value(`document.querySelector('[data-source-tab="site"]').click()`);
-  await cdp.wait(`document.querySelector('[data-site-search-form]')`, 5_000);
-  await cdp.value(`(() => {
-    const input = document.querySelector('#siteQuery');
-    input.value = '晚风告白';
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    document.querySelector('[data-site-search-form]').requestSubmit();
-  })()`);
-  try {
-    await cdp.wait(`document.querySelectorAll('.search-result').length === 2`, 6_000);
-  } catch (error) {
-    console.error("search debug", {
-      actions,
-      notice: await cdp.value(`document.querySelector('#globalNotice')?.textContent`),
-      searching: await cdp.value(`document.querySelector('[data-site-search-form] button')?.textContent`),
-      results: await cdp.value(`document.querySelectorAll('.search-result').length`),
-      errors: cdp.errors,
-    });
-    throw error;
-  }
-  assert.equal(actions.some((item) => item.action === "search-jbsou" && item.csrf), true);
-  assert.equal(await cdp.value(`document.querySelector('.search-result b').textContent`), "晚风告白");
-  assert.equal(await cdp.value(`(() => {
-    const panel = document.querySelector('.source-panel-a');
-    const select = panel.querySelector('.site-search-row-a select');
-    const input = panel.querySelector('.site-search-row-a input');
-    const button = panel.querySelector('.site-search-row-a button');
-    const songSelect = document.querySelector('#coverSong');
-    const voiceSelect = document.querySelector('#coverVoice');
-    const main = document.querySelector('.create-main').getBoundingClientRect();
-    const aside = document.querySelector('.create-aside').getBoundingClientRect();
-    const processing = document.querySelector('.processing-select-row select');
-    const hint = document.querySelector('[data-pitch-hint]');
-    const hintIcon = hint.querySelector('.icon').getBoundingClientRect();
-    const hintCopy = hint.querySelector('span').getBoundingClientRect();
-    return !panel.textContent.includes('第 2 步')
-      && panel.querySelectorAll('.site-import-panel').length === 1
-      && Math.abs(select.getBoundingClientRect().top - input.getBoundingClientRect().top) <= 2
-      && Math.abs(input.getBoundingClientRect().top - button.getBoundingClientRect().top) <= 2
-      && getComputedStyle(songSelect).display === 'none'
-      && getComputedStyle(voiceSelect).display === 'none'
-      && main.right <= aside.left
-      && processing.getBoundingClientRect().height >= 42
-      && processing.getBoundingClientRect().height <= 52
-      && getComputedStyle(hint).borderTopWidth !== '0px'
-      && Math.abs(hintIcon.top - hintCopy.top) <= 3
-      && hintIcon.right <= hintCopy.left;
-  })()`), true);
+  assert.equal(await cdp.value(`!!document.querySelector('[data-source-tab="site"], [data-site-search-form]')`), false);
   await captureScreenshot(cdp, "create-desktop.png");
 
   await cdp.value(`document.querySelector('[data-stage-nav="player"]').click()`);
@@ -1058,39 +1011,7 @@ try {
   await new Promise((resolveDelay) => setTimeout(resolveDelay, 150));
   assert.equal(await cdp.value(`document.documentElement.scrollWidth <= window.innerWidth + 1`), true);
   assert.equal(await cdp.value(`[...document.querySelectorAll('.import-tab')].every(button => button.getBoundingClientRect().height >= 44)`), true);
-  await cdp.value(`document.querySelector('[data-source-tab="site"]').click()`);
-  await cdp.wait(`document.querySelector('[data-site-search-form]')`, 4_000);
-  const beforeMobileSiteSearch = actions.filter((item) => item.action === "search-jbsou").length;
-  await cdp.value(`(() => {
-    const input = document.querySelector('#siteQuery');
-    input.value = '晚风告白';
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    document.querySelector('[data-site-search-form]').requestSubmit();
-  })()`);
-  await waitFor(
-    () => actions.filter((item) => item.action === "search-jbsou").length > beforeMobileSiteSearch,
-    5_000,
-    "mobile site search",
-  );
-  await cdp.wait(`document.querySelectorAll('.search-result').length === 2`, 5_000);
-  const searchResultTexts = await cdp.value(
-    `[...document.querySelectorAll('.search-result')].map((item) => item.textContent)`,
-  );
-  assert.match(searchResultTexts[0], /3:34/);
-  assert.match(searchResultTexts[0], /320k/);
-  assert.match(searchResultTexts[1], /时长待检测/);
-  assert.equal(await cdp.value(`(() => {
-    const panel = document.querySelector('.source-panel-a');
-    const controls = [...panel.querySelectorAll('.site-search-row-a select, .site-search-row-a input, .site-search-row-a button')];
-    return !panel.textContent.includes('第 2 步')
-      && controls.every(control => control.getBoundingClientRect().height >= 44)
-      && panel.getBoundingClientRect().right <= window.innerWidth
-      && document.documentElement.scrollWidth <= window.innerWidth + 1;
-  })()`), true);
-  await cdp.value(`document.querySelector('.source-panel-a').scrollIntoView({ block: 'start' })`);
-  await cdp.value(`window.scrollBy(0, -22)`);
-  await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
-  await captureScreenshot(cdp, "create-site-mobile.png");
+  assert.equal(await cdp.value(`!!document.querySelector('[data-source-tab="site"], [data-site-search-form]')`), false);
   await cdp.value(`document.querySelector('[data-source-tab="file"]').click()`);
   await cdp.wait(`document.querySelector('[data-pick-song]')`, 4_000);
   assert.equal(await cdp.value(`document.querySelector('[data-pitch-hint]').textContent.includes('女声唱男声歌曲时，可先尝试升 2 个半音（+2）')`), true);
@@ -1633,10 +1554,6 @@ async function handleApi(request, response, url) {
       externalEngineSavedUrl = "";
       return json(response, 200, { ok: true, result: { status: "unconfigured", externalEngine: { ...state.externalEngine } } });
     }
-    if (input.action === "search-jbsou") return json(response, 200, { ok: true, result: { results: [
-      { id: "r1", title: "晚风告白", artist: "海盐", durationSec: 214, provider: "netease", quality: "320k" },
-      { id: "r2", title: "晚风告白（Live）", artist: "海盐", provider: "netease" },
-    ] } });
     if (input.action === "create-playlist") {
       state.playlists.push({ id: "playlist-new", name: input.name, trackIds: [...input.trackIds] });
       return json(response, 200, { ok: true, result: { id: "playlist-new" } });
@@ -1928,7 +1845,6 @@ function fixtureState() {
         rvcCliPath: true,
       },
       defaultVoiceId: "builtin-dfy-yu01",
-      siteUrl: "https://www.jbsou.cn/",
     },
     paths: {
       tools: "D:\\WhaleSong\\tools",

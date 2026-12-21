@@ -184,12 +184,15 @@ test("settings reject relative paths and invalid default voices", async () => {
   );
   const next = applySettingsPatch(state, {
     defaultClipSeconds: 25,
-    randomSearchTerms: [" 周杰伦 ", "周杰伦", "孙燕姿"],
-    siteUrl: "https://music.example.com/search?token=discarded",
   });
   assert.equal(next.defaultClipSeconds, 25);
-  assert.deepEqual(next.randomSearchTerms, ["周杰伦", "孙燕姿"]);
-  assert.equal(next.siteUrl, "https://music.example.com/search");
+  const old = initialiseState();
+  Object.assign(old.settings, {siteUrl: "https://retired.invalid", randomSearchTerms: ["legacy"]});
+  old.settings.defaultClipSeconds = 25;
+  const migrated = validateState(old);
+  assert.equal("siteUrl" in migrated.settings, false);
+  assert.equal("randomSearchTerms" in migrated.settings, false);
+  assert.equal(migrated.settings.defaultClipSeconds, 25);
 });
 
 test("selected host directories are validated locally and redacted remotely", async () => {

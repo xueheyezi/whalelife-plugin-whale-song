@@ -3,23 +3,7 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 
-export type MusicProvider = "netease" | "qq" | "kugou" | "kuwo";
-
 export type AudioExtension = ".aac" | ".flac" | ".m4a" | ".mp3" | ".ogg" | ".opus" | ".wav";
-
-export type RemoteSong = {
-  provider: MusicProvider;
-  id: string;
-  title: string;
-  artist: string;
-  downloadUrl: string;
-  durationSec?: number;
-  quality?: string;
-  coverUrl?: string;
-  lyricUrl?: string;
-  page: number;
-  sourceIndex: number;
-};
 
 export type LocalSong = {
   name: string;
@@ -29,20 +13,12 @@ export type LocalSong = {
   modifiedAtMs: number;
 };
 
-export type DownloadedAudio = {
-  bytes: Uint8Array;
-  extension: AudioExtension;
-  mime: string;
-  sha256: string;
-  sourceUrl: string;
-};
-
 export type SongAsset = {
   /** Stable, content-addressed ID. Never derived from a display name. */
   id: string;
   title: string;
   artist: string;
-  source: "local" | "jbsou";
+  source: "local";
   filename: string;
   hostPath: string;
   extension: AudioExtension;

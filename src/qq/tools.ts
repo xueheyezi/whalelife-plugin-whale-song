@@ -28,7 +28,6 @@ type SingArgs = {
   keep_harmony?: boolean;
   eq_and_deartifact?: boolean;
   loudness_target?: boolean;
-  site_url?: string;
   delivery_format?: QQDeliveryFormat;
 };
 
@@ -89,27 +88,6 @@ function optionalBoolean(value: unknown, field: string): boolean | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "boolean") throw new Error(`${field} 必须是布尔值。`);
   return value;
-}
-
-function jbsouUrl(value: unknown): string | undefined {
-  if (value === undefined || value === "") return undefined;
-  if (typeof value !== "string") throw new Error("网站地址必须是文字。");
-  let url: URL;
-  try {
-    url = new URL(value.trim());
-  } catch {
-    throw new Error("网站地址无效。");
-  }
-  if (
-    url.protocol !== "https:" ||
-    !["www.jbsou.cn", "jbsou.cn"].includes(url.hostname) ||
-    url.username ||
-    url.password ||
-    url.port
-  ) {
-    throw new Error("当前只适配了 https://www.jbsou.cn 公开音乐搜索站。");
-  }
-  return "https://www.jbsou.cn/";
 }
 
 function selectVoice(state: StateRoot, requested: string | undefined) {
@@ -175,7 +153,6 @@ function buildRequest(
     "keep_harmony",
     "eq_and_deartifact",
     "loudness_target",
-    "site_url",
     "delivery_format",
   ]);
   if (Object.keys(args).some((key) => !allowed.has(key))) throw new Error("点歌参数包含未知字段。");
@@ -220,7 +197,6 @@ function buildRequest(
   const keepHarmony = optionalBoolean(args.keep_harmony, "保留和声");
   const eqAndDeartifact = optionalBoolean(args.eq_and_deartifact, "EQ 与去伪影");
   const loudnessTarget = optionalBoolean(args.loudness_target, "响度对齐");
-  const siteUrl = jbsouUrl(args.site_url);
   return {
     ...(songQuery ? { songQuery } : {}),
     random,
@@ -236,7 +212,6 @@ function buildRequest(
     deliverToQQ: true,
     deliveryFormat,
     qqTarget: targetFromSession(session),
-    ...(siteUrl ? { siteUrl } : {}),
   };
 }
 
@@ -331,7 +306,7 @@ export function registerQQTools(
     danger: "ask",
     origin: { platform: "QQ 私聊", action: "点唱歌曲" },
     description:
-      "在已验证的 QQ 私聊里自动点唱。用户说“唱一下《某首歌》”“给我唱某歌”“随便唱个片段”“发一段语音”“唱整首”“发音频文件”时调用。传 song=用户点名的歌名；用户说“随便/任意/来一首”时不传 song 并设 random=true。delivery_format 默认 voice（WAV 语音条）；用户明确要整首 MP3/音频文件时设 file，需要 QQ 插件 0.32.0 或更新版本。kind=auto 会根据整首/片段/语音请求选择。工具只创建后台任务并立即返回，随后会自动找歌、下载或复用本机原曲、分离、换声、混音，并按所选格式发回当前 QQ 私聊，不需要重复调用。当前会话必须有完全执行权限。",
+      "在已验证的 QQ 私聊里自动点唱。用户说“唱一下《某首歌》”“给我唱某歌”“随便唱个片段”“发一段语音”“唱整首”“发音频文件”时调用。传 song=用户点名的歌名；用户说“随便/任意/来一首”时不传 song 并设 random=true。delivery_format 默认 voice（WAV 语音条）；用户明确要整首 MP3/音频文件时设 file，需要 QQ 插件 0.32.0 或更新版本。kind=auto 会根据整首/片段/语音请求选择。工具只创建后台任务并立即返回，随后只在本机查找或复用用户提供的原曲、分离、换声、混音，并按所选格式发回当前 QQ 私聊，不需要重复调用。当前会话必须有完全执行权限。",
     schema: {
       type: "object",
       additionalProperties: false,
@@ -350,11 +325,6 @@ export function registerQQTools(
         keep_harmony: { type: "boolean" },
         eq_and_deartifact: { type: "boolean" },
         loudness_target: { type: "boolean" },
-        site_url: {
-          type: "string",
-          maxLength: 300,
-          description: "用户明确提供时填写；当前只接受 jbsou.cn 地址。",
-        },
         delivery_format: {
           type: "string",
           enum: ["voice", "file"],

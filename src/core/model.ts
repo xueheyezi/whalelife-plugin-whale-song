@@ -88,8 +88,6 @@ export interface PluginSettings {
   keepHarmony: boolean;
   eqAndDeartifact: boolean;
   loudnessTarget: boolean;
-  siteUrl: string;
-  randomSearchTerms: string[];
   maxDownloadBytes: number;
   maxUploadBytes: number;
   maxTrainingCollectionBytes: number;
@@ -249,7 +247,6 @@ export interface CoverRequest {
   songQuery?: string;
   random?: boolean;
   songId?: string;
-  siteUrl?: string;
   uploadIds?: string[];
   folder?: string;
   outputKind: OutputKind;
@@ -412,8 +409,6 @@ export interface RedactedState {
     keepHarmony: boolean;
     eqAndDeartifact: boolean;
     loudnessTarget: boolean;
-    siteUrl: string;
-    randomSearchTerms: string[];
     maxDownloadMiB: number;
     maxUploadMiB: number;
     maxQQVoiceMiB: number;
@@ -478,8 +473,6 @@ export const DEFAULT_SETTINGS: PluginSettings = {
   keepHarmony: false,
   eqAndDeartifact: true,
   loudnessTarget: true,
-  siteUrl: "https://www.jbsou.cn/",
-  randomSearchTerms: ["周杰伦", "孙燕姿", "林俊杰"],
   maxDownloadBytes: 120 * 1024 * 1024,
   maxUploadBytes: 512 * 1024 * 1024,
   maxTrainingCollectionBytes: 2 * 1024 * 1024 * 1024,
