@@ -304,7 +304,9 @@ export class WhaleSongActions implements WebActions {
       context,
     );
     if (!context.remote && state.settings.musicSite) {
-      rendered.config.musicSite.credentialReady = this.#coordinator.configuredMusicReady?.(state.settings.musicSite.revision) ?? false;
+      const web = state.settings.musicSite.schema==="public-website-v1";
+      rendered.config.musicSite.mode = web ? "website" : "library";
+      rendered.config.musicSite.credentialReady = web || (this.#coordinator.configuredMusicReady?.(state.settings.musicSite.revision) ?? false);
     }
     if (this.#training) {
       rendered.jobs = [...rendered.jobs, ...(await this.#training.listJobs())] as typeof rendered.jobs;
@@ -426,18 +428,20 @@ export class WhaleSongActions implements WebActions {
     if (this.#musicBusy || this.#measuring) throw new HttpError(409,"请等待音乐库操作完成。");
     const clear = payload.url === null || (typeof payload.url === "string" && !payload.url.trim());
     const previous=(await this.#repo.read()).settings.musicSite;
-    const setting = clear ? undefined : explicitMusicSite(payload.url,payload.confirmed,payload.qqFallback,payload.studioLyricsConsent);
+    const setting = clear ? undefined : explicitMusicSite(payload.url,payload.confirmed,payload.qqFallback,payload.studioLyricsConsent,payload.mode);
+    const website = setting?.schema === "public-website-v1";
+    if(website && payload.apiKey) throw new Error("普通网站不接受密钥，请切换到音乐库模式。");
     const rawKey=payload.apiKey;
     const hasKey=setting && typeof rawKey==="string" && Boolean(rawKey.trim());
     const apiKey=hasKey ? readMusicApiKey(rawKey) : undefined;
-    if (setting && !apiKey && (!previous || !this.#coordinator.canReuseMusicCredential?.(previous.revision,setting.url))) {
+    if (setting && !website && !apiKey && (!previous || !this.#coordinator.canReuseMusicCredential?.(previous.revision,setting.url))) {
       throw new Error("请输入音乐库为鲸鱼歌声生成的 API Key；切换地址或宿主重启后必须重新输入。");
     }
     await this.#repo.update(state => {
       if (setting) state.settings.musicSite = setting;
       else delete state.settings.musicSite;
     });
-    if (!setting) this.#coordinator.clearMusicCredential?.();
+    if (!setting || website) this.#coordinator.clearMusicCredential?.();
     else if (apiKey) this.#coordinator.setMusicCredential?.(setting.revision,setting.url,apiKey);
     else if (previous) this.#coordinator.reuseMusicCredential?.(previous.revision,setting.revision,setting.url);
     this.#musicResults.clear();
@@ -449,7 +453,7 @@ export class WhaleSongActions implements WebActions {
     const site = (await this.#repo.read()).settings.musicSite;
     if (!site) throw new Error("尚未启用网站搜索；请在主机页面手动填写并保存。");
     const query = typeof payload.query === "string" ? payload.query.trim() : "";
-    const provider: MusicProvider = "opensubsonic";
+    const provider: MusicProvider = site.schema==="public-website-v1" ? "website" : "opensubsonic";
     if (!query || Array.from(query).length > 120) throw new Error("歌曲搜索参数无效。");
     if (this.#musicBusy) throw new HttpError(409, "正在处理前一个网站请求。");
     this.#musicBusy = true;
@@ -461,6 +465,8 @@ export class WhaleSongActions implements WebActions {
         const id = randomUUID();
         this.#musicResults.set(id, { revision: site.revision, expires: Date.now() + 5 * 60_000, song });
         return { id, title: song.title.slice(0, 160), artist: song.artist.slice(0, 100),
+          ...(provider==="website" && song.pageUrl && new URL(song.pageUrl).origin===new URL(site.url).origin
+              ? {pageUrl:song.pageUrl,manualFallback:new URL(site.url).hostname==="www.gequhai.com"} : {}),
           durationSec: song.durationSec, quality: song.quality, mayHaveCompanion: Boolean(song.mayHaveCompanion) };
       }) };
     } finally { this.#musicBusy = false; }
@@ -503,8 +509,12 @@ export class WhaleSongActions implements WebActions {
     if (this.#musicBusy) throw new HttpError(409, "正在处理前一个网站请求。");
     this.#musicBusy = true;
     try {
-      const signal = AbortSignal.any([AbortSignal.timeout(90_000), ...(context.signal ? [context.signal] : [])]);
-      const song = await this.#coordinator.importConfiguredMusic(entry.song, entry.revision, signal);
+      const interactive = payload.interactive === true && setting?.schema==="public-website-v1" &&
+        !!entry.song.pageUrl && new URL(setting.url).hostname==="www.gequhai.com";
+      const signal = AbortSignal.any([AbortSignal.timeout(interactive ? 180_000 : 90_000), ...(context.signal ? [context.signal] : [])]);
+      const song = await this.#coordinator.importConfiguredMusic(entry.song, entry.revision, signal,{
+        interactive, lyrics:setting?.studioAutoLyrics===true || payload.lyricsConfirmed===true,
+      });
       this.#musicResults.delete(id); // The approved search result is single-use.
       let lyricStatus: "saved" | "unavailable" | "kept" | undefined;
       if (!context.remote && (setting?.studioAutoLyrics === true || payload.lyricsConfirmed === true)) {

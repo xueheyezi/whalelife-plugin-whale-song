@@ -165,10 +165,23 @@ export class SongSource {
     const hash = createHash("sha256").update(audio.bytes).digest("hex");
     if (hash !== audio.sha256) throw new SourceError("invalid_response", "网站原曲校验失败。");
     await ensureDirectory(destination);
-    const temp = join(destination, `.import-${randomUUID()}.part`);
+    const temp = join(destination, `.import-${randomUUID()}${audio.minimumDurationSec && audio.extension===".mp3" ? ".mp3" : ""}.part`);
     try {
       await writeFile(temp, audio.bytes, { flag: "wx", signal: options.signal });
+      let verifiedDuration: number | undefined;
+      if (audio.minimumDurationSec !== undefined) {
+        const seconds = await this.#probeDuration?.(temp,{signal:options.signal});
+        ensureSignalOpen(options.signal);
+        if (typeof seconds!=="number" || !Number.isFinite(seconds)) {
+          throw new SourceError("file_type","无法验证音频时长，请检查 FFprobe 设置。");
+        }
+        if (seconds<audio.minimumDurationSec) {
+          throw new SourceError("file_type",`音频不足 ${audio.minimumDurationSec} 秒，可能是试听片段，未保存。`);
+        }
+        verifiedDuration=seconds;
+      }
       const { asset } = await this.#publishTemp(temp, {
+        verifiedDuration,
         title: result.title, artist: result.artist, source: "local", sha256: hash,
         filenameStem: sanitizeFileStem(result.title, "song"),
         extension: audio.extension, mime: audio.mime,
@@ -295,8 +308,8 @@ export class SongSource {
       await unlink(temp).catch(() => {});
       throw new SourceError("storage", "无法把歌曲保存到所选目录。", { cause: error });
     }
-    let durationSec: number | undefined;
-    if (this.#probeDuration) {
+    let durationSec = metadata.verifiedDuration;
+    if (durationSec===undefined && this.#probeDuration) {
       try {
         const duration = await this.#probeDuration(finalPath, { signal });
         if (typeof duration === "number" && Number.isFinite(duration) && duration > 0) {
@@ -331,6 +344,7 @@ export class SongSource {
 }
 
 type PublishMetadata = {
+  verifiedDuration?: number;
   title: string;
   artist: string;
   source: "local";

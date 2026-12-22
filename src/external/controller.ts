@@ -839,7 +839,8 @@ export class ExternalEngineController implements ExternalEngineActionAdapter {
       },
       processing: {
         ...(health.capabilities.singingEffects === true && input.request.effects
-          ? { effects: input.request.effects } : {}),
+          ? { effects: Object.fromEntries(Object.entries(input.request.effects)
+              .filter(([name]) => name !== "smartHarmony" && name !== "softenDb")) } : {}),
         keySemitones:
           input.request.keySemitones ?? input.settings.defaultKeySemitones,
         keepHarmony:

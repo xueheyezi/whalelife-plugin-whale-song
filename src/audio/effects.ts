@@ -14,6 +14,8 @@ export const NATURAL_EFFECTS = {
   protect: 0.33,
   f0Method: "rmvpe" as "rmvpe" | "pm",
   stereo: true,
+  smartHarmony: true,
+  softenDb: 2.5,
   highPassHz: 65,
   lowPassHz: 16000,
   presenceDb: -0.8,
@@ -23,7 +25,8 @@ export const NATURAL_EFFECTS = {
   limiterLimit: 0.95,
 };
 export type SingingEffects = typeof NATURAL_EFFECTS;
-const bounds: Record<Exclude<keyof SingingEffects, "stereo" | "f0Method">, [number, number]> = {
+const bounds: Record<Exclude<keyof SingingEffects, "stereo" | "smartHarmony" | "f0Method">, [number, number]> = {
+  softenDb: [0, 6],
   leadGain: [0, 2], soloGain: [0, 2], harmonyGain: [0, 2], instrumentalGain: [0, 2],
   indexRate: [0, 1], rmsMixRate: [0, 1], protect: [0, 0.5],
   highPassHz: [40, 180], lowPassHz: [8000, 19000], presenceDb: [-6, 3],
@@ -35,7 +38,7 @@ export function singingEffects(raw: unknown, base = NATURAL_EFFECTS): SingingEff
   if (raw === undefined) return effects;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("演唱效果格式无效。");
   for (const [key, value] of Object.entries(raw)) {
-    if (key === "stereo" && typeof value === "boolean") effects.stereo = value;
+    if ((key === "stereo" || key === "smartHarmony") && typeof value === "boolean") effects[key] = value;
     else if (key === "f0Method" && (value === "pm" || value === "rmvpe")) effects.f0Method = value;
     else if (Object.hasOwn(bounds, key) && typeof value === "number" && Number.isFinite(value)) {
       const name = key as keyof typeof bounds;

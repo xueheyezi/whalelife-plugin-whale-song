@@ -16,7 +16,7 @@ import {
 } from "node:fs/promises";
 import { basename, join, relative, resolve } from "node:path";
 import { ProcessRunner, type ProcessRunResult } from "./runner.ts";
-import { renderStudioMix } from "./studio.ts";
+import { renderStudioMix, rebalanceHarmony } from "./studio.ts";
 import { singingEffects } from "./effects.ts";
 import {
   canonicalAudioDigestCommand,
@@ -42,7 +42,7 @@ import {
   type CoverStage,
 } from "./types.ts";
 
-export const COVER_PIPELINE_VERSION = "1.3.0";
+export const COVER_PIPELINE_VERSION = "1.4.0";
 
 const STAGE_TIMEOUTS: Record<CoverStage, number> = {
   probe: 30_000,
@@ -226,6 +226,17 @@ export class CoverPipeline {
       const original=await digest(separatedVocals), lead=await digest(leadForConversion), backing=await digest(harmony);
       if (!original || !lead || !backing || new Set([original,lead,backing]).size !== 3) {
         throw unreliableHarmony("主唱、和声与混合人声未能识别为不同的音频");
+      }
+      if (input.voice.kind==="rvc" && input.mix.effects?.smartHarmony) {
+        emit("harmony", 42, "正在检查和声里是否混有主唱");
+        const adjusted = await rebalanceHarmony(input.toolchain, fresh, leadForConversion, harmony, runCommand);
+        if (adjusted) {
+          leadForConversion = adjusted.lead;
+          harmony = adjusted.harmony;
+          emit("harmony", 49, `已修正约 ${adjusted.seconds} 秒疑似混入和声的主唱`);
+        } else {
+          emit("harmony", 49, "未发现明显串音，保留原和声");
+        }
       }
     }
 

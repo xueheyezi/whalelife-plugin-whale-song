@@ -70,12 +70,28 @@ Windows x64 的 FFmpeg 9.0.2 essentials build、Python 3.11.9 embeddable runtime
 
 ## 浏览器运行依赖
 
+发行包从锁定的 npm 包中选择 Node.js 实际需要的普通文本文件，随插件加载；不会运行
+上游安装脚本，也不包含 Graphite、调试界面、类型声明、source map、浏览器二进制、
+原生可执行文件或 npm 命令行工具。`playwright-core` 只负责调用系统已安装的 Microsoft
+Edge，不下载或分发浏览器、扩展或用户 profile。
+
+| 组件 | 准确版本与用途 | 许可与随包文件 | 原始来源与源码 | 固定 npm 包校验 |
+| --- | --- | --- | --- | --- |
+| `playwright-core` | `1.66.1`；Windows 煎饼搜独立 Edge 搜索与歌曲海原站下载回退窗口 | Apache-2.0；随包保留 `LICENSE`、`NOTICE`、`ThirdPartyNotices.txt` 以及打包文件旁的 `.LICENSE` | 包来源：https://registry.npmjs.org/playwright-core/-/playwright-core-1.66.1.tgz；源码：https://github.com/microsoft/playwright/tree/v1.66.1 | 3,275,857 字节；SHA-256 `278b23535e0c0047aba3e773dc6733320afcc029d045664ee56b6e0d272ec743` |
+| `parse5` | `7.3.0`；在主机内解析普通音乐网站返回的静态 HTML，不执行第三方脚本 | MIT；随包保留 `LICENSE` | 包来源：https://registry.npmjs.org/parse5/-/parse5-7.3.0.tgz；源码：https://github.com/inikulin/parse5 | 86,603 字节；SHA-256 `9316ca7af41da9e85071b62b9605aa0a6aaeb0463f833c29e7a331e7898f0420` |
+| `entities` | `6.0.1`；`parse5` 的锁定传递依赖 | BSD-2-Clause；随包保留 `LICENSE` | 包来源：https://registry.npmjs.org/entities/-/entities-6.0.1.tgz；源码：https://github.com/fb55/entities | 112,438 字节；SHA-256 `a4de957ab0852f6c91eae59a6000ced5a25a04f0b6e1c3062fbad732a6b5479d` |
+
+浏览器搜索只把用户在插件内输入的搜索词发送给用户明确保存的站点。独立 Edge
+profile 不继承主机日常浏览器的登录态、Cookie、扩展或个人资料；原站回退窗口由用户
+自行完成下载，插件不读取用户 Downloads 目录。站点页面、曲目和歌词仍受各自服务条款与
+内容权利约束，上述软件许可不授予访问、下载或传播音乐的权利。
 
 ## 音乐来源与用户内容
 
 | 来源 | 集成方式 | 数据与权利边界 | 来源 |
 | --- | --- | --- | --- |
 | 本地文件、本地文件夹 | 主机读取用户明确选择的受支持音频 | 文件保存在用户选择的原曲目录；用户应确认自己有权处理该录音 | 无外部服务 |
+| 用户自行填写的普通音乐网站 | 地址默认留空；仅在用户确认有权下载后查询并导入公开音频。支持公开 GET 搜索表单、煎饼搜隔离 Edge 会话及歌曲海普通 MP3 自动流程；不做登录、付费或 DRM 绕过 | 站点改版、拒绝、验证码和授权变化都可能导致失败；插件只接受 HTTPS、同站下载和可验证音频，不把网页或试听片段当作完整歌曲。歌词只取同一播放页明确提供的有效 LRC。站点与曲目权利独立于插件 | 由用户填写；适配器只处理公开页面与接口。兼容来源包括 https://www.jbsou.cn/ 与 https://www.gequhai.com/，不代表站方授权或背书 |
 | 用户自行填写的授权音乐库 | 地址和联网开关默认空/关；支持用户授权的 Navidrome / OpenSubsonic 正式接口，不打包第三方音乐服务或曲目 | 开放 API 不代表音乐或歌词许可；服务器拒绝下载就不会下载。只提交用户的音乐库专用 API Key 至其明确选用的 HTTPS 来源；不抓取网页 | [官方接口说明](https://www.navidrome.org/docs/developers/subsonic-api/) |
 | LRCLIB | 明确同意后使用官方只读 API，按曲目匹配；仅本机浏览器可用且默认关闭 | 仅临时显示，不打包、缓存或分享服务提供的歌词；API 可用不代表站方授予歌曲、歌词的版权。须遵守服务条款和内容权利 | [API 文档](https://lrclib.net/docs.txt) · [服务条款](https://lrclib.net/terms) · [隐私政策](https://lrclib.net/privacy) |
 
@@ -85,8 +101,8 @@ Windows x64 的 FFmpeg 9.0.2 essentials build、Python 3.11.9 embeddable runtime
 
 ## 开发与测试依赖
 
-`package.json` 当前列出以下开发工具；它们不随宿主加载为运行时服务。实际安装或
-再分发打包产物时，应保留包内许可文件并以锁定版本清单为准：
+`package.json` 的开发工具不随宿主加载为运行时服务；运行依赖见上方「浏览器运行
+依赖」。实际安装或再分发打包产物时，应保留包内许可文件并以锁定版本清单为准：
 
 | 开发依赖 | 许可 | 官方来源 |
 | --- | --- | --- |

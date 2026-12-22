@@ -3,6 +3,7 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import { join } from "node:path";
+import { rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { singingEffects } from "./effects.ts";
 import { measureLufsCommand, parseIntegratedLufs } from "./toolchain.ts";
@@ -12,6 +13,35 @@ import type { ProcessRunResult } from "./runner.ts";
 const dsp = fileURLToPath(new URL("./studio_dsp.py", import.meta.url));
 const mono = ["-f", "f32le", "-ar", "40000", "-ac", "1"];
 const stereo = ["-f", "f32le", "-ar", "44100", "-ac", "2"];
+
+/** Inspect copies only. Keep the verified original stems when there is no spill. */
+export async function rebalanceHarmony(
+  tools: CoverInput["toolchain"], dir: string, lead: string, harmony: string,
+  run: (stage: "harmony", spec: CommandSpec) => Promise<ProcessRunResult>,
+) {
+  const a = join(dir,"primary.f32"), b = join(dir,"backing.f32");
+  const ff = (args:string[]) => run("harmony", {
+    executable:tools.ffmpeg, args:["-nostdin","-v","error","-y",...args],
+  });
+  try {
+    await ff(["-i",lead,...stereo,a]);
+    await ff(["-i",harmony,...stereo,b]);
+    const result=await run("harmony",{
+      executable:tools.rvc!.executable, cwd:dir, args:["-I","-B",dsp,"harmony",a,b],
+    });
+    const seconds=Number(result.stdout.trim());
+    if(!Number.isFinite(seconds) || seconds<0 || !result.stdout.trim()) {
+      throw new AudioPipelineError("TOOL_FAILED","智能和声检测未返回有效结果。",{stage:"harmony"});
+    }
+    if(!seconds) return;
+    const adjusted = {lead:join(dir,"smart-lead.wav"),harmony:join(dir,"smart-backing.wav"),seconds};
+    await ff([...stereo,"-i",a,"-c:a","pcm_f32le",adjusted.lead]);
+    await ff([...stereo,"-i",b,"-c:a","pcm_f32le",adjusted.harmony]);
+    return adjusted;
+  } finally {
+    for(const path of [a,b]) await rm(path,{force:true}).catch(()=>{});
+  }
+}
 
 interface StudioTask {
   input: CoverInput;
@@ -51,10 +81,15 @@ export async function renderStudioMix(task: StudioTask): Promise<void> {
     `equalizer=f=3200:width_type=q:w=1.2:g=${fx.presenceDb}`,
     ...(fx.gateThreshold > 0 ? [`agate=threshold=${fx.gateThreshold}:ratio=2:attack=3:release=230`] : []),
   ] : [];
-  const deEss = eq && fx.deEssDb > 0;
+  const deEss = eq && (fx.deEssDb > 0 || fx.softenDb > 0);
   await run("postprocess", ff(["-i", task.converted, "-af", filters.join(",") || "anull",
     ...mono, deEss ? dry : clean]));
-  if (deEss) await process("deess", dry, clean, fx.deEssDb);
+  if (eq && fx.softenDb>0) {
+    await run("postprocess", {
+      executable:toolchain.rvc!.executable, cwd:stageRoot,
+      args:["-I","-B",dsp,"soften",dry,clean,String(fx.deEssDb),String(fx.softenDb)],
+    });
+  } else if (deEss) await process("deess", dry, clean, fx.deEssDb);
   let gain = 0;
   if (mix.alignLeadToOriginal) {
     const original = await run("postprocess", measureLufsCommand(toolchain, task.reference));

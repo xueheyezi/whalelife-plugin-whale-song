@@ -8,6 +8,12 @@ import { copyFile, lstat, mkdir, readFile, readdir, rm } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, parse as parsePath, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  collectRuntimeDependencyFiles,
+  isRuntimeDependencyDirectory,
+  isRuntimeDependencyFile,
+  isRuntimeDependencyPath,
+} from "./runtime-dependencies.ts";
 
 
 const PLUGIN_ID = "whale-song";
@@ -166,6 +172,13 @@ function assertPublishablePath(path, allowDirectory = false) {
   if (parts.some((part) => !part || part === "." || part === ".." || part.startsWith("."))) {
     throw new Error(`发行路径不安全或包含隐藏段：${path}`);
   }
+  if (isRuntimeDependencyPath(path)) {
+    const allowed = allowDirectory
+      ? isRuntimeDependencyDirectory(path)
+      : isRuntimeDependencyFile(path);
+    if (!allowed) throw new Error(`运行依赖不在发行白名单内：${path}`);
+    return;
+  }
   const blockedDirectory = parts.find((part) => FORBIDDEN_DIRECTORY_NAMES.has(part.toLowerCase()));
   if (blockedDirectory) throw new Error(`发行源码包含禁止目录 ${blockedDirectory}：${path}`);
   if (path === "docs/agents" || path.startsWith("docs/agents/")) {
@@ -182,6 +195,7 @@ function assertPublishablePath(path, allowDirectory = false) {
     }
   }
   const name = parts.at(-1) ?? "";
+  if (isRuntimeDependencyFile(path)) return;
   if (FORBIDDEN_FILE_NAMES.some((pattern) => pattern.test(name))) {
     throw new Error(`发行源码包含禁止文件：${path}`);
   }
@@ -230,6 +244,7 @@ async function collectReleaseFiles(root) {
   for (const directory of PUBLISHABLE_DIRECTORIES) {
     await collectDirectory(root, directory, files);
   }
+  files.push(...await collectRuntimeDependencyFiles(root));
   const byPath = new Map(files.map((file) => [file.path, file]));
   for (const path of REQUIRED_BUILTIN_VOICE_DOCUMENTS) {
     if (!byPath.has(path)) throw new Error(`缺少内置音色许可或说明：${path}`);

@@ -4529,7 +4529,7 @@ body[data-stage="voices"] .builtin-install-outcome.summary-note{
 .fx-groups details[open] summary::after{transform:translateY(2px) rotate(225deg)}
 .fx-body{padding:0 15px 8px;min-width:0}
 .fx-control,.fx-method{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;border-top:1px solid var(--line);gap:3px 9px;padding:12px 0}
-.fx-control[hidden],.fx-body [hidden]{display:none!important}
+.fx-control[hidden],.fx-body [hidden],[data-smart-harmony][hidden]{display:none!important}
 .fx-control label,.fx-method{color:var(--ink);font-size:14px;line-height:1.45;font-weight:650}
 .fx-value{display:flex;align-items:center;gap:5px}
 .fx-value input[type=number],.fx-method select{
@@ -4724,8 +4724,12 @@ summary.station-summary::-webkit-details-marker{display:none}
 .station-settings[open] .station-edit .icon{transform:rotate(90deg)}
 .station-form{margin:0 15px;border-top:1px solid var(--line);padding:14px 0;display:grid;grid-template-columns:minmax(0,1fr);gap:7px}
 .station-form>label{font-size:13px;font-weight:650;line-height:1.5;color:var(--ink)}
-.station-search{display:grid;grid-template-columns:minmax(92px,21%) minmax(0,1fr) auto;gap:9px;align-items:center}
-.opt-in-music-site :is(input[type=url],input[type=search],select){
+.music-mode{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px;background:#071a31;border:1px solid #304e6b;border-radius:16px;padding:4px;margin:0 0 8px}
+.opt-in-music-site .music-mode button{padding:6px 4px;border:0;background:transparent;color:#c6dcef;line-height:1.4;font-size:13px}
+.opt-in-music-site .music-mode button[aria-pressed=true]{background:var(--aqua);color:#072c39;font-weight:700}
+.station-help a,.music-download-options a{color:var(--aqua);font-weight:600}
+.station-search{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:9px;align-items:center}
+.opt-in-music-site :is(#musicSiteUrl,#musicSiteKey,input[type=search],select){
   display:block;min-width:0;width:100%;height:46px;min-height:46px;padding:0 12px;border:1px solid #31516a;
   border-radius:13px;font:inherit;font-size:14px;color:var(--ink);background-color:#061b31;line-height:1.4;
 }
@@ -4763,11 +4767,9 @@ summary.station-summary::-webkit-details-marker{display:none}
   .station-summary{padding:11px;gap:8px}
   .station-mark{display:none}
   .station-form{margin-inline:11px}
-  .station-search{grid-template-columns:1fr auto}
-  .station-search input[type=search]{grid-row:1;grid-column:1/-1}
-  .station-search select{grid-row:2}
+  .station-search{grid-template-columns:minmax(0,1fr) auto}
   .station-links .station-secondary{flex:1 1 auto;min-height:44px}
-  .opt-in-music-site :is(input[type=url],input[type=search],select){font-size:16px}
+  .opt-in-music-site :is(#musicSiteUrl,#musicSiteKey,input[type=search],select){font-size:16px}
 }
 
 /* Use the same circular controls and the same status row in both modes. */
@@ -4844,3 +4846,42 @@ summary.station-summary::-webkit-details-marker{display:none}
 }
 .source-lyrics-actions { margin-top: .5rem; font-size: .87rem; color: var(--muted); }
 .source-lyrics-actions span { margin-right: auto; }
+
+/* Shared by playlist creation, editing and quick add. */
+#playlistDialog { color-scheme:dark; width:min(540px,calc(100vw - 24px)); padding:clamp(16px,3vw,24px) }
+#playlistDialog .dialog-head { margin-bottom:18px }
+#playlistForm { display:grid; grid-template-columns:minmax(0,1fr); gap:9px }
+#playlistForm>label,#playlistMembers legend { color:#d8eaff; font-size:14px; font-weight:600; line-height:1.5 }
+#playlistName {
+  box-sizing:border-box; width:100%; min-width:0; min-height:46px; padding:11px 13px;
+  border:1px solid #456482; border-radius:12px; background:#081e38; color:#f3f9ff;
+  font-family:inherit; font-size:16px; line-height:1.4; caret-color:#6ce5de;
+}
+#playlistName::placeholder { color:#a5bdd5; opacity:1 }
+#playlistDialog :is(input,button):focus-visible { outline:2px solid #70e6df; outline-offset:2px }
+#playlistMembers { border:0; min-width:0; margin:7px 0 0; padding:0; gap:8px; max-height:min(355px,43dvh); overflow-y:auto; grid-template-columns:minmax(0,1fr); grid-auto-rows:max-content }
+#playlistMembers legend { padding:0; margin:0 0 9px }
+#playlistMembers .member-check {
+  display:flex; gap:12px; min-width:0; padding:11px 14px; background:#173557;
+  border:1px solid #355674; border-radius:13px; align-items:center; text-align:left;
+}
+#playlistMembers .member-check:hover { background:#1e4266; border-color:#5885a6 }
+#playlistMembers .member-check:has(:checked) { background:#123f52; border-color:#63dfd9 }
+#playlistMembers .member-check:has(:focus-visible) { box-shadow:inset 0 0 0 1px #9ff5ef }
+#playlistMembers .member-check input { flex:none; width:19px; height:19px; accent-color:#6be4dc; cursor:pointer }
+#playlistMembers .member-check>span { min-width:0; margin:0; overflow-wrap:anywhere }
+#playlistMembers .member-check b { color:#f2f8ff; font-size:15px; line-height:1.4; font-weight:650 }
+#playlistMembers .member-check span span { color:#c0d5ea; font-size:13px; line-height:1.45; margin-top:3px }
+#playlistMembers .summary-note { color:#c0d5ea; background:#112f50; font-size:14px; line-height:1.6; padding:12px }
+#playlistForm .dialog-actions { flex-wrap:wrap; margin-top:10px; gap:10px }
+#playlistForm .button { font-size:14px; min-height:42px; padding:9px 16px; border-radius:22px; white-space:nowrap }
+#playlistForm .button.ghost { color:#e1efff; background:#193754; border:1px solid #416382 }
+#playlistForm .button.primary { color:#062c36; background:#70e6dc; border:1px solid transparent }
+#playlistForm .button.danger { color:#ffb6bb; background:#432c43; border:1px solid #925369 }
+#playlistForm .button:not(:disabled):hover { filter:brightness(1.1) }
+@media(max-width:560px) {
+  #playlistDialog { width:100%; margin:auto 0 0; max-height:92dvh; padding-bottom:calc(16px + env(safe-area-inset-bottom)) }
+  #playlistForm .dialog-actions>span { display:none }
+  #playlistForm .button { min-height:44px; flex:1; padding-inline:10px }
+  #playlistDelete:not([hidden]) { flex-basis:100% }
+}

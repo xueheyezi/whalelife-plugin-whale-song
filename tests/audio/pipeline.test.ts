@@ -316,16 +316,19 @@ test("natural mix uses a stereo bus, freezes effects in the cache and skips disa
   const first = await pipeline.run(input, { signal: new AbortController().signal });
   assert.equal(first.recipeHash, key);
   assert.ok(runner.calls.some(c => c.args?.includes("room") && c.args.at(-1) === "-32"));
-  assert.ok(runner.calls.some(c => c.args?.includes("deess") && c.args.at(-1) === "3.2"));
+  assert.ok(runner.calls.some(c => c.args?.includes("soften") && c.args.at(-2) === "3.2" && c.args.at(-1) === "2.5"));
   assert.ok(runner.calls.some(c => c.args?.some(a => a.includes("channel_layouts=stereo") && a.includes("alimiter"))));
   const rvc = runner.calls.find(c => c.args?.includes("--model"))!;
   assert.ok(rvc.args?.includes("rmvpe") && !rvc.args.includes("--index"));
   runner.calls.length = 0;
   input.artifactId = "cover-22345678";
-  input.mix.effects = singingEffects({ roomDb:-60, deEssDb:0 });
+  input.mix.effects = singingEffects({ roomDb:-60, deEssDb:0, softenDb:0 });
   assert.notEqual(key, computeRecipeHash(input));
   await pipeline.run(input, { signal: new AbortController().signal });
-  assert.equal(runner.calls.some(c => c.args?.includes("room") || c.args?.includes("deess")), false);
+  assert.equal(runner.calls.some(c => c.args?.includes("room") || c.args?.includes("deess") || c.args?.includes("soften")), false);
+  assert.notEqual(key,computeRecipeHash({...input,mix:{...input.mix,effects:singingEffects({smartHarmony:false})}}));
+  assert.throws(()=>singingEffects({smartHarmony:1}));
+  assert.throws(()=>singingEffects({softenDb:6.1}));
 });
 
 test("CoverPipeline refuses to overwrite an existing artifact", async (t) => {

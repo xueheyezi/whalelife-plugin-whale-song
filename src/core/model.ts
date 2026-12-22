@@ -40,7 +40,7 @@ export const BUILTIN_DFY_METADATA = {
   epochCount: 300,
 };
 
-export type SourceSite = "jbsou" | "opensubsonic";
+export type SourceSite = "jbsou" | "opensubsonic" | "website";
 export type SearchPlatform = "netease" | "qq" | "kugou" | "kuwo";
 export type SongImportSource = "upload" | "local-folder" | SourceSite;
 export type VoiceKind = "source-passthrough" | "builtin-rvc" | "custom-rvc";
@@ -79,7 +79,7 @@ export interface RuntimeSettings {
 }
 
 export interface MusicSiteSettings {
-  readonly schema: "authorized-opensubsonic-v1";
+  readonly schema: "authorized-opensubsonic-v1" | "public-website-v1";
   readonly url: string;
   readonly qqFallback: boolean;
   readonly studioAutoLyrics?: true;
@@ -430,7 +430,7 @@ export interface RedactedState {
     voiceClipSeconds: number;
     effects: SingingEffects;
     naturalEffects: SingingEffects;
-    musicSite: { url: string; enabled: boolean; qqFallback: boolean; credentialReady?: boolean; studioAutoLyrics?: true };
+    musicSite: { url: string; enabled: boolean; qqFallback: boolean; credentialReady?: boolean; studioAutoLyrics?: true; mode?: "website" | "library" };
     instrumental: boolean;
     keepHarmony: boolean;
     eqAndDeartifact: boolean;

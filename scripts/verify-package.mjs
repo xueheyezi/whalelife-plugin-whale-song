@@ -7,6 +7,12 @@ import { createHash } from "node:crypto";
 import { lstat, readFile, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
+import {
+  collectRuntimeDependencyFiles,
+  isRuntimeDependencyDirectory,
+  isRuntimeDependencyFile,
+  isRuntimeDependencyPath,
+} from "./runtime-dependencies.ts";
 
 
 const PLUGIN_ID = "whale-song";
@@ -191,6 +197,13 @@ function assertPublishablePath(path, allowDirectory = false) {
   if (parts.some((part) => !part || part === "." || part === ".." || part.startsWith("."))) {
     throw new Error(`发行包路径不安全或包含隐藏段：${path}`);
   }
+  if (isRuntimeDependencyPath(path)) {
+    const allowed = allowDirectory
+      ? isRuntimeDependencyDirectory(path)
+      : isRuntimeDependencyFile(path);
+    if (!allowed) throw new Error(`运行依赖不在发行白名单内：${path}`);
+    return;
+  }
   if (path === "docs/agents" || path.startsWith("docs/agents/")) {
     throw new Error(`发行包包含禁止文档目录：${path}`);
   }
@@ -263,6 +276,7 @@ function lineNumber(text, offset) {
 
 function scanContent(path, bytes) {
   const issues = [];
+  const runtimeDependency = isRuntimeDependencyPath(path);
   const native = binaryKind(bytes);
   if (native) {
     issues.push(`${path}：包含原生二进制（${native}）`);
@@ -278,34 +292,38 @@ function scanContent(path, bytes) {
   if (!textLike && bytes.includes(0)) return issues;
   const text = bytes.toString("utf8");
 
-  WINDOWS_DRIVE_PATH.lastIndex = 0;
-  for (const match of text.matchAll(WINDOWS_DRIVE_PATH)) {
-    const tail = match[2].trimEnd();
-    if (looksLikeRegexFragment(tail)) continue;
-    const absolute = `${match[1].toUpperCase()}:\\${tail}`;
-    if (isAllowedSystemWindowsPath(absolute)) continue;
-    issues.push(`${path}:${lineNumber(text, match.index)}：包含本机绝对 Windows 路径`);
-  }
+  if (!runtimeDependency) {
+    WINDOWS_DRIVE_PATH.lastIndex = 0;
+    for (const match of text.matchAll(WINDOWS_DRIVE_PATH)) {
+      const tail = match[2].trimEnd();
+      if (looksLikeRegexFragment(tail)) continue;
+      const absolute = `${match[1].toUpperCase()}:\\${tail}`;
+      if (isAllowedSystemWindowsPath(absolute)) continue;
+      issues.push(`${path}:${lineNumber(text, match.index)}：包含本机绝对 Windows 路径`);
+    }
 
-  QUOTED_WINDOWS_PATH.lastIndex = 0;
-  for (const match of text.matchAll(QUOTED_WINDOWS_PATH)) {
-    const absolute = match[2].trim();
-    if (looksLikeRegexFragment(absolute.slice(3))) continue;
-    if (isAllowedSystemWindowsPath(absolute)) continue;
-    const message = `${path}:${lineNumber(text, match.index)}：包含本机绝对 Windows 路径`;
-    if (!issues.includes(message)) issues.push(message);
-  }
+    QUOTED_WINDOWS_PATH.lastIndex = 0;
+    for (const match of text.matchAll(QUOTED_WINDOWS_PATH)) {
+      const absolute = match[2].trim();
+      if (looksLikeRegexFragment(absolute.slice(3))) continue;
+      if (isAllowedSystemWindowsPath(absolute)) continue;
+      const message = `${path}:${lineNumber(text, match.index)}：包含本机绝对 Windows 路径`;
+      if (!issues.includes(message)) issues.push(message);
+    }
 
-  UNIX_PRIVATE_PATH.lastIndex = 0;
-  for (const match of text.matchAll(UNIX_PRIVATE_PATH)) {
-    issues.push(`${path}:${lineNumber(text, match.index)}：包含本机用户目录路径`);
+    UNIX_PRIVATE_PATH.lastIndex = 0;
+    for (const match of text.matchAll(UNIX_PRIVATE_PATH)) {
+      issues.push(`${path}:${lineNumber(text, match.index)}：包含本机用户目录路径`);
+    }
   }
 
   const privateKey = PRIVATE_KEY.exec(text);
   if (privateKey) issues.push(`${path}:${lineNumber(text, privateKey.index)}：包含私钥标记`);
-  LEGACY_PRIVATE_PATH.lastIndex = 0;
-  for (const match of text.matchAll(LEGACY_PRIVATE_PATH)) {
-    issues.push(`${path}:${lineNumber(text, match.index)}：包含旧版或私人路径标识`);
+  if (!runtimeDependency) {
+    LEGACY_PRIVATE_PATH.lastIndex = 0;
+    for (const match of text.matchAll(LEGACY_PRIVATE_PATH)) {
+      issues.push(`${path}:${lineNumber(text, match.index)}：包含旧版或私人路径标识`);
+    }
   }
   for (const [label, pattern] of SECRET_PATTERNS) {
     const match = pattern.exec(text);
@@ -374,6 +392,11 @@ async function collectTree(base, sourceWhitelist) {
       assertPublishablePath(directory, true);
       reserve(directory);
       await visit(base, directory);
+    }
+    for (const file of await collectRuntimeDependencyFiles(base)) {
+      assertPublishablePath(file.path);
+      reserve(file.path);
+      files.push(file);
     }
   } else {
     const entries = await readdir(base, { withFileTypes: true });

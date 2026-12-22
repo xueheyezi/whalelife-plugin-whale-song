@@ -4,6 +4,7 @@
  */
 import { lyricsForOutput, readEmbeddedLyrics, type EmbeddedLyrics } from "../sources/embedded-lyrics.ts";
 import { OpenSubsonicClient } from "../sources/opensubsonic.ts";
+import { WebsiteClient } from "../sources/public-website.ts";
 import { rankRemoteSongs } from "../sources/remote-media.ts";
 import type { MusicProvider, RemoteSong } from "../sources/types.ts";
 import { singingEffects } from "../audio/effects.ts";
@@ -87,6 +88,7 @@ export type CoverCoordinatorOptions = {
   dataRoot: string;
   pipeline?: CoverPipeline;
   source?: SongSource;
+  website?: WebsiteClient;
   musicSite?: Pick<OpenSubsonicClient, "search" | "download"> & Partial<Pick<OpenSubsonicClient,
     "downloadIssuedLyrics" | "probeDuration" | "setCredential" | "clearCredential" | "canReuseCredential" | "reuseCredential" | "ready">>;
   runner?: ProcessRunner;
@@ -124,6 +126,7 @@ export class CoverCoordinator implements CoverWorker {
   readonly #pipeline: CoverPipeline;
   readonly #source: SongSource;
   readonly #musicSite: NonNullable<CoverCoordinatorOptions["musicSite"]>;
+  readonly #website: WebsiteClient;
   readonly #runner: ProcessRunner;
   readonly #random: () => number;
   readonly #external: ExternalCoverRunner | undefined;
@@ -139,6 +142,7 @@ export class CoverCoordinator implements CoverWorker {
 
   constructor(options: CoverCoordinatorOptions) {
     this.#repo = options.repo;
+    this.#website = options.website ?? new WebsiteClient();
     this.#musicSite = options.musicSite ?? new OpenSubsonicClient();
     this.#dataRoot = resolve(options.dataRoot);
     this.#pipeline = options.pipeline ?? new CoverPipeline();
@@ -214,7 +218,7 @@ export class CoverCoordinator implements CoverWorker {
       if (known && acquired.matched === "local" && !job.request.uploadIds?.length) {
         asset.title = known.title;
         asset.artist = known.artist;
-        if (known.source === "jbsou") asset.legacyWebImport = true;
+        if (known.source === "jbsou" || known.source === "website") asset.legacyWebImport = true;
         if (known.durationSec) asset.durationSec ??= known.durationSec;
       }
       await this.#recordSong(
@@ -744,34 +748,42 @@ export class CoverCoordinator implements CoverWorker {
   clearMusicCredential() { this.#musicSite.clearCredential?.(); }
 
   async downloadConfiguredCompanion(song: RemoteSong, revision: string, signal: AbortSignal): Promise<EmbeddedLyrics | undefined> {
-    await this.#configuredSite(revision);
-    const lyrics = await this.#musicSite.downloadIssuedLyrics?.(song,signal,revision);
+    const site=(await this.#configuredSite(revision)).settings.musicSite!;
+    const lyrics = site.schema === "public-website-v1"
+      ? await this.#website.companion(site.url,song,signal)
+      : await this.#musicSite.downloadIssuedLyrics?.(song,signal,revision);
     await this.#configuredSite(revision);
     return lyrics;
   }
 
   async searchConfiguredMusic(query: string, provider: MusicProvider, revision: string, signal: AbortSignal) {
-    await this.#configuredSite(revision);
-    const result = await this.#musicSite.search(query, { provider, signal, revision });
+    const site=(await this.#configuredSite(revision)).settings.musicSite!;
+    const result = site.schema === "public-website-v1"
+      ? await this.#website.search(site.url,query,signal)
+      : await this.#musicSite.search(query, { provider, signal, revision });
     await this.#configuredSite(revision);
     return result;
   }
 
   async measureConfiguredSong(song: RemoteSong, revision: string, signal: AbortSignal) {
-    await this.#configuredSite(revision);
+    const site=(await this.#configuredSite(revision)).settings.musicSite!;
+    if (site.schema === "public-website-v1") return this.#website.duration(site.url,song,signal);
     return this.#musicSite.probeDuration?.(song,{signal,revision});
   }
 
-  async importConfiguredMusic(song: RemoteSong, revision: string, signal: AbortSignal): Promise<SongAsset> {
+  async importConfiguredMusic(song: RemoteSong, revision: string, signal: AbortSignal, options?:{lyrics:boolean;interactive?:boolean}): Promise<SongAsset> {
     const state = await this.#configuredSite(revision);
     if (!state.settings.directories.songs) throw new JobError("directories", "请先选择原曲保存目录。");
     const destination = (await ensureWritableDirectory(state.settings.directories.songs)).path;
-    const audio = await this.#musicSite.download(song, { signal, revision, maxBytes:state.settings.maxDownloadBytes });
+    const site=state.settings.musicSite!;
+    const audio = site.schema==="public-website-v1"
+      ? await this.#website.download(site.url,song,signal,state.settings.maxDownloadBytes,options)
+      : await this.#musicSite.download(song, { signal, revision, maxBytes:state.settings.maxDownloadBytes });
     await this.#configuredSite(revision);
     const asset = await this.#source.importDownloadedAudio(song, audio, destination, {
       signal, maxBytes: state.settings.maxDownloadBytes,
     });
-    await this.#recordSong(asset, "opensubsonic");
+    await this.#recordSong(asset, site.schema==="public-website-v1" ? "website" : "opensubsonic");
     return asset;
   }
 
@@ -874,11 +886,12 @@ export class CoverCoordinator implements CoverWorker {
         const hits = await this.searchConfiguredMusic(request.songQuery, "opensubsonic", site.revision, signal);
         const normalise = (value: string) => value.normalize("NFKC").trim().toLocaleLowerCase();
         const exactMatches = rankRemoteSongs(request.songQuery, hits).filter(song =>
-          [song.title, `${song.title} ${song.artist}`, `${song.title} - ${song.artist}`].some(
+          [song.title, `${song.title} ${song.artist}`, `${song.title} - ${song.artist}`,
+            `${song.artist} ${song.title}`, `${song.artist} - ${song.title}`].some(
             text => normalise(text) === normalise(request.songQuery!)) &&
           (song.provider === "opensubsonic" || request.outputKind !== "full" || !previewWarning(song.durationSec)));
         const exact = exactMatches.length===1 ? exactMatches[0] : undefined;
-        if (!exact) throw new SourceError("not_found", "音乐库未找到唯一可下载的同名原曲。请在创作室手动选择有权使用的歌曲。");
+        if (!exact) throw new SourceError("not_found", "未找到唯一匹配的原曲，请同时提供歌名和歌手，或在创作室选择。");
         const asset = await this.importConfiguredMusic(exact, site.revision, signal);
         return { asset, matched: "local", reused: false };
       }
@@ -914,7 +927,7 @@ export class CoverCoordinator implements CoverWorker {
       title: song.title,
       artist: song.artist,
       source: "local",
-      ...(song.source === "jbsou" ? { legacyWebImport: true } : {}),
+      ...(song.source === "jbsou" || song.source === "website" ? { legacyWebImport: true } : {}),
       filename: song.localPath.split(/[\\/]/).at(-1) ?? song.id,
       hostPath: song.localPath,
       extension: extensionFor(song.localPath),
@@ -963,7 +976,8 @@ export class CoverCoordinator implements CoverWorker {
     const command = ffprobeDurationCommand(toolchain, sourcePath);
     const result = await this.#runner.run({
       executable: command.executable,
-      args: command.args,
+      args: sourcePath.endsWith(".mp3.part")
+        ? ["-protocol_whitelist","file","-f","mp3",...command.args] : command.args,
       ...(command.cwd ? { cwd: command.cwd } : {}),
       timeoutMs: 30_000,
       signal,

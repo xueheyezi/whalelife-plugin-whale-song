@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 import { NATURAL_EFFECTS } from "../../src/audio/effects.ts";
 import { ProcessRunner } from "../../src/audio/runner.ts";
-import { renderStudioMix } from "../../src/audio/studio.ts";
+import { renderStudioMix, rebalanceHarmony } from "../../src/audio/studio.ts";
 import type { CoverInput } from "../../src/audio/types.ts";
 
 const python = process.env.WHALE_SONG_DSP_PYTHON ?? (process.platform === "win32" ? "python" : "python3");
@@ -99,9 +99,14 @@ test("studio mix renders real FFmpeg/NumPy: stereo, de-ess, wet tail, gain and m
     });
     return pcm(await readFile(output));
   }
-  const dry = await runMix("dry",{deEssDb:0,roomDb:-60},1,2);
-  const effects = await runMix("effects",{deEssDb:8,roomDb:-19},.8,2);
-  const mono = await runMix("mono",{stereo:false,deEssDb:0,roomDb:-60},.4,1);
+  const dry = await runMix("dry",{deEssDb:0,softenDb:0,roomDb:-60},1,2);
+  const effects = await runMix("effects",{deEssDb:8,softenDb:0,roomDb:-19},.8,2);
+  const mono = await runMix("mono",{stereo:false,deEssDb:0,softenDb:0,roomDb:-60},.4,1);
+  const soft = await runMix("soft",{deEssDb:0,softenDb:4,roomDb:-60},1,2);
+  assert.ok(paths[3].includes("soften"));
+  assert.equal(soft.v.length,dry.v.length);
+  assert.ok(signal(soft.v,2,0,2000,17000,6800)<.9*signal(dry.v,2,0,2000,17000,6800));
+  assert.ok(Math.abs(signal(soft.v,2,0,2000,17000,430)/signal(dry.v,2,0,2000,17000,430)-1)<.01);
   assert.equal(dry.channels,2); assert.equal(effects.channels,2); assert.equal(mono.channels,1);
   const dryHigh = signal(dry.v,2,0,2000,17000,6800);
   const wetHigh = signal(effects.v,2,0,2000,17000,6800);
@@ -114,4 +119,43 @@ test("studio mix renders real FFmpeg/NumPy: stereo, de-ess, wet tail, gain and m
   assert.ok(paths[1].includes("room") && paths[1].includes("deess"));
   assert.ok(!paths[0].includes("room") && !paths[0].includes("deess"));
   for (const v of effects.v) assert.ok(Math.abs(v) < .96, "real limiter caps the result");
+});
+
+test("智能和声只纠正混入和声的主唱，独立和声和静音不触发", {
+  skip: !ready && !required ? "FFmpeg and NumPy required" : false,
+},async t=>{
+  const root=await mkdtemp(join(tmpdir(),"whale-smart-"));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const runner=new ProcessRunner();
+  const lead=join(root,"lead.wav"), harmony=join(root,"backing.wav");
+  const tools={ffmpeg,ffprobe:"ffprobe",msst:{executable:python,root,script:"none",modelType:"none",configPath:"none",checkpointPath:"none"},
+    rvc:{executable:python,root,cliPath:"none"}};
+  const run=()=>rebalanceHarmony(tools,root,lead,harmony,async (_,spec)=>{
+    const out=await runner.run({...spec,timeoutMs:30000});
+    assert.equal(out.exitCode,0,out.stderr);
+    return out;
+  });
+  const wave=(i:number,hz:number)=>Math.sin(i*2*Math.PI*hz/rate);
+  await writeFile(lead,wav(2,()=>0));
+  await writeFile(harmony,wav(2,()=>0));
+  assert.equal(await run(),undefined);
+  await writeFile(lead,wav(2,i=>.2*wave(i,340)));
+  await writeFile(harmony,wav(2,(i,c)=>.28*wave(i,c?550:770)));
+  assert.equal(await run(),undefined);
+  await writeFile(harmony,wav(2,i=>.68*wave(i,550)));
+  assert.equal(await run(),undefined);
+  await writeFile(harmony,wav(2,(i,c)=>i<rate/2?.38*wave(i,340):.18*wave(i,c?550:770)));
+  const result=await run();
+  assert.ok(result && result.seconds>.25 && result.seconds<.85);
+  const mono=(file:string)=>{
+    const out=spawnSync(ffmpeg,["-v","error","-i",file,"-ac","1","-f","f32le","-"]);
+    assert.equal(out.status,0);
+    return Float64Array.from(new Float32Array(out.stdout.buffer,out.stdout.byteOffset,out.stdout.length/4));
+  };
+  const a=mono(lead), b=mono(harmony), x=mono(result.lead), y=mono(result.harmony);
+  assert.equal(x.length,a.length);
+  assert.ok(signal(y,1,0,1000,10000,340)<.1*signal(b,1,0,1000,10000,340));
+  assert.ok(signal(x,1,0,1000,10000,340)>2*signal(a,1,0,1000,10000,340));
+  for(let i=0;i<a.length;i++)assert.ok(Math.abs(a[i]+b[i]-x[i]-y[i])<.00001);
+  for(let i=40000;i<a.length;i++)assert.ok(Math.abs(y[i]-b[i])<.0001);
 });

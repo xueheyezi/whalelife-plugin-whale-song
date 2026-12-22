@@ -5,16 +5,20 @@
 
 export type AudioExtension = ".aac" | ".flac" | ".m4a" | ".mp3" | ".ogg" | ".opus" | ".wav";
 
-export type MusicProvider = "netease" | "qq" | "kugou" | "kuwo" | "opensubsonic";
+export type MusicProvider = "netease" | "qq" | "kugou" | "kuwo" | "opensubsonic" | "website";
 
 export type RemoteSong = {
   provider: MusicProvider; id: string; title: string; artist: string;
   downloadUrl: string; durationSec?: number; quality?: string; page: number; sourceIndex: number;
   mayHaveCompanion?: true;
+  lyricUrl?: string;
+  coverUrl?: string;
+  pageUrl?: string;
 };
 
 export type DownloadedAudio = {
   bytes: Uint8Array; extension: AudioExtension; mime: string; sha256: string; sourceUrl: string;
+  minimumDurationSec?: number;
 };
 
 export type LocalSong = {

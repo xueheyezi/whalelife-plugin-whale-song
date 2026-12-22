@@ -601,9 +601,37 @@ try {
   assert.equal(await cdp.value(`document.querySelector('#musicSiteUrl').value`), "");
   assert.equal(await cdp.value(`!document.querySelector('#musicSiteQuery') || document.querySelector('#musicSiteQuery').disabled`), true);
   assert.equal(await cdp.value(`document.querySelector('[name="studioLyricsConsent"]').checked`),false);
+  assert.equal(await cdp.value(`document.querySelector('[data-music-mode="website"]').getAttribute('aria-pressed')`),"true");
+  assert.equal(await cdp.value(`!!document.querySelector('#musicSiteKey')`),false);
+  await cdp.value(`(() => {
+    const f = document.querySelector('[data-music-config]');
+    f.elements.url.value = 'music.example.org';
+    f.elements.url.dispatchEvent(new Event('input',{bubbles:true}));
+    f.elements.confirmed.checked = true;
+    f.requestSubmit();
+  })()`);
+  await cdp.wait(`document.querySelector('#musicSiteQuery')?.disabled === false`,4000);
+  const webSave = actions.filter(row=>row.action==="save-music-site").at(-1);
+  assert.equal(webSave.mode,"website");
+  assert.equal(webSave.apiKey,undefined);
+  await cdp.value(`(() => {
+    const f=document.querySelector('[data-music-search]'); f.elements.query.value='网站测试'; f.requestSubmit();
+  })()`);
+  await cdp.wait(`document.querySelector('[data-music-with-lyrics]')`,4000);
+  assert.equal(await cdp.value(`!!document.querySelector('[data-manual-import]')`),false);
+  await cdp.value(`document.querySelector('[data-music-with-lyrics]').click()`);
+  await cdp.wait(`document.querySelector('#confirmAccept').closest('dialog')?.open`,4000);
+  await cdp.value(`document.querySelector('#confirmAccept').click()`);
+  await cdp.wait(`document.querySelector('[data-manual-import]')`,4000);
+  const webAttempt=actions.filter(row=>row.action==="import-music-site").at(-1);
+  assert.equal(webAttempt.interactive,undefined);
+  assert.equal(webAttempt.lyricsConfirmed,true);
+  await cdp.value(`document.querySelector('[data-music-clear]').click()`);
+  await cdp.wait(`document.querySelector('#musicSiteUrl')?.value === '' && !document.querySelector('#musicSiteQuery')`,4000);
   await cdp.value(`document.querySelector('[data-source-tab="file"]').click()`);
   await cdp.value(`(() => {
     document.querySelector('[data-source-tab="site"]').click();
+    document.querySelector('[data-music-mode="library"]').click();
     const f = document.querySelector('[data-music-config]');
     f.elements.url.value = 'https://library.example.net/';
     f.elements.apiKey.value = 'fixture-only-key-0123456789';
@@ -638,11 +666,19 @@ try {
       || el.leadGain.value !== '100' || el.instrumentalGain.value !== '100') return [...el].map(e => [e.name,e.value,e.checked,e.disabled]);
     f.querySelector('[data-fx-group="gain"]').open = true;
     const slider = f.querySelector('[data-slider="leadGain"]');
+    if (!el.smartHarmony.checked || el.softenDb.value!=="2.5") return "smart defaults missing";
+    el.eqDeblur.click();
+    if (!el.softenDb.closest(".fx-control").hidden) return "softening visible without EQ";
+    el.eqDeblur.click();
     slider.value = '87';
     slider.dispatchEvent(new Event('input',{bubbles:true}));
     el.keepHarmony.click();
+    if (!el.smartHarmony.closest("label").hidden) return "smart harmony visible without split";
     if (!el.leadGain.closest('.fx-control').hidden || el.soloGain.closest('.fx-control').hidden) return "harmony rows failed to switch";
     el.keepHarmony.click();
+    if (el.smartHarmony.closest("label").hidden) return "smart harmony not restored";
+    el.smartHarmony.click();
+    el.softenDb.value="3.5";
     if (!f.checkValidity()) return [...f.querySelectorAll(':invalid')].map(e => [e.name,e.value,e.validationMessage]);
     return el.leadGain.value === '87' || el.leadGain.value;
   })()`), true);
@@ -650,8 +686,10 @@ try {
   await captureScreenshot(cdp, "effects-desktop.png");
   await cdp.value(`document.querySelector('[data-fx-save]').click()`);
   await waitFor(() => actions.some(a => a.action === "save-config" && a.patch?.effects?.leadGain === .87), 4000, "save singing defaults");
+  assert.ok(actions.some(a=>a.patch?.effects?.smartHarmony===false&&a.patch.effects.softenDb===3.5));
   await cdp.value(`document.querySelector('[data-fx-reset]').click()`);
   assert.equal(await cdp.value(`document.querySelector('[name=leadGain]').value`), "100");
+  assert.ok(await cdp.value(`document.querySelector('[name=smartHarmony]').checked && document.querySelector('[name=softenDb]').value==="2.5"`));
 
   // Real browser: this studio must not enqueue combined vocals by default.
   state.config.runtime.karaokeModelPath=false;
@@ -834,6 +872,31 @@ try {
 
   await cdp.value(`document.querySelector('[data-new-playlist]').click()`);
   await cdp.wait(`document.querySelector('#playlistDialog').open`, 3_000);
+  const playlistChecks=await cdp.value(`(() => {
+    const dialog=document.querySelector('#playlistDialog');
+    const row=dialog.querySelector('.member-check');
+    const checkbox=row.querySelector('input');
+    const inspect=()=>{
+      const rgb=color=>color.match(/[\\d.]+/g).map(Number);
+      const surface=rgb(getComputedStyle(row).backgroundColor);
+      const base=rgb(getComputedStyle(dialog).backgroundColor);
+      const bg=base.slice(0,3).map((x,i)=>x+(surface[i]-x)*(surface[3]??1));
+      const luminance=values=>values.slice(0,3).reduce((sum,v,i)=>{
+        const n=v/255;
+        return sum+[.2126,.7152,.0722][i]*(n<=.04045?n/12.92:((n+.055)/1.055)**2.4);
+      },0);
+      return ['b','span>span'].map(selector=>{
+        const style=getComputedStyle(row.querySelector(selector));
+        const a=luminance(rgb(style.color)),b=luminance(bg);
+        return {ratio:(Math.max(a,b)+.05)/(Math.min(a,b)+.05),size:parseFloat(style.fontSize)};
+      });
+    };
+    const off=inspect(); checkbox.checked=true;
+    const on=inspect(); checkbox.checked=false;
+    return [...off,...on];
+  })()`);
+  assert.ok(playlistChecks.every(({ratio,size})=>ratio>=4.5&&size>=12),JSON.stringify(playlistChecks));
+  await captureScreenshot(cdp,"playlist-create.png");
   await cdp.value(`(() => {
     document.querySelector('#playlistName').value = '夜航循环';
     document.querySelector('#playlistMembers input[value="track-2"]').checked = true;
@@ -841,6 +904,20 @@ try {
   })()`);
   await cdp.wait(`document.querySelector('#playlistDialog') && !document.querySelector('#playlistDialog').open && [...document.querySelectorAll('.playlist-select b')].some(node => node.textContent === '夜航循环')`, 6_000);
   assert.equal(actions.some((item) => item.action === "create-playlist" && item.csrf), true);
+  await cdp.value(`document.querySelector('[data-track-playlists="track-2"]').click()`);
+  await cdp.wait(`document.querySelector('#playlistDialog').open && document.querySelector('#playlistMembers input[value="playlist-new"]').checked`,3000);
+  assert.equal(await cdp.value(`(() => {
+    const row=document.querySelector('#playlistMembers input[value="playlist-new"]').closest('label');
+    const title=getComputedStyle(row.querySelector('b'));
+    const count=getComputedStyle(row.querySelector('span>span'));
+    return document.querySelector('#playlistDialogTitle').textContent==="加入歌单" &&
+      row.textContent.includes("夜航循环") && parseFloat(title.fontSize)>=14 &&
+      parseFloat(count.fontSize)>=12 && !document.querySelector('#playlistName').required &&
+      getComputedStyle(row).backgroundColor!=="rgba(255, 255, 255, 0.42)";
+  })()`),true);
+  await captureScreenshot(cdp,"playlist-quick-add.png");
+  await cdp.value(`document.querySelector('#playlistForm [data-close-dialog]').click()`);
+  await cdp.wait(`!document.querySelector('#playlistDialog').open`,3000);
 
   await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
   const builtinVoiceState = state.voices.find((item) => item.id === "builtin-dfy-yu01");
@@ -1799,13 +1876,17 @@ async function handleApi(request, response, url) {
       return json(response, 200, { ok: true, result: voice });
     }
     if (input.action === "save-music-site") {
-      state.config.musicSite = {url:input.url ?? "",enabled:Boolean(input.url),credentialReady:Boolean(input.apiKey),qqFallback:false,studioAutoLyrics:input.studioLyricsConsent===true && Boolean(input.url)};
+      state.config.musicSite = {url:input.url ? new URL(input.url.includes("://")?input.url:"https://"+input.url).href : "",mode:input.url ? input.mode : undefined,enabled:Boolean(input.url),credentialReady:Boolean(input.apiKey)||input.mode==="website",qqFallback:false,studioAutoLyrics:input.studioLyricsConsent===true && Boolean(input.url)};
       return json(response,200,{ok:true,result:{enabled:state.config.musicSite.enabled}});
     }
     if (input.action === "search-music-site") {
+      if(input.query==="网站测试")return json(response,200,{ok:true,result:{results:[
+        {id:"web-test",title:"网站测试",artist:"合成",manualFallback:true,pageUrl:"https://music.example.org/play/1",mayHaveCompanion:true}
+      ]}});
       return json(response,200,{ok:true,result:{results:[{id:"test-track",title:"合成测试",artist:"合成",durationSec:4,mayHaveCompanion:true},{id:"test-audio-only",title:"无词样本",artist:"合成",durationSec:3,mayHaveCompanion:false}]}});
     }
     if (input.action === "import-music-site") {
+      if(input.resultId==="web-test")return json(response,200,{ok:false,error:"测试站点没有提供普通 MP3"});
       const song={id:"test-site-import",title:"合成测试",artist:"合成",source:"jbsou",durationSec:4,hasAttachedLyrics:input.lyricsConfirmed===true || state.config.musicSite.studioAutoLyrics===true,lyricStatus:input.lyricsConfirmed===true || state.config.musicSite.studioAutoLyrics===true ? "saved" : undefined};
       state.songs.push(song);
       return json(response,200,{ok:true,result:song});

@@ -23,7 +23,7 @@ function normalized(value: unknown): string {
 }
 
 export function onlineLyricsSignature(track: TrackRecord, song?: SongRecord): Signature | undefined {
-  if (track.embeddedLyrics || !song || (song.source !== "jbsou" && song.source !== "opensubsonic") || song.id !== track.songId) return;
+  if (track.embeddedLyrics || !song || !["jbsou","website","opensubsonic"].includes(song.source) || song.id !== track.songId) return;
   const title = normalized(song.title), artist = normalized(song.artist), duration = song.durationSec;
   if (!title || !artist || duration === null || !Number.isFinite(duration) || duration < 1 || duration > 3600) return;
   // Only known provenance and timelines. Never derive names from a local path or an upload.

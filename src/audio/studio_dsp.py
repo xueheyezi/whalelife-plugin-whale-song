@@ -6,12 +6,79 @@ import sys
 import numpy as np
 
 
-def deess(source, destination, depth):
+def harmony(lead_path, backing_path):
+    """Estimate shared, centred singing on 20 ms blocks. Never gate on volume alone."""
+    lead = np.memmap(lead_path, "<f4", "r+").reshape(-1, 2)
+    backing = np.memmap(backing_path, "<f4", "r+").reshape(-1, 2)
+    length = min(len(lead), len(backing))
+    hop = 882
+    if length < hop * 15:
+        return 0
+    # Use bounded batches even for long tracks. Analysis uses mid and side power
+    # and the zero-lag cross product of the two mid channels.
+    count = (length + hop - 1) // hop
+    stats = np.zeros((4, count), dtype="d")
+    for i in range(0, count, 512):
+        end = min(length, (i+512)*hop)
+        a, b = lead[i*hop:end], backing[i*hop:end]
+        x, y = a.mean(axis=1), b.mean(axis=1)
+        side = (b[:, 0] - b[:, 1]) * .5
+        for row, energy in enumerate((x*x, y*y, side*side, x*y)):
+            values = np.add.reduceat(energy, np.arange(0, len(x), hop), dtype="d") / hop
+            stats[row, i:i+len(values)] = values
+    if not np.isfinite(stats).all():
+        raise ValueError("invalid stem samples")
+
+    def average(v, radius):
+        w = np.hanning(2 * radius + 3)[1:-1]
+        return np.convolve(np.pad(v, radius, mode="edge"), w / w.sum(), mode="valid")
+
+    def ramp(v, low, high):
+        return np.clip((v-low)/(high-low), 0, 1)
+
+    a, b, side, cross = (average(v, 12) for v in stats)
+    delta = 10*np.log10((b+1e-10)/(a+1e-10))
+    centre = 10*np.log10((b+1e-10)/(side+1e-10))
+    similarity = cross / np.sqrt((a+1e-10)*(b+1e-10))
+    active = ramp(10*np.log10(b+1e-10), -46, -33)
+    shared = ramp(similarity, .14, .42) * ramp(delta, -12, -3)
+    # A collapsed lead can no longer correlate with its missing syllables.
+    # Don't move a loud, unrelated second singer solely because they are centred.
+    nearby = average(active * ramp(similarity, .10, .34), 100)
+    weak_lead = 1 - ramp(10*np.log10(a+1e-10), -47, -35)
+    dominant = (ramp(delta, 1, 8) * ramp(centre, 2, 5)
+                * np.maximum(weak_lead, ramp(nearby, .025, .22)))
+    evidence = active * ramp(centre, 1, 4) * np.maximum(shared, dominant)
+    weight = average(ramp(average(evidence, 14), .16, .58), 7)
+    if not np.any(weight > .15):
+        return 0
+    # Move the centre into the RVC input, leaving a reduced stereo spread.
+    # A smooth crossfade avoids hard switches at syllables and segment edges.
+    for start in range(0, length, hop*512):
+        end = min(length, start+hop*512)
+        i, j = max(0, start//hop-1), min(count, end//hop+2)
+        w = np.interp(np.arange(start, end), (np.arange(i, j)+.5)*hop,
+                      weight[i:j]).astype("f")[:, None]
+        x, y = lead[start:end], backing[start:end]
+        mid = y.mean(axis=1, keepdims=True)
+        x += mid * (.97*w)
+        y -= w * (.97*mid + .55*(y-mid))
+    lead.flush()
+    backing.flush()
+    return round(float(weight.sum()) * .02, 2)
+
+
+def deess(source, destination, depth, soften=0.):
     x = np.memmap(source, "<f4", "r")
     size, hop, batch = 1024, 256, 768
     window = np.sqrt(np.hanning(size + 1)[:-1] / 2).astype("f")
     mask = np.interp(np.fft.rfftfreq(size, 1 / 40000),
                      [0, 3900, 5700, 9000, 12800, 20000], [0, 0, 1, 1, 0, 0]).astype("f")
+    # A separate, shallow dynamic cut for narrow, ringing upper harmonics.
+    # Keep low formants, breath noise and the attacks of consonants intact.
+    band = np.interp(np.fft.rfftfreq(size, 1 / 40000),
+                     [0, 1850, 2900, 5900, 8000, 20000], [0, 0, 1, 1, 0, 0])
+    envelope = np.zeros_like(band)
     count = (len(x) + size) // hop + 1
 
     def spectra():
@@ -37,6 +104,21 @@ def deess(source, destination, depth):
     with open(destination, "wb") as out:
         for i, spec in spectra():
             gain = 10 ** (-smooth[i:i+len(spec), None] * mask[None, :] / 20)
+            if soften > 0:
+                power = np.abs(spec)**2
+                # Compare each peak against a roughly 1 kHz neighbourhood.
+                acc = np.cumsum(np.pad(power, ((0, 0), (14, 13))), axis=1, dtype="d")
+                local = (acc[:, 27:] - acc[:, :-27]) / 27
+                prominence = 10*np.log10((power+1e-10)/(local+1e-10))
+                level = 10*np.log10(power * 8 / size**2 + 1e-12)
+                peaks = np.clip((prominence-6.)/5., 0, 1) * np.clip((level+57)/20, 0, 1)
+                spread = np.pad(peaks, ((0, 0), (2, 2)))
+                peaks = np.maximum.reduce([spread[:, j:j+len(band)] * v
+                                           for j, v in enumerate((.4, .82, 1., .82, .4))])
+                for k, target in enumerate(peaks):
+                    envelope += (target-envelope)*np.where(target>envelope, .32, .115)
+                    peaks[k] = envelope
+                gain *= 10**(-soften*peaks*band/20)
             frames = np.fft.irfft(spec * gain) * window
             span = len(spec) * hop
             y = np.zeros(span + len(tail), dtype="f")
@@ -81,5 +163,8 @@ def room(source, destination, send_db):
 
 
 if __name__ == "__main__":
-    mode, src, dest, value = sys.argv[1:]
-    {"deess": deess, "room": room}[mode](src, dest, float(value))
+    mode, src, dest, *values = sys.argv[1:]
+    if mode == "harmony":
+        print(harmony(src, dest))
+    else:
+        {"deess": deess, "room": room, "soften": deess}[mode](src, dest, *map(float, values))

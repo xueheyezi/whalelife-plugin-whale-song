@@ -151,6 +151,7 @@ import { createLyricsPlayer, lyricsMarkup } from "./player-lyrics.js";
   const ui = {
     sourceTab: "file",
     musicDraft: null,
+    musicMode: null,
     musicEditing: false,
     musicError: "",
     musicConfirmed: false,
@@ -2031,6 +2032,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     ["presenceDb", "清晰度 · 3.2 kHz", -6, 3, .1, "dB"],
     ["gateThreshold", "降噪门限", 0, .04, .001, "", 1, "设为 0 关闭。偏低能保留更轻的气息与尾音。"],
     ["deEssDb", "动态去齿音", 0, 8, .1, "dB", 1, "只处理突出的齿音，设为 0 关闭。"],
+    ["softenDb", "金属音柔化", 0, 6, .5, "dB", 1, "只衰减突出的中高频尖峰。数值越大越柔和，过高可能损失明亮感。设为 0 关闭。"],
     ["roomDb", "房间混响", -60, -16, 1, "dB", 1, "最左侧关闭，向右增加空间感。"],
     ["limiterLimit", "限幅阈值", 70, 99, 1, "%", 100],
   ].map(([key,title,min,max,step,unit,scale=1,help]) => ({ key,title,min,max,step,unit,scale,help }));
@@ -2043,7 +2045,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
   }
   function renderEffects(backend) {
     if (!fxAvailable(backend)) return `<p class="fx-info">此外部引擎只支持基础设置。切换到本机引擎后可调整自然演唱参数。</p>`;
-    const controls = (start,end) => effectFields.slice(start,end).map(({key,title,min,max,step,unit,help}) => `
+    const controls = (start,end) => effectFields.slice(start,end).filter(f=>!backend.external || f.key!=="softenDb").map(({key,title,min,max,step,unit,help}) => `
       <div class="fx-control" data-effect-row="${key}">
         <label for="fx-${key}">${title}</label>
         <div class="fx-value"><input type="number" required min="${min}" max="${max}" step="${step}" name="${key}" id="fx-${key}" aria-label="${title}${unit}"><small>${unit}</small></div>
@@ -2085,7 +2087,8 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     };
     if (field("f0Method")) {
       const effects = { f0Method: field("f0Method").value, stereo: field("stereo").checked };
-      for (const {key,scale} of effectFields) effects[key] = Number(field(key).value) / scale;
+      if (field("smartHarmony")) effects.smartHarmony = field("smartHarmony").checked;
+      for (const {key,scale} of effectFields) if (field(key)) effects[key] = Number(field(key).value) / scale;
       processing.effects = effects;
     }
     return processing;
@@ -2096,12 +2099,15 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     const name = form.querySelector("[data-fx-name]");
     if (!p.effects) { name.textContent = "外部引擎"; return; }
     const fx = p.effects;
+    const smart = form.elements.namedItem("smartHarmony");
+    if (smart) smart.closest("label").hidden = !p.keepHarmony;
     const voice = viewState.voices.find(v => v.id === ui.selectedVoiceId);
     const noIndex = Boolean(voice && !voice.indexSha256 && !voiceIsBuiltin(voice));
     form.querySelector("[data-no-index]").hidden = !noIndex;
     for (const {key} of effectFields) {
       const row = form.querySelector(`[data-effect-row="${key}"]`);
-      const isTone = ["highPassHz","lowPassHz","presenceDb","deEssDb","gateThreshold"].includes(key);
+      if (!row) continue;
+      const isTone = ["highPassHz","lowPassHz","presenceDb","deEssDb","softenDb","gateThreshold"].includes(key);
       const hidden = (isTone && !p.eqDeblur) || (["leadGain","harmonyGain"].includes(key) && !p.keepHarmony)
         || (key === "soloGain" && p.keepHarmony) || (key === "instrumentalGain" && !p.instrumental);
       row.hidden = hidden;
@@ -2111,7 +2117,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
       range.value = input.value;
       input.disabled = range.disabled = key === "indexRate" && noIndex;
     }
-    name.textContent = Object.entries(viewState.config.naturalEffects ?? naturalEffectsFallback).every(([key,v]) => fx[key] === v)
+    name.textContent = Object.entries(viewState.config.naturalEffects ?? naturalEffectsFallback).every(([key,v]) => !form.elements.namedItem(key) || fx[key] === v)
       && p.eqDeblur && p.loudnessMatch && p.instrumental && (p.keepHarmony || form.elements.keepHarmony.disabled)
       ? "自然演唱 · 默认" : "自定义";
     form.querySelector('[data-fx-summary="gain"]').textContent = fx.stereo ? "立体声" : "单声道";
@@ -2121,19 +2127,20 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
 
   const naturalEffectsFallback = { leadGain:1, soloGain:1, harmonyGain:1, instrumentalGain:1,
     indexRate:0, rmsMixRate:.75, protect:.33, f0Method:"rmvpe", stereo:true, highPassHz:65,
-    lowPassHz:16000, presenceDb:-.8, gateThreshold:.009, deEssDb:3.2, roomDb:-32, limiterLimit:.95 };
+    lowPassHz:16000, presenceDb:-.8, gateThreshold:.009, deEssDb:3.2, roomDb:-32, limiterLimit:.95, smartHarmony:true, softenDb:2.5 };
 
   function initEffects(form) {
     const backend = coverBackendMeta(viewState);
     const config = viewState.config;
     const field = name => form.elements.namedItem(name);
-    const natural = config.naturalEffects ?? naturalEffectsFallback;
+    const natural = { ...naturalEffectsFallback, ...config.naturalEffects };
     function fill(reset) {
       const fx = reset ? natural : { ...natural, ...config.effects };
       if (field("stereo")) {
         field("stereo").checked = fx.stereo;
         field("f0Method").value = fx.f0Method;
-        for (const {key,scale} of effectFields) field(key).value = String(Number((fx[key]*scale).toFixed(4)));
+        if (field("smartHarmony")) field("smartHarmony").checked = fx.smartHarmony;
+        for (const {key,scale} of effectFields) if (field(key)) field(key).value = String(Number((fx[key]*scale).toFixed(4)));
       }
       field("keepHarmony").checked = canSeparate(backend) && (reset || config.keepHarmony !== false);
       field("keepHarmony").disabled = !canSeparate(backend);
@@ -2341,8 +2348,9 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
               <div class="mix-section-a fx-panel">
                 <div class="option-heading"><h3>演唱效果</h3><span data-fx-name></span></div>
                 <div class="switch-list-a">
-                  <label class="switch-row compact"><span class="switch-copy"><strong>保留原曲和声</strong><span>${canSeparate(backend) ? "只把模型分出的主唱送去换声，原和声单独混回。分离干净程度取决于音频和模型；关闭时会转换整条人声。" : backend.external ? "外部引擎未明确支持只换分轨主唱；需另行确认是否转换整条人声。" : "未设置主唱/和声分离模型；需另行确认是否转换整条人声。"}</span></span><input class="switch" type="checkbox" name="keepHarmony"></label>
-                  <label class="switch-row compact"><span class="switch-copy"><strong>人声优化</strong><span>${fxAvailable(backend) ? "均衡、轻度降噪和动态去齿音" : "使用外部引擎提供的人声处理"}</span></span><input class="switch" type="checkbox" name="eqDeblur"></label>
+                  <label class="switch-row compact"><span class="switch-copy"><strong>保留原曲和声</strong><span>${canSeparate(backend) ? "主唱换声，和声单独混回。关闭后转换整条人声。" : backend.external ? "外部引擎未明确支持只换分轨主唱，需确认是否转换整条人声。" : "未设置主唱和声分离模型，需确认是否转换整条人声。"}</span></span><input class="switch" type="checkbox" name="keepHarmony"></label>
+                  ${!backend.external && canSeparate(backend) ? `<label class="switch-row compact" data-smart-harmony><span class="switch-copy"><strong>智能和声检测</strong><span>逐段检查，把疑似混入和声的主唱一起换声。关闭后沿用原始分轨。</span></span><input class="switch" type="checkbox" name="smartHarmony"></label>` : ""}
+                  <label class="switch-row compact"><span class="switch-copy"><strong>人声优化</strong><span>${backend.external ? "使用外部引擎提供的人声处理" : "均衡、轻度降噪、动态去齿音和金属音柔化"}</span></span><input class="switch" type="checkbox" name="eqDeblur"></label>
                   <label class="switch-row compact"><span class="switch-copy"><strong>自动响度匹配</strong><span>让新主唱接近原唱的整体响度</span></span><input class="switch" type="checkbox" name="loudnessMatch"></label>
                   <label class="switch-row compact"><span class="switch-copy"><strong>混入伴奏</strong><span>关闭后只导出人声</span></span><input class="switch" type="checkbox" name="instrumental"></label>
                 </div>
@@ -2380,6 +2388,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
   function songSourceLabel(song) {
     if (["folder", "local-folder"].includes(song.source)) return "本地文件夹";
     if (song.source === "opensubsonic") return "授权音乐库 · 已保存本机";
+    if (song.source === "website") return "网站原曲 · 已保存本机";
     if (song.source === "jbsou") return "旧版网站原曲 · 已保存本机";
     if (song.source === "site") return "历史导入";
     return "本地音频";
@@ -2388,6 +2397,8 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
   function renderMusicSite() {
     const site = viewState.config.musicSite ?? {};
     const saved = site.enabled === true;
+    const mode = ui.musicMode ?? site.mode ?? (saved ? "library" : "website");
+    const web = mode === "website";
     const working = busy("music-site");
     const clean = ui.musicDraft === null;
     const unlocked = site.credentialReady === true;
@@ -2404,18 +2415,22 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
       <details class="station-settings" ${(!saved || !unlocked || !clean || ui.musicEditing) ? "open" : ""}>
         <summary class="station-summary" data-site-summary>${header}<span class="station-edit">网站设置 ${icon("chevron")}</span></summary>
         <form class="station-form" data-music-config>
-          <label for="musicSiteUrl">音乐库地址（Navidrome / OpenSubsonic）</label>
-          <input id="musicSiteUrl" name="url" type="url" maxlength="240" autocomplete="off"
-            placeholder="输入你的音乐库 HTTPS 地址" value="${esc(ui.musicDraft ?? site.url ?? "")}" ${working ? "disabled" : ""}>
-          <small>仅连接有权访问的 OpenSubsonic 兼容音乐库；不抓取普通音乐网页。清除地址不删除已下载的原曲。</small>
+          <div class="music-mode" role="group" aria-label="音乐来源">
+            <button type="button" data-music-mode="website" aria-pressed="${web}" ${working ? "disabled" : ""}>普通网站</button>
+            <button type="button" data-music-mode="library" aria-pressed="${!web}" ${working ? "disabled" : ""}>音乐库 · API Key</button>
+          </div>
+          <label for="musicSiteUrl">${web ? "搜歌网站地址" : "音乐库地址（Navidrome / OpenSubsonic）"}</label>
+          <input id="musicSiteUrl" name="url" type="${web ? "text" : "url"}" inputmode="url" spellcheck="false" maxlength="240" autocomplete="off"
+            placeholder="${web ? "输入网站域名或 HTTPS 首页地址" : "输入你的音乐库 HTTPS 地址"}" value="${esc(ui.musicDraft ?? site.url ?? "")}" ${working ? "disabled" : ""}>
+          ${web ? `<small>本机试用 · 无需密钥。支持部分公开搜索框和同站音频链接。部分网站需在原站确认下载。</small>` : `
           <label for="musicSiteKey">音乐库 API Key</label>
           <input id="musicSiteKey" name="apiKey" type="password" autocomplete="off" maxlength="160"
-            placeholder="${unlocked ? "留空则沿用当前会话的密钥" : "填写音乐库为你创建的 API Key"}" ${working ? "disabled" : ""}>
-          <small>密钥只保留在宿主内存，切换地址或重启要重新填写。不要填写音乐库账号密码。</small>
+            placeholder="${unlocked && site.mode==="library" ? "留空则沿用当前会话的密钥" : "填写音乐库为你创建的 API Key"}" ${working ? "disabled" : ""}>
+          <small>密钥只保留在宿主内存，切换地址或重启要重新填写。不要填写音乐库账号密码。</small>`}
           <div class="station-choices">
-            ${option("confirmed","确认使用权限","搜索词会发往我填的音乐库。我只下载和使用已获授权的音频与歌词。",ui.musicConfirmed)}
-            ${option("qqFallback","允许 QQ 点歌搜索网站","仅点名歌曲在本机找不到时搜索，随机点歌仍只用本地曲库。",ui.musicQQ ?? site.qqFallback)}
-            ${option("studioLyricsConsent","下载音频时一并保存歌词","仅保存音乐库里同一首原曲提供的授权同步歌词。取词失败不影响音频，QQ 点歌不自动取词。",ui.musicStudioLyrics ?? autoLyrics)}
+            ${option("confirmed","确认使用权限","搜索词会发送到所填站点。我只下载和使用已获授权的音频与歌词。",ui.musicConfirmed)}
+            ${option("qqFallback","允许 QQ 点歌搜索网站","仅在本机找不到点名歌曲时搜索。需要网页确认的歌曲请在创作室下载。",ui.musicQQ ?? site.qqFallback)}
+            ${option("studioLyricsConsent","下载音频时一并保存歌词","仅尝试获取同一首歌的授权同步歌词。缺词不影响音频，QQ 点歌不自动取词。",ui.musicStudioLyrics ?? autoLyrics)}
           </div>
           <div class="station-actions"><button class="outline-aqua" type="submit" ${working ? "disabled" : ""}>保存网站</button>
             ${saved || !clean ? `<button class="station-secondary" type="button" data-music-clear ${working ? "disabled" : ""}>清除地址</button>` : ""}</div>
@@ -2426,15 +2441,19 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         <button class="outline-aqua" type="submit" ${canSearch ? "" : "disabled"}>${icon("search")} ${working ? "处理中" : "搜索"}</button>
       </form>` : ""}
       ${canSearch && ui.musicError ? `<div class="station-help" role="status"><b>${esc(ui.musicError)}</b>
-        <small>可直接选择本地音频和同名 LRC 一起导入。</small></div>` : ""}
+        <small>可选择本地音频和同名 LRC 一起导入。</small>
+        ${web ? `<a target="_blank" rel="noopener noreferrer" href="${esc(site.url)}">打开原站</a>` : ""}</div>` : ""}
       ${saved ? `<div class="station-actions station-links" ${canSearch ? "" : "hidden"}>
         <button type="button" class="station-secondary" data-pick-song>${icon("upload")}导入音频和歌词</button>
         ${!viewState.remote && ui.musicResults.some(song=>!song.durationSec) ? `<button type="button" class="station-secondary" data-music-measure title="只查询已经选中的曲目资料，不下载音频">检测时长</button>` : ""}
       </div>` : ""}
       ${saved && clean && ui.musicResults.length ? `<ul class="opt-in-results">${ui.musicResults.map(song => `<li>
         <span><strong>${esc(song.title)}</strong> ${esc(song.artist || "")}
-          <small>${song.durationSec ? esc(songDuration(song)) : song.measured ? "下载后检测" : "时长未知"} · ${song.mayHaveCompanion ? "音乐库支持同曲歌词" : "音乐库未声明同步歌词"}</small></span>
-        <div class="music-download-options"><button class="outline-aqua" type="button" data-music-download="${idAttr(song.id)}"${autoLyrics && song.mayHaveCompanion ? ' data-music-auto-lyrics' : ""}
+          <small>${song.durationSec ? esc(songDuration(song)) : song.measured || web ? "下载后检测时长" : "时长未知"} · ${song.manualFallback ? "普通 MP3 · 可尝试同步歌词" : web ? (song.mayHaveCompanion ? "可尝试同步歌词" : "仅音频") : song.mayHaveCompanion ? "音乐库支持同曲歌词" : "音乐库未声明同步歌词"}</small></span>
+        <div class="music-download-options">
+          ${song.pageUrl && (!song.manualFallback || song.failed) ? `<a class="station-secondary" target="_blank" rel="noopener noreferrer" href="${esc(song.pageUrl)}">打开原站</a>` : ""}
+          ${song.manualFallback && song.failed ? `<button type="button" class="station-secondary" data-music-download="${idAttr(song.id)}" data-manual-import ${song.retryLyrics ? "data-music-with-lyrics" : ""} ${working ? "disabled" : ""}>原站下载并导入</button>` : ""}
+          <button class="outline-aqua" type="button" data-music-download="${idAttr(song.id)}"${autoLyrics && song.mayHaveCompanion ? ' data-music-auto-lyrics' : ""}
             ${working ? "disabled" : ""}>${autoLyrics && song.mayHaveCompanion ? "下载音频＋歌词" : "下载音频"}</button>${song.mayHaveCompanion && !viewState.remote && !autoLyrics
             ? `<button class="outline-aqua" type="button" data-music-download="${idAttr(song.id)}" data-music-with-lyrics ${working ? "disabled" : ""}>下载音频＋歌词</button>` : ""}</div></li>`).join("")}</ul>` : ""}
     </div>`;
@@ -2442,6 +2461,19 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
 
   function bindMusicSite() {
     const config = app.querySelector("[data-music-config]");
+    config?.querySelectorAll("[data-music-mode]").forEach(button=>button.addEventListener("click",()=>{
+      if(button.getAttribute("aria-pressed")==="true") return;
+      ui.musicMode=button.dataset.musicMode;
+      ui.musicDraft=ui.musicMode===viewState.config.musicSite?.mode ? viewState.config.musicSite.url : "";
+      ui.musicQQ=false;
+      ui.musicStudioLyrics=false;
+      ui.musicConfirmed=false;
+      ui.musicEditing=true;
+      ui.musicResults=[];
+      ui.musicError="";
+      renderStage();
+      document.getElementById("musicSiteUrl")?.focus();
+    }));
     const settings = config?.closest("details");
     settings?.addEventListener("toggle", () => {
       if (settings.isConnected) ui.musicEditing = settings.open;
@@ -2470,8 +2502,8 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         return;
       }
       const qqFallback = config.elements.qqFallback.checked;
-      const apiKey = config.elements.apiKey.value.trim();
-      config.elements.apiKey.value = "";
+      const apiKey = config.elements.apiKey?.value.trim() ?? "";
+      if(config.elements.apiKey) config.elements.apiKey.value = "";
       void saveMusicSite(url, confirmed, qqFallback, config.elements.studioLyricsConsent.checked, apiKey);
     });
     app.querySelector("[data-music-clear]")?.addEventListener("click", () => void saveMusicSite(null, false, false));
@@ -2497,7 +2529,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         } catch (error) {
           const message = String(error.message);
           ui.musicError = /HTTP 403|网站拒绝/.test(message) ? "网站拒绝了插件的搜索请求（403）。"
-            : /HTTP 404/.test(message) ? "没有找到音乐库接口（404），请检查 OpenSubsonic 服务地址。"
+            : /HTTP 404/.test(message) && viewState.config.musicSite.mode==="library" ? "没有找到音乐库接口（404），请检查 OpenSubsonic 服务地址。"
             : message;
         }
       });
@@ -2525,14 +2557,26 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         if (!viewState.config.musicSite?.enabled || ui.musicDraft !== null) return;
         const oneOffLyrics = button.hasAttribute("data-music-with-lyrics");
         const withLyrics = oneOffLyrics || button.hasAttribute("data-music-auto-lyrics");
+        const selectedResult = ui.musicResults.find(item=>item.id===resultId);
+        const interactive = selectedResult?.manualFallback === true && button.hasAttribute("data-manual-import");
         if (!await chooseConfirm(
-          withLyrics ? "下载音频＋歌词" : "确认下载",
-          withLyrics ? "只使用你有权下载和使用的音频及歌词。若音乐库为这个曲目提供同步歌词，会与原曲绑定并在成品播放；歌词不可取时仍保存音频。"
+          interactive ? "在原站完成下载" : withLyrics ? "下载音频＋歌词" : "确认下载",
+          interactive ? `将在主机打开《${selectedResult.title}》的独立浏览器窗口。请在 3 分钟内按网站提示下载歌曲。收到音频后会自动导入${withLyrics ? "并尝试绑定同曲歌词" : ""}。关闭窗口可取消。` :
+          withLyrics ? "只使用你有权下载和使用的音频及歌词。若站点提供同曲同步歌词，会与原曲绑定。缺词不影响音频。"
             : "请确认你有权下载和使用这首歌曲。下载后会保存到本机原曲目录。",
-          "确认下载",
+          interactive ? "打开下载窗口" : "确认下载",
         )) return;
         await withBusy("music-site", async () => {
-          const selected = (await runAction("import-music-site", { resultId, confirmed: true, ...(oneOffLyrics ? {lyricsConfirmed:true} : {}) })).result;
+          let selected;
+          try {
+            selected = (await runAction("import-music-site", { resultId, confirmed: true, ...(interactive ? {interactive:true} : {}), ...(oneOffLyrics ? {lyricsConfirmed:true} : {}) })).result;
+          } catch (error) {
+            if (selectedResult?.manualFallback) {
+              selectedResult.failed = true;
+              selectedResult.retryLyrics = withLyrics;
+            }
+            throw error;
+          }
           ui.selectedSongId = selected.id;
           ui.sourceTab = "file";
           ui.musicResults = [];
@@ -2548,7 +2592,9 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
 
   async function saveMusicSite(url, confirmed, qqFallback, studioLyricsConsent = false, apiKey = "") {
     await withBusy("music-site", async () => {
-      await runAction("save-music-site", { url, confirmed, qqFallback, studioLyricsConsent, ...(apiKey ? { apiKey } : {}) });
+      const mode=ui.musicMode ?? viewState.config.musicSite?.mode ?? "website";
+      await runAction("save-music-site", { url, mode, confirmed, qqFallback, studioLyricsConsent, ...(mode==="library" && apiKey ? { apiKey } : {}) });
+      ui.musicMode = null;
       ui.musicDraft = null;
       ui.musicEditing = false;
       ui.musicError = "";
