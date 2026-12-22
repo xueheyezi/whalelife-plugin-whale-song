@@ -612,7 +612,7 @@ try {
     f.elements.studioLyricsConsent.checked = true;
     f.requestSubmit();
   })()`);
-  await cdp.wait(`document.querySelector('#musicSiteQuery') && !!document.querySelector('#musicSiteQuery') || document.querySelector('#musicSiteQuery').disabled`, 4000);
+  await cdp.wait(`document.querySelector('#musicSiteQuery')?.disabled === false`, 4000);
   await cdp.value(`(() => {
     const f=document.querySelector('[data-music-search]'); f.elements.query.value='合成测试';f.requestSubmit();
   })()`);
@@ -765,14 +765,29 @@ try {
       && Boolean(directory)
       && panel.querySelector('.delivery-actions-a').getBoundingClientRect().width < 340;
   })()`), true);
-  const beforeFileSend = actions.filter((item) => item.action === "send-track").length;
-  await cdp.value(`document.querySelector('[data-send-track="file"]').click()`);
-  await waitFor(() => actions.filter((item) => item.action === "send-track").length > beforeFileSend, 5_000, "send-track file action");
-  const fileSendAction = actions.filter((item) => item.action === "send-track").at(-1);
-  assert.equal(fileSendAction.trackId, "track-1");
-  assert.equal(fileSendAction.format, "file");
+  const beforeFileSend = actions.length;
+  const fileActions = () => actions.slice(beforeFileSend).filter(({ action }) =>
+    ["player-qq-targets", "send-player-track", "send-track"].includes(action));
+  await cdp.value(`document.querySelector('.player-qq[data-track-ref="track-1"]').click()`);
+  await cdp.wait(`document.querySelector('#confirmDialog').open`, 5_000);
+  const message = await cdp.value(`document.querySelector('#confirmMessage').textContent`);
+  assert.match(message, /晚风告白/);
+  assert.match(message, /原点歌私聊 · QQ 尾号 456/);
+  assert.deepEqual(fileActions().map(({action}) => action), ["player-qq-targets"]);
+  await cdp.value(`document.querySelector('#confirmDialog .dialog-actions [data-confirm-value="cancel"]').click()`);
+  await cdp.wait(`!document.querySelector('#confirmDialog').open && !document.querySelector('.player-qq').disabled`, 5_000);
+  assert.deepEqual(fileActions().map(({action}) => action), ["player-qq-targets"]);
+  await cdp.value(`document.querySelector('.delivery-panel [data-send-track="file"]').click()`);
+  await cdp.wait(`document.querySelector('#confirmDialog').open`, 5_000);
+  assert.deepEqual(fileActions().map(({action}) => action), ["player-qq-targets", "player-qq-targets"]);
+  await cdp.value(`document.querySelector('#confirmAccept').click()`);
   await cdp.wait(`document.querySelector('.delivery-panel').textContent.includes('音频文件 · QQ 已确认送达')`, 5_000);
-  assert.equal(await cdp.value(`document.querySelector('[data-send-track="file"]').disabled`), true);
+  assert.deepEqual(fileActions().map(({action}) => action), ["player-qq-targets", "player-qq-targets", "send-player-track"]);
+  const fileSendAction = fileActions().at(-1);
+  assert.equal(fileSendAction.trackId, "track-1");
+  assert.equal(fileSendAction.recipientJobId, "job-delivery");
+  assert.equal(fileSendAction.confirmed, true);
+  assert.equal(await cdp.value(`document.querySelectorAll('[data-send-track="file"]:disabled').length`), 2);
   assert.equal(await cdp.value(`document.querySelector('[data-send-track="voice"]').disabled`), false);
   const beforeVoiceSend = actions.filter((item) => item.action === "send-track").length;
   await cdp.value(`document.querySelector('[data-send-track="voice"]').click()`);
@@ -1007,7 +1022,7 @@ try {
       return [text.offsetWidth > 0 && text.textContent, button.querySelector('use').getAttribute('href'),
         button.classList.contains('active'), button.getAttribute('aria-label')];
     })()`);
-    assert.deepEqual(mode, [label, `#i-${glyph}`, active, `循环模式：${label}`]);
+    assert.deepEqual(mode, [`随机 关 · ${label}`, `#i-${glyph}`, active, `循环模式：${label}`]);
   }
   const mobileDeliveryDebug = await cdp.value(`(() => {
     const panel = document.querySelector('.delivery-panel');
@@ -1705,21 +1720,34 @@ async function handleApi(request, response, url) {
       }
       return json(response, 200, { ok: true, result: { trackId: input.trackId } });
     }
-    if (input.action === "send-track") {
+    if (input.action === "player-qq-targets") {
+      if (input.trackId !== "track-1") {
+        return json(response, 400, { ok: false, error: "unexpected recipient lookup" });
+      }
+      return json(response, 200, {
+        ok: true, result: [{ jobId: "job-delivery", label: "原点歌私聊 · QQ 尾号 456" }],
+      });
+    }
+    if (input.action === "send-track" || input.action === "send-player-track") {
       const track = state.tracks.find((item) => item.id === input.trackId);
-      if (!track || !["voice", "file"].includes(input.format)) {
+      const manual = input.action === "send-player-track";
+      const format = manual ? "file" : input.format;
+      if (!track || !["voice", "file"].includes(format)) {
         return json(response, 400, { ok: false, error: "invalid send-track request" });
+      }
+      if (manual && (input.trackId !== "track-1" || input.confirmed !== true || input.recipientJobId !== "job-delivery")) {
+        return json(response, 400, { ok: false, error: "unconfirmed player delivery" });
       }
       const delivery = {
         state: "sent",
-        actionId: `whale-song:job-delivery:${input.format}`,
+        actionId: `whale-song:job-delivery:${format}`,
         fileSha256: "a".repeat(64),
-        format: input.format,
-        ...(input.format === "file" ? { attempt: 0, fileSizeBytes: 2048 } : {}),
-        messageId: `${input.format}-message`,
+        format,
+        ...(format === "file" ? { attempt: 0, fileSizeBytes: 2048 } : {}),
+        messageId: `${format}-message`,
         updatedAt: "2026-12-18T12:00:00.000Z",
       };
-      track.deliveries = { ...(track.deliveries ?? {}), [input.format]: delivery };
+      track.deliveries = { ...(track.deliveries ?? {}), [format]: delivery };
       track.delivery = delivery;
       let job = state.jobs.find((item) => item.id === "job-delivery");
       if (!job) {
@@ -1737,9 +1765,9 @@ async function handleApi(request, response, url) {
         state.jobs.push(job);
       }
       job.status = "delivered";
-      job.stage = input.format === "file" ? "QQ 音频文件已确认送达" : "QQ 语音条已确认送达";
+      job.stage = format === "file" ? "QQ 音频文件已确认送达" : "QQ 语音条已确认送达";
       job.delivery = delivery;
-      job.deliveries = { ...(job.deliveries ?? {}), [input.format]: delivery };
+      job.deliveries = { ...(job.deliveries ?? {}), [format]: delivery };
       return json(response, 200, { ok: true, result: job });
     }
     if (input.action === "import-voice") {
@@ -2305,7 +2333,16 @@ async function lyricsBrowserCases(cdp, device) {
   await wait(`Number(document.querySelector('button[data-lyric-index][aria-current=true]')?.dataset.lyricIndex) >= 5`);
   await cdp.value(`document.querySelector('#audioEngine').pause()`);
   await cdp.value(`(() => {const b=document.querySelector('[data-player-control="shuffle"]');b.focus();b.click();})()`);
-  assert.deepEqual(await cdp.value(`(() => {const b=document.querySelector('[data-player-control="shuffle"]');return [b.getAttribute('aria-pressed'),b.textContent.includes('开'),b===document.activeElement,localStorage.getItem('whale-song:shuffle')];})()`),["true",true,true,"1"]);
+  const shuffleState = () => cdp.value(`(() => {
+    const button = document.querySelector('[data-player-control="shuffle"]');
+    return {
+      pressed: button.getAttribute('aria-pressed'),
+      label: document.querySelector('.mode-label .shuffle-label b').textContent.trim(),
+      focused: button === document.activeElement,
+      saved: localStorage.getItem('whale-song:shuffle'),
+    };
+  })()`);
+  assert.deepEqual(await shuffleState(), { pressed: "true", label: "开", focused: true, saved: "1" });
   // Scroll the test viewport as a user would when opening the lower player panel.
   await cdp.value(`${sel("panel")}.scrollIntoView({behavior:"instant",block:"center"})`);
   const pageY=await cdp.value("scrollY");
@@ -2318,6 +2355,10 @@ async function lyricsBrowserCases(cdp, device) {
   await cdp.value(`document.querySelector('[data-player-control="next"]').click()`);
   await wait(`document.querySelector('#audioEngine').dataset.trackId==='track-2' && ${sel("summary")}.textContent==='尚未关联'`);
   await cdp.value(`document.querySelector('#audioEngine').pause()`);
+  // Tracks without lyrics start collapsed. Open the panel before importing,
+  // just as a user would, so the text rows are rendered.
+  if (await cdp.value(`${sel("body")}.hidden`)) await cdp.value(`${sel("toggle")}.click()`);
+  await wait(`!${sel("body")}.hidden && ${sel("import")}.getBoundingClientRect().width > 0`);
   await inject("另一首.txt","没有时间轴\n也可以读");
   await wait(`${sel("summary")}.textContent==='纯文本' && ${sel("list")}.children.length===2 && ${sel("follow")}.hidden`);
   await cdp.value(`${sel("remove")}.click()`);
@@ -2331,8 +2372,8 @@ async function lyricsBrowserCases(cdp, device) {
   await cdp.send("Page.reload",{ignoreCache:true});
   await wait(`document.querySelector('[data-view="player"] [data-lyrics-toggle]') && ${sel("summary")}.textContent==='逐行同步'`);
   assert.equal(await cdp.value(`document.querySelector('[data-player-control="shuffle"]').getAttribute('aria-pressed')`),"true");
-  await cdp.value(`document.querySelector('[data-player-control="shuffle"]').click()`);
-  assert.equal(await cdp.value(`document.querySelector('[data-player-control="shuffle"]').textContent.includes('关')`),true);
+  await cdp.value(`(() => {const b=document.querySelector('[data-player-control="shuffle"]');b.focus();b.click();})()`);
+  assert.deepEqual(await shuffleState(), { pressed: "false", label: "关", focused: true, saved: "0" });
   assert.equal(await cdp.value(`${sel("remove")}.textContent`),"恢复内嵌歌词");
   await cdp.value(`${sel("remove")}.click()`);
   await wait(`document.querySelector('#confirmDialog').open`);
