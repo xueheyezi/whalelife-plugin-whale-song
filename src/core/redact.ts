@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
+import { attachedLyricsForTrack } from "../sources/attached-lyrics.ts";
+import { onlineLyricsSignature } from "../sources/online-lyrics.ts";
 import { NATURAL_EFFECTS } from "../audio/effects.ts";
 import { basename } from "node:path";
 import type {
@@ -171,6 +173,7 @@ export function redactedState(
 ): RedactedState {
   const missing = health.components.filter((entry) => entry.status !== "ready").map((entry) => entry.label);
   const exposePaths = request.remote !== true;
+  const songsById = new Map(state.songs.map(song=>[song.id,song]));
   const paths = {
     tools: exposePaths ? state.settings.directories.tools : "",
     downloads: exposePaths ? state.settings.directories.songs : "",
@@ -192,15 +195,20 @@ export function redactedState(
           voice.kind !== "source-passthrough",
       )
       .map(publicVoice),
-    songs: state.songs.map(({ localPath: _path, sourceUrl: _url, ...song }) => song),
-    tracks: state.tracks.map(({
-      filePath: _file,
-      mp3Path: _mp3,
-      recipe: _recipe,
-      delivery,
-      deliveries,
-      ...track
-    }) => {
+    songs: state.songs.map(({ localPath: _path, sourceUrl: _url, attachedLyrics, ...song }) =>
+      ({ ...song, ...(attachedLyrics ? { hasAttachedLyrics: true as const } : {}) })),
+    tracks: state.tracks.map((storedTrack) => {
+      const {
+        filePath: _file,
+        mp3Path: _mp3,
+        recipe: _recipe,
+        embeddedLyrics,
+        delivery,
+        deliveries,
+        ...track
+      } = storedTrack;
+      const sourceSong = storedTrack.songId ? songsById.get(storedTrack.songId) : undefined;
+      const hasAttachedLyrics = !embeddedLyrics && Boolean(attachedLyricsForTrack(storedTrack,sourceSong));
       const publicDelivery = deliveryForOutput(delivery)!;
       const sourceJob = state.jobs.find((job) => job.trackId === track.id);
       const normalizedDeliveries = Object.fromEntries(
@@ -223,6 +231,10 @@ export function redactedState(
         ).ok && !uncertain;
       return {
         ...track,
+        ...(embeddedLyrics ? { hasEmbeddedLyrics: true as const } : {}),
+        ...(hasAttachedLyrics ? { hasAttachedLyrics: true as const } : {}),
+        ...(exposePaths && !hasAttachedLyrics && onlineLyricsSignature(storedTrack,sourceSong)
+          ? { onlineLyricsEligible: true as const } : {}),
         audioUrl: `/plugins/whale-song/api/audio?id=${encodeURIComponent(track.id)}`,
         deliverableVoice: voiceEligible,
         voiceEligible,
@@ -295,6 +307,9 @@ export function redactedState(
       voiceClipSeconds: state.settings.voiceClipSeconds,
       effects: { ...state.settings.effects },
       naturalEffects: { ...NATURAL_EFFECTS },
+      musicSite: { url: exposePaths ? state.settings.musicSite?.url ?? "" : "",
+        enabled: exposePaths && Boolean(state.settings.musicSite), qqFallback: exposePaths && Boolean(state.settings.musicSite?.qqFallback),
+        ...(exposePaths && state.settings.musicSite?.studioAutoLyrics ? {studioAutoLyrics:true as const} : {}) },
       instrumental: state.settings.instrumental,
       keepHarmony: state.settings.keepHarmony,
       eqAndDeartifact: state.settings.eqAndDeartifact,

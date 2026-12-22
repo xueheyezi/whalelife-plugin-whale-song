@@ -227,10 +227,17 @@ test("training steps expose the confirmed default, range and presets", () => {
   assert.match(js, /预计约 <span data-estimate-minutes>/);
 });
 
-test("cover studio accepts only local song inputs", () => {
-  assert.doesNotMatch(js, /search-jbsou|data-import-search|data-site-search-form|jbsou\.cn/);
+test("cover studio keeps local inputs and adds an explicitly configured source without a baked-in site address", () => {
+  assert.doesNotMatch(js, /search-jbsou|data-import-search|data-site-search-form|https?:\/\/(?:www\.)?jbsou\.cn/i);
+  assert.match(js, /ui\.musicDraft \?\? site\.url \?\? ""/);
+  assert.match(js, /site\.credentialReady === true/);
+  assert.match(js, /name="apiKey" type="password"/);
+  assert.doesNotMatch(js, /data-site-launch|name="provider" aria-label="搜索音源"/);
   assert.match(js, /data-pick-song-folder/);
   assert.match(js, /runAction\("import-local-song"/);
+  assert.match(js, /data-music-config/);
+  assert.match(js, /runAction\("search-music-site"/);
+  assert.match(js, /runAction\("import-music-site"/);
 });
 
 test("cover studio exposes independent outputs and audio processing choices", () => {
@@ -298,7 +305,9 @@ test("QQ delivery only exposes public capabilities and never blind-resends uncer
   assert.match(js, /qqDeliveryAvailable/);
   assert.match(js, /track\?\.qqDeliveryAvailable/);
   assert.match(js, /qq\.available && qq\.voice && track\?\.voiceEligible && trustedTarget/);
-  assert.match(js, /qq\.available && qq\.file && track\?\.fileEligible && trustedTarget/);
+  assert.match(js, /qq\.available && qq\.file && track\?\.fileEligible && \(trustedTarget \|\| !viewState\.remote\)/);
+  assert.match(js, /runAction\("player-qq-targets"/);
+  assert.match(js, /runAction\("send-player-track", \{[^}]*confirmed: true/);
   assert.match(js, /该作品没有可信的 QQ 来源会话/);
   assert.match(js, /请从 QQ 私聊里点歌发送/);
   assert.match(js, /当前官方 QQ 插件没有公开音频文件接口/);
@@ -668,4 +677,19 @@ test("strict WhaleLife host CSP compatibility avoids runtime inline styles", () 
   assert.match(css, /progress\.progress-track/);
   assert.doesNotMatch(js, /tracks\.length \* 12/);
   assert.match(css, /\.seek-progress::-webkit-progress-value/);
+});
+
+test("local LRC parses shared stamps, fractional precision, translations, breaks and offset", async () => {
+  const { parseLyrics, activeLyric } = await import("../../web/player-lyrics.js");
+  const parsed = parseLyrics("\uFEFF[ar:测试]\r\n[00:01.2][00:03.00]晚风\r\n[00:01.200]Night\n[offset:+100]\n[00:02.050] ");
+  assert.deepEqual(parsed, { timed: true, rows: [
+    {ms:1100,text:"晚风\nNight"}, {ms:1950,text:""}, {ms:2900,text:"晚风"}
+  ] });
+  assert.deepEqual([0,1099,1100,1949,1950,9000].map(t => activeLyric(parsed.rows,t)),[-1,-1,0,0,1,2]);
+  assert.deepEqual(parseLyrics("[00:00.10]潮汐\n[offset:-200]").rows, [{ms:300,text:"潮汐"}]);
+  assert.deepEqual(parseLyrics("甲\r乙","txt"), { timed:false, rows:[{ms:null,text:"甲"},{ms:null,text:"乙"}] });
+  assert.throws(() => parseLyrics("[ar:artist]\n[00:00.1]"), /时间戳/);
+  assert.throws(() => parseLyrics("[00:89.00]不规范"), /时间戳/);
+  assert.throws(() => parseLyrics("x".repeat(131073)), /128 KiB/);
+  assert.throws(() => parseLyrics("[00:00.5]".repeat(2001)+"合唱"), /2000/);
 });

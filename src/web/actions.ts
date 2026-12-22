@@ -2,6 +2,12 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
+import { randomUUID } from "node:crypto";
+import { readOriginalLrc, sameLrcName } from "../sources/attached-lyrics.ts";
+import type { EmbeddedLyrics } from "../sources/embedded-lyrics.ts";
+import { readMusicApiKey } from "../sources/opensubsonic.ts";
+import { explicitMusicSite } from "../sources/configured-site.ts";
+import type { MusicProvider, RemoteSong } from "../sources/types.ts";
 import { singingEffects } from "../audio/effects.ts";
 import {
   TRAINING_SELECTION_MAX,
@@ -209,6 +215,9 @@ export class WhaleSongActions implements WebActions {
   readonly #runtime?: RuntimeActionAdapter;
   readonly #external?: ExternalEngineActionAdapter;
   readonly #health: WhaleSongActionOptions["health"];
+  readonly #musicResults = new Map<string, { revision: string; expires: number; song: RemoteSong }>();
+  #musicBusy = false;
+  #measuring = false;
 
   constructor(options: WhaleSongActionOptions) {
     this.#repo = options.repo;
@@ -294,6 +303,9 @@ export class WhaleSongActions implements WebActions {
       },
       context,
     );
+    if (!context.remote && state.settings.musicSite) {
+      rendered.config.musicSite.credentialReady = this.#coordinator.configuredMusicReady?.(state.settings.musicSite.revision) ?? false;
+    }
     if (this.#training) {
       rendered.jobs = [...rendered.jobs, ...(await this.#training.listJobs())] as typeof rendered.jobs;
       (rendered as RedactedState & {
@@ -309,6 +321,14 @@ export class WhaleSongActions implements WebActions {
     context: WebRequestContext,
   ): Promise<unknown> {
     switch (action) {
+      case "save-music-site":
+        return this.#saveMusicSite(payload, context);
+      case "search-music-site":
+        return this.#searchMusicSite(payload, context);
+      case "measure-music-site":
+        return this.#measureMusicSite(payload, context);
+      case "import-music-site":
+        return this.#importMusicSite(payload, context);
       case "refresh-state":
         await this.#health(true);
         return { refreshed: true };
@@ -317,6 +337,8 @@ export class WhaleSongActions implements WebActions {
         return this.#saveConfig(payload, context);
       case "import-local-song":
         return this.#importLocalSongs(payload);
+      case "save-original-lyrics":
+        return this.#saveOriginalLyrics(payload);
       case "start-cover":
         return this.#startCover(payload);
       case "cancel-job":
@@ -332,6 +354,12 @@ export class WhaleSongActions implements WebActions {
               : this.#deliveryFormat(payload.format),
           ),
         );
+      case "player-qq-targets":
+        if (context.remote) throw new HttpError(403, "请在主机播放器选择收件人。");
+        return this.#queue.playerRecipients(identifier(payload.trackId, "成品 ID"));
+      case "send-player-track":
+        if (context.remote || payload.confirmed !== true) throw new HttpError(403, "请在主机播放器确认发送。");
+        return this.#sendTrack({ ...payload, format: "file" }, identifier(payload.recipientJobId, "收件人记录"));
       case "send-track":
         return this.#sendTrack(payload);
       case "set-default-voice":
@@ -391,6 +419,107 @@ export class WhaleSongActions implements WebActions {
       default:
         throw new Error("不支持的操作。");
     }
+  }
+
+  async #saveMusicSite(payload: Record<string, unknown>, context: WebRequestContext) {
+    if (context.remote) throw new HttpError(403, "请在 WhaleLife 主机页面管理音乐网站。");
+    if (this.#musicBusy || this.#measuring) throw new HttpError(409,"请等待音乐库操作完成。");
+    const clear = payload.url === null || (typeof payload.url === "string" && !payload.url.trim());
+    const previous=(await this.#repo.read()).settings.musicSite;
+    const setting = clear ? undefined : explicitMusicSite(payload.url,payload.confirmed,payload.qqFallback,payload.studioLyricsConsent);
+    const rawKey=payload.apiKey;
+    const hasKey=setting && typeof rawKey==="string" && Boolean(rawKey.trim());
+    const apiKey=hasKey ? readMusicApiKey(rawKey) : undefined;
+    if (setting && !apiKey && (!previous || !this.#coordinator.canReuseMusicCredential?.(previous.revision,setting.url))) {
+      throw new Error("请输入音乐库为鲸鱼歌声生成的 API Key；切换地址或宿主重启后必须重新输入。");
+    }
+    await this.#repo.update(state => {
+      if (setting) state.settings.musicSite = setting;
+      else delete state.settings.musicSite;
+    });
+    if (!setting) this.#coordinator.clearMusicCredential?.();
+    else if (apiKey) this.#coordinator.setMusicCredential?.(setting.revision,setting.url,apiKey);
+    else if (previous) this.#coordinator.reuseMusicCredential?.(previous.revision,setting.revision,setting.url);
+    this.#musicResults.clear();
+    return { enabled: Boolean(setting) };
+  }
+
+  async #searchMusicSite(payload: Record<string, unknown>, context: WebRequestContext) {
+    if (context.remote) throw new HttpError(403,"请在 WhaleLife 主机页面搜索授权音乐库。");
+    const site = (await this.#repo.read()).settings.musicSite;
+    if (!site) throw new Error("尚未启用网站搜索；请在主机页面手动填写并保存。");
+    const query = typeof payload.query === "string" ? payload.query.trim() : "";
+    const provider: MusicProvider = "opensubsonic";
+    if (!query || Array.from(query).length > 120) throw new Error("歌曲搜索参数无效。");
+    if (this.#musicBusy) throw new HttpError(409, "正在处理前一个网站请求。");
+    this.#musicBusy = true;
+    try {
+      const signal = AbortSignal.any([AbortSignal.timeout(50_000), ...(context.signal ? [context.signal] : [])]);
+      const songs = await this.#coordinator.searchConfiguredMusic(query, provider, site.revision, signal);
+      this.#musicResults.clear();
+      return { results: songs.slice(0, 30).map(song => {
+        const id = randomUUID();
+        this.#musicResults.set(id, { revision: site.revision, expires: Date.now() + 5 * 60_000, song });
+        return { id, title: song.title.slice(0, 160), artist: song.artist.slice(0, 100),
+          durationSec: song.durationSec, quality: song.quality, mayHaveCompanion: Boolean(song.mayHaveCompanion) };
+      }) };
+    } finally { this.#musicBusy = false; }
+  }
+
+  async #measureMusicSite(payload: Record<string, unknown>, context: WebRequestContext) {
+    if (context.remote || payload.confirmed !== true) throw new HttpError(403,"请在主机确认查询音乐库的曲目信息。");
+    if (this.#measuring || this.#musicBusy) throw new HttpError(409,"请等待上一次网站请求完成。");
+    const ids = [...new Set(array(payload.ids,"待检测歌曲",30).map(id=>identifier(id,"搜索结果")))];
+    this.#measuring = true;
+    try {
+      const revision = (await this.#repo.read()).settings.musicSite?.revision;
+      const signal = AbortSignal.any([AbortSignal.timeout(20_000), ...(context.signal ? [context.signal] : [])]);
+      const measured: Record<string,number> = {};
+      const worker = async () => {
+        while (ids.length && !signal.aborted) {
+          const id = ids.shift()!;
+          const entry = this.#musicResults.get(id);
+          if (!entry || entry.revision !== revision || entry.expires <= Date.now()) continue;
+          try {
+            const seconds = entry.song.durationSec ?? await this.#coordinator.measureConfiguredSong(entry.song,entry.revision,signal);
+            if (seconds) measured[id] = seconds;
+          } catch { /* Unknown duration must not prevent a later user-approved import. */ }
+        }
+      };
+      await Promise.all([worker(),worker(),worker()]);
+      return { measured };
+    } finally { this.#measuring = false; }
+  }
+
+  async #importMusicSite(payload: Record<string, unknown>, context: WebRequestContext) {
+    if (context.remote) throw new HttpError(403,"请在 WhaleLife 主机页面从授权音乐库导入。");
+    const id = identifier(payload.resultId, "搜索结果");
+    const entry = this.#musicResults.get(id);
+    const setting = (await this.#repo.read()).settings.musicSite;
+    const revision = setting?.revision;
+    if (payload.confirmed !== true || !entry || entry.revision !== revision || entry.expires <= Date.now()) {
+      throw new Error("请重新搜索，选择结果并确认你有权下载和使用。");
+    }
+    if (this.#musicBusy) throw new HttpError(409, "正在处理前一个网站请求。");
+    this.#musicBusy = true;
+    try {
+      const signal = AbortSignal.any([AbortSignal.timeout(90_000), ...(context.signal ? [context.signal] : [])]);
+      const song = await this.#coordinator.importConfiguredMusic(entry.song, entry.revision, signal);
+      this.#musicResults.delete(id); // The approved search result is single-use.
+      let lyricStatus: "saved" | "unavailable" | "kept" | undefined;
+      if (!context.remote && (setting?.studioAutoLyrics === true || payload.lyricsConfirmed === true)) {
+        lyricStatus = "unavailable";
+        try {
+          const known = (await this.#repo.read()).songs.find(row=>row.id===song.id);
+          if (known?.attachedLyrics) lyricStatus = "kept";
+          else if (entry.song.mayHaveCompanion) {
+            const lyrics = await this.#coordinator.downloadConfiguredCompanion(entry.song,entry.revision,signal);
+            if (lyrics && await this.#storeOriginalLyrics(song.id,lyrics,false,entry.revision)) lyricStatus = "saved";
+          }
+        } catch { /* Audio is already saved. Failure of the optional LRC never rolls it back. */ }
+      }
+      return { id: song.id, title: song.title, artist: song.artist, durationSec: song.durationSec, lyricStatus };
+    } finally { this.#musicBusy = false; }
   }
 
   async #saveConfig(payload: Record<string, unknown>, context: WebRequestContext): Promise<unknown> {
@@ -478,16 +607,47 @@ export class WhaleSongActions implements WebActions {
     return { saved: true };
   }
 
+  async #storeOriginalLyrics(songId: string, lyrics: EmbeddedLyrics | undefined, replace: boolean, revision?: string) {
+    return await this.#repo.update(state=>{
+      const song = state.songs.find(row=>row.id===songId);
+      if (!song || (revision && revision !== state.settings.musicSite?.revision) ||
+        (!replace && song.attachedLyrics)) return false;
+      if (lyrics) song.attachedLyrics = lyrics;
+      else delete song.attachedLyrics;
+      return true;
+    });
+  }
+
+  async #saveOriginalLyrics(payload: Record<string, unknown>) {
+    const id = identifier(payload.songId,"原曲 ID");
+    const remove = payload.lyrics === null;
+    const lyrics = remove ? undefined : readOriginalLrc(payload.lyrics);
+    if (!remove && !lyrics) throw new Error("请选择不超过 32 KiB 的 UTF-8 LRC，且需要有效时间戳。");
+    const saved = await this.#storeOriginalLyrics(id,lyrics,true);
+    if (!saved) throw new Error("找不到对应的原曲。");
+    return { hasAttachedLyrics: !remove };
+  }
+
   async #importLocalSongs(payload: Record<string, unknown>): Promise<unknown> {
     const ids = [...new Set(array(payload.uploadIds, "上传列表", 100).map((id) => identifier(id, "上传 ID")))];
     if (!ids.length) throw new Error("请至少上传一首原曲。");
     const imported: Record<string, unknown>[] = [];
+    const pairs = Array.isArray(payload.lyricPairs) ? payload.lyricPairs.slice(0,20) : [];
+    const uploadNames = new Map((await this.#repo.read()).uploads
+      .filter(row=>row.purpose==="song" && ids.includes(row.id)).map(row=>[row.id,row.name]));
     const signal = AbortSignal.timeout(5 * 60_000);
     for (const id of ids) {
       const asset = await this.#coordinator.importUploadedSong(id, signal);
       await this.#uploads.remove(id);
+      const candidates = pairs.filter(pair=>pair && typeof pair === "object" && pair.uploadId===id);
+      let lyricLinked = false;
+      if (candidates.length === 1 && sameLrcName(candidates[0].name,uploadNames.get(id) ?? "")) {
+        const lyrics = readOriginalLrc(candidates[0].lyrics);
+        if (lyrics) lyricLinked = await this.#storeOriginalLyrics(asset.id,lyrics,false);
+      }
       imported.push({
         id: asset.id,
+        ...(lyricLinked ? { lyricLinked: true } : {}),
         title: asset.title,
         artist: asset.artist,
         durationSec: asset.durationSec ?? null,
@@ -581,7 +741,7 @@ export class WhaleSongActions implements WebActions {
     return { jobs };
   }
 
-  async #sendTrack(payload: Record<string, unknown>): Promise<unknown> {
+  async #sendTrack(payload: Record<string, unknown>, recipientJobId?: string): Promise<unknown> {
     const format: QQDeliveryFormat =
       payload.format === undefined
         ? "voice"
@@ -603,7 +763,7 @@ export class WhaleSongActions implements WebActions {
     const track = state.tracks.find((entry) => entry.id === trackId);
     if (!track) throw new Error("找不到这首歌的成品。");
     const job = state.jobs.find(
-      (entry) => entry.trackId === trackId && entry.request.qqTarget && entry.request.deliverToQQ,
+      (entry) => entry.trackId === trackId && (recipientJobId !== undefined || (entry.request.qqTarget && entry.request.deliverToQQ)),
     );
     if (!job) {
       throw new Error("这首歌没有可信的 QQ 私聊来源；请从主人 QQ 私聊里点歌发送。");
@@ -628,7 +788,8 @@ export class WhaleSongActions implements WebActions {
     }
     if (
       targetDelivery &&
-      !["pending", "not_sent"].includes(targetDelivery.state)
+      !["pending", "not_sent"].includes(targetDelivery.state) &&
+      !(recipientJobId !== undefined && targetDelivery.state === "not_requested")
     ) {
       throw new Error("这首歌当前投递状态不允许重新提交。");
     }
@@ -647,7 +808,9 @@ export class WhaleSongActions implements WebActions {
     }
     // Client-provided action IDs are intentionally ignored: the queue derives
     // the stable server-side action ID from the trusted job and format.
-    return publicJob(await this.#queue.retryDelivery(job.id, format));
+    return publicJob(await (recipientJobId === undefined
+      ? this.#queue.retryDelivery(job.id, format)
+      : this.#queue.retryDelivery(job.id, format, recipientJobId)));
   }
 
   async #editPlaylist(payload: Record<string, unknown>): Promise<unknown> {

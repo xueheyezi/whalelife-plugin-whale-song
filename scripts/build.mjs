@@ -9,6 +9,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, parse as parsePath, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
+
 const PLUGIN_ID = "whale-song";
 const PACKAGE_NAME = `whalelife-plugin-${PLUGIN_ID}`;
 const STABLE_VERSION = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
@@ -77,6 +78,7 @@ const FORBIDDEN_FILE_NAMES = [
   /^(?:id_rsa|id_ecdsa|id_ed25519)$/i,
 ];
 const FORBIDDEN_FILE_EXTENSIONS = [
+  /\.(?:lrc|srt|vtt|wav|wave|mp2|mp3|mp4|flac|m4a|aac|ogg|opus|aiff?|alac|ape|amr|wma|webm|midi?)$/i,
   /\.(?:key|pem|pfx|p12|ppk|jks|kdbx|wlpkg\.gz)$/i,
   /\.(?:sqlite3?|db|log|map|tsbuildinfo|pyc|pyo)$/i,
   /\.(?:exe|dll|node|so(?:\.\d+)*|dylib|a|o|obj|lib|class|jar|wasm)$/i,

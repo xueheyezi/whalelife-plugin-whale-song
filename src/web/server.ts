@@ -11,12 +11,15 @@ import { fileURLToPath } from "node:url";
 import type { RedactedState, StateRoot } from "../core/model.ts";
 import type { StateRepository } from "../core/store.ts";
 import type { UploadPurpose } from "../core/model.ts";
+import { attachedLyricsForTrack } from "../sources/attached-lyrics.ts";
+import { onlineLyricsSignature, OnlineLyricsClient } from "../sources/online-lyrics.ts";
 import { UploadError, UploadStore } from "./uploads.ts";
 
 const BASE = "/plugins/whale-song";
 const STATIC = new Map([
   [`${BASE}/styles.css`, "styles.css"],
   [`${BASE}/app.js`, "app.js"],
+  [`${BASE}/player-lyrics.js`, "player-lyrics.js"],
   [`${BASE}/assets/dafeiyu-chibi-avatar.png`, "assets/dafeiyu-chibi-avatar.png"],
   [`${BASE}/assets/dafeiyu-chibi-transparent.png`, "assets/dafeiyu-chibi-transparent.png"],
   [`${BASE}/assets/UPSTREAM-LICENSE.txt`, "assets/UPSTREAM-LICENSE.txt"],
@@ -196,6 +199,7 @@ export class WhaleSongWeb {
   readonly #actions: WebActions;
   readonly #webRoot: string;
   readonly #signal: AbortSignal;
+  readonly #onlineLyrics: OnlineLyricsClient;
   readonly #maxUploadBytes: () => number;
   readonly #maxTrainingCollectionBytes: () => number;
 
@@ -204,6 +208,7 @@ export class WhaleSongWeb {
     uploads: UploadStore;
     actions: WebActions;
     webRoot?: string;
+    onlineLyrics?: OnlineLyricsClient;
     signal: AbortSignal;
     maxUploadBytes: () => number;
     maxTrainingCollectionBytes: () => number;
@@ -211,6 +216,7 @@ export class WhaleSongWeb {
     this.#repo = options.repo;
     this.#uploads = options.uploads;
     this.#actions = options.actions;
+    this.#onlineLyrics = options.onlineLyrics ?? new OnlineLyricsClient();
     this.#webRoot = resolve(
       options.webRoot ?? fileURLToPath(new URL("../../web", import.meta.url)),
     );
@@ -248,6 +254,8 @@ export class WhaleSongWeb {
     ctx.web.page(`${BASE}/api/state`, page((req, res) => this.#state(req, res)));
     ctx.web.api(`${BASE}/api/action`, page((req, res, { signal }) => this.#action(req, res, signal)));
     ctx.web.api(`${BASE}/api/upload`, page((req, res, { signal }) => this.#upload(req, res, signal)));
+    ctx.web.api(`${BASE}/api/online-lyrics`, page((req,res,{signal}) => this.#lookupLyrics(req,res,signal)));
+    ctx.web.page(`${BASE}/api/lyrics`, page((req, res) => this.#lyrics(req, res)));
     ctx.web.page(`${BASE}/api/audio`, page((req, res, { signal }) => this.#audio(req, res, signal)));
   }
 
@@ -381,6 +389,47 @@ export class WhaleSongWeb {
         sha256: stored.sha256,
       },
     });
+  }
+
+  async #lookupLyrics(req: IncomingMessage, res: ServerResponse, signal: AbortSignal): Promise<void> {
+    if (req.method !== "POST") throw new HttpError(405, "只允许 POST。");
+    await this.#authorised(req,true);
+    // This elective third-party connection is only enabled for the owner using a loopback browser.
+    if (requestContext(req).remote || !["127.0.0.1","::1","::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "") ||
+      !header(req,"origin") || header(req,"forwarded") || header(req,"x-forwarded-for")) {
+      throw new HttpError(403,"仅限在 WhaleLife 主机的本机浏览器使用。");
+    }
+    const input = await readJson(req,4096);
+    if (input.consent !== true) throw new HttpError(403,"请先在本机浏览器确认开启联网歌词。");
+    if (typeof input.trackId !== "string" || !/^[a-f0-9-]{16,64}$/i.test(input.trackId)) {
+      throw new HttpError(400,"成品标识无效。");
+    }
+    const state = await this.#repo.read();
+    const track = state.tracks.find(entry=>entry.id===input.trackId);
+    const song = track && state.songs.find(song=>song.id===track.songId);
+    const key = track && !attachedLyricsForTrack(track,song) && onlineLyricsSignature(track,song);
+    applySecurityHeaders(res);
+    if (!track || !key) return json(res,200,{ok:true,result:{state:"not-eligible"}});
+    const disconnected = new AbortController();
+    const cancel = () => disconnected.abort();
+    res.once("close",cancel);
+    try {
+      const result = await this.#onlineLyrics.find(key,track,AbortSignal.any([this.#signal,signal,disconnected.signal]));
+      if (!res.destroyed) json(res,200,{ok:true,result});
+    } finally { res.removeListener("close",cancel); }
+  }
+
+  async #lyrics(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.method !== "GET") throw new HttpError(405, "只允许 GET。");
+    await this.#authorised(req, false);
+    const id = new URL(req.url ?? "", "http://127.0.0.1").searchParams.get("id") ?? "";
+    if (!/^[a-f0-9-]{16,64}$/i.test(id)) throw new HttpError(400, "成品标识无效。");
+    const state = await this.#repo.read();
+    const track = state.tracks.find((entry) => entry.id === id);
+    if (!track) throw new HttpError(404, "找不到这个成品。");
+    applySecurityHeaders(res);
+    const linked = track.embeddedLyrics ? undefined : attachedLyricsForTrack(track,state.songs.find(song=>song.id===track.songId));
+    json(res, 200, { ok: true, lyrics: track.embeddedLyrics ?? linked ?? null });
   }
 
   async #audio(

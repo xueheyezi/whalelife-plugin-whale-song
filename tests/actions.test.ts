@@ -162,6 +162,51 @@ test("disabled remote search/import and old site settings are rejected", async (
   await assert.rejects(actions.action("save-config", {patch:{siteUrl:"https://example.invalid"}}, LOCAL), /未知字段/);
 });
 
+test("music site is off by default; explicit save, search, confirmed import, and clearing are enforced", async () => {
+  const h = harness();
+  const calls: string[] = [];
+  Object.assign(h.coordinator, {
+    async searchConfiguredMusic(query: string, provider: string, revision: string) {
+      assert.equal(query, "测试曲"); assert.equal(provider, "opensubsonic");
+      assert.equal(revision, (await h.repo.read()).settings.musicSite?.revision);
+      calls.push("search");
+      return [{ id: "track", title: "测试曲", artist: "合成示例", downloadUrl: "https://fixture.invalid/media" }];
+    },
+    async importConfiguredMusic(song: { id: string }, revision: string) {
+      assert.equal(song.id, "track");
+      assert.equal(revision, (await h.repo.read()).settings.musicSite?.revision);
+      calls.push("download"); return { id: "stored", title: "测试曲" };
+    },
+  });
+  const actions = actionHarness(h.repo, h);
+  const q = { query: "测试曲", provider: "qq" };
+  const site = "https://library.example.net/";
+  await assert.rejects(actions.action("search-music-site", q, LOCAL), /尚未启用/);
+  await assert.rejects(actions.action("save-music-site", {url: site, qqFallback:false}, LOCAL), /确认/);
+  await assert.rejects(actions.action("save-music-site", {url:site,confirmed:true,qqFallback:false}, {remote:true}), /主机/);
+  await assert.rejects(actions.action("save-music-site", {url:"https://www.jbsou.cn",confirmed:true,qqFallback:false}, LOCAL), /不是 OpenSubsonic/);
+  assert.deepEqual(calls, []);
+  await assert.rejects(actions.action("save-music-site",{url:site,confirmed:true,qqFallback:false},LOCAL), /API Key/);
+  const testKey = "fixture-only-key-0123456789";
+  await actions.action("save-music-site", {url:site,confirmed:true,qqFallback:false,apiKey:testKey}, LOCAL);
+  assert.ok(!JSON.stringify(await h.repo.read()).includes(testKey));
+  assert.ok(!JSON.stringify(await actions.state(LOCAL)).includes(testKey));
+  await assert.rejects(actions.action("search-music-site", q, {remote:true}), /主机/);
+  assert.equal((await actions.state({remote:true})).config.musicSite.url,"");
+  assert.equal((await actions.state(LOCAL)).config.musicSite.url,site);
+  const { results } = await actions.action("search-music-site", q, LOCAL) as {results:Array<{id:string,downloadUrl?:string}>};
+  const resultId = results[0]!.id;
+  assert.equal(results[0]!.downloadUrl, undefined);
+  await assert.rejects(actions.action("import-music-site", {resultId}, LOCAL), /确认/);
+  await actions.action("import-music-site", {resultId,confirmed:true}, LOCAL);
+  const next = await actions.action("search-music-site", q, LOCAL) as {results:typeof results};
+  await actions.action("save-music-site", {url:null}, LOCAL);
+  await assert.rejects(actions.action("import-music-site", {resultId:next.results[0]!.id,confirmed:true}, LOCAL), /重新搜索/);
+  await assert.rejects(actions.action("search-music-site", q, LOCAL), /尚未启用/);
+  assert.deepEqual(calls, ["search","download","search"]);
+  assert.equal((await h.repo.read()).settings.musicSite, undefined);
+});
+
 test("combined cover outputs expand into independent requests and keep processing choices", async () => {
   const h = harness();
   await h.repo.update((state) => {
@@ -1280,4 +1325,56 @@ test("delete-track restores the artifact directory when saving state fails", asy
   assert.equal(state.tracks[0]?.id, trackId);
   assert.ok(await stat(fixture.filePath));
   assert.deepEqual(await readdir(exportsRoot), [trackId]);
+});
+
+test("site companion requires independent permission; a refused lyric does not lose saved audio",async ()=>{
+  const h=harness();
+  const calls: string[]=[];
+  const song={title:"合成配对",artist:"原创",provider:"opensubsonic",id:"test",sourceIndex:0,page:1,
+    downloadUrl:"",mayHaveCompanion:true};
+  const id="9274b959-4c45-452b-a0a1-caf82fb992cb";
+  let succeed=false, issued=true;
+  Object.assign(h.coordinator,{
+    async searchConfiguredMusic(){return [{...song,mayHaveCompanion:issued ? true : undefined}];},
+    async importConfiguredMusic(){
+      calls.push("audio");
+      await h.repo.update(s=>{
+        if (!s.songs.some(x=>x.id===id)) s.songs.push({id,title:song.title,artist:song.artist,source:"opensubsonic",
+          sha256:"b".repeat(64),durationSec:45,sizeBytes:42,createdAt:s.updatedAt,localPath:"audio-fixture.mp3"});
+      });
+      return {id,title:song.title,artist:song.artist,durationSec:45};
+    },
+    async downloadConfiguredCompanion(){
+      calls.push("lyrics");
+      if(!succeed) throw Error("403 mock");
+      return {timed:true,rows:[{ms:0,text:"原创合成词"}]};
+    },
+  });
+  const actions=actionHarness(h.repo,h);
+  await actions.action("save-music-site",{url:"https://library.example.net/",confirmed:true,qqFallback:false,apiKey:"fixture-only-key-0123456789"},LOCAL);
+  const run=async (lyricsConfirmed?:boolean)=>{
+    const {results}=await actions.action("search-music-site",{query:song.title,provider:"qq"},LOCAL) as {results: Array<{id:string;mayHaveCompanion:boolean}>};
+    assert.equal(results[0].mayHaveCompanion,issued);
+    return await actions.action("import-music-site",{resultId:results[0].id,confirmed:true,...(lyricsConfirmed === undefined ? {} : {lyricsConfirmed})},LOCAL) as {id:string;lyricStatus?:string};
+  };
+  assert.equal((await run(false)).lyricStatus,undefined);assert.deepEqual(calls,["audio"]);
+  const denied=await run(true);
+  assert.equal(denied.id,id);assert.equal(denied.lyricStatus,"unavailable");
+  assert.equal((await h.repo.read()).songs[0].attachedLyrics,undefined);
+  succeed=true;
+  assert.equal((await run(true)).lyricStatus,"saved");
+  assert.deepEqual((await h.repo.read()).songs[0].attachedLyrics?.rows,[{ms:0,text:"原创合成词"}]);
+  assert.equal((await run(true)).lyricStatus,"kept");
+  assert.deepEqual(calls,["audio","audio","lyrics","audio","lyrics","audio"]);
+  await actions.action("save-original-lyrics",{songId:id,lyrics:null},LOCAL);
+  await actions.action("save-music-site",{url:"https://library.example.net/",confirmed:true,qqFallback:false,apiKey:"fixture-only-key-0123456789",studioLyricsConsent:true},LOCAL);
+  assert.equal((await h.repo.read()).settings.musicSite?.studioAutoLyrics,true);
+  issued=false;
+  assert.equal((await run()).lyricStatus,"unavailable");
+  issued=true;
+  assert.equal((await run()).lyricStatus,"saved");
+  await actions.action("save-music-site",{url:"https://library.example.net/",confirmed:true,qqFallback:false,apiKey:"fixture-only-key-0123456789",studioLyricsConsent:false},LOCAL);
+  assert.equal((await run()).lyricStatus,undefined);
+  assert.equal(calls.filter(x=>x==="lyrics").length,3);
+
 });

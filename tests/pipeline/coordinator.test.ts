@@ -32,7 +32,9 @@ import {
   prepareWorkRootForAudioTools,
   WorkRootPreparationError,
 } from "../../src/pipeline/work-root.ts";
-import type { SongSource } from "../../src/sources/import.ts";
+import { SongSource } from "../../src/sources/import.ts";
+import { explicitMusicSite } from "../../src/sources/configured-site.ts";
+import type { RemoteSong } from "../../src/sources/types.ts";
 import type { SongAsset } from "../../src/sources/types.ts";
 
 async function fixture(
@@ -226,6 +228,51 @@ test("a named QQ or web request reuses the selected songs directory and finds a 
   assert.ok([24000, 44100].includes(input.mix.sampleRate));
   assert.equal(result.track.title, "夜航");
   assert.equal((await repo.read()).songs[0]?.title, "夜航");
+});
+
+test("QQ named online fallback is opt-in, exact-match, local-first and revocable", async (t) => {
+  const calls: string[] = [];
+  const song: RemoteSong = {id:"remote", title:"站点合成曲",artist:"测试",provider:"opensubsonic", page:1,sourceIndex:0,
+    downloadUrl:"https://fixture.invalid/media",durationSec:120};
+  const bytes=Buffer.from("synthetic fixture bytes");
+  const h=await fixture(t,{
+    source:new SongSource(),
+    musicSite:{
+      async search(query) {
+        calls.push(`search:${query}`); return [{...song,title:"站点合成曲（试听）"},song];
+      },
+      async download(result) {
+        assert.equal(result.title, song.title);
+        calls.push("download");
+        return {bytes,extension:".wav",mime:"audio/wav",sha256:createHash("sha256").update(bytes).digest("hex"),sourceUrl:"https://fixture.invalid/media"};
+      },
+      async downloadIssuedLyrics() { calls.push("unexpected-qq-lyrics"); return undefined; },
+    },
+  });
+  const run=(id:string, patch:Partial<CoverRequest>)=>h.coordinator.run({
+    id,createdAt:"2026-12-18T00:00:00.000Z",updatedAt:"2026-12-18T00:00:00.000Z",
+    status:"resolving",progress:1,stage:{name:"resolving",label:"finding",progress:1},voiceId:"source-passthrough",
+    cancelRequested:false,request:request({songQuery:song.title, deliverToQQ:true,
+      qqTarget:{channel:"qq",account:"fixture",sender:"123456789",peer:"direct:123456789",sessionId:"synthetic-private-qq"}, ...patch}),
+  },progress());
+  await assert.rejects(run("not-configured",{}), /本地曲库未找到/);
+  assert.deepEqual(calls,[]);
+  const onlyStudio=explicitMusicSite("https://library.example.net/",true,false);
+  await h.repo.update(s=>{s.settings.musicSite=onlyStudio;});
+  await assert.rejects(run("no-qq-opt-in",{musicSiteRevision:onlyStudio.revision}), /本地曲库未找到/);
+  const enabled=explicitMusicSite("https://library.example.net/",true,true,true);
+  await h.repo.update(s=>{s.settings.musicSite=enabled;});
+  await run("existing-local",{songQuery:"night",musicSiteRevision:enabled.revision});
+  await run("random-stays-local",{songQuery:undefined,random:true,musicSiteRevision:enabled.revision});
+  await assert.rejects(run("old-request",{}),/本地曲库未找到/);
+  await assert.rejects(run("no-authenticated-qq",{qqTarget:undefined,musicSiteRevision:enabled.revision}),/本地曲库未找到/);
+  assert.deepEqual(calls,[]);
+  const good=await run("opt-in",{musicSiteRevision:enabled.revision});
+  assert.equal(good.track.title,song.title);
+  assert.deepEqual(calls,[`search:${song.title}`,"download"]);
+  await h.repo.update(s=>{delete s.settings.musicSite;});
+  await assert.rejects(run("revoked",{songQuery:"不同合成曲",musicSiteRevision:enabled.revision}),/本地曲库未找到/);
+  assert.equal(calls.length,2);
 });
 
 test("file delivery uses the normal stereo mix and persists verified MP3 metadata", async (t) => {
@@ -1216,4 +1263,35 @@ test("work-root preparation is a no-op outside Windows and reports icacls failur
       error.reason === "exit" &&
       error.exitCode === 5,
   );
+});
+
+test("website audio with embedded lyrics reaches a finished cover, persists after reopen, and never uses the lyric URL", async t => {
+  const song: RemoteSong={id:"source",provider:"opensubsonic",title:"港湾样曲",artist:"原创测试",page:1,sourceIndex:0,
+    durationSec:120,downloadUrl:"https://fixture.invalid/audio",mayHaveCompanion:true};
+  const body=Buffer.concat([Buffer.from([3,122,104,111,0]),Buffer.from("[00:00.40]风声\n[00:01.20]月光")]);
+  const frame=Buffer.alloc(10);frame.write("USLT");frame[7]=body.length;
+  const bytes=Buffer.concat([Buffer.from([73,68,51,4,0,0,0,0,0,body.length+10]),frame,body,Buffer.from([0xff,0xfb])]);
+  const calls: string[]=[];
+  const h=await fixture(t,{source:new SongSource(),musicSite:{
+    async search(){calls.push("search");return [song];},
+    async download(s){assert.equal(s.id,song.id);calls.push("audio-only");return {bytes,extension:".mp3",mime:"audio/mpeg",sha256:createHash("sha256").update(bytes).digest("hex"),sourceUrl:s.downloadUrl};},
+  }});
+  const site=explicitMusicSite("https://library.example.net/",true,false);
+  await h.repo.update(s=>{s.settings.musicSite=site;});
+  const signal=new AbortController().signal;
+  const [found]=await h.coordinator.searchConfiguredMusic(song.title,"opensubsonic",site.revision,signal);
+  const asset=await h.coordinator.importConfiguredMusic(found,site.revision,signal);
+  const job={id:"1234-1234-abcd-1234",createdAt:"2026-12-21T00:00:00.000Z",updatedAt:"2026-12-21T00:00:00.000Z",
+    status:"resolving" as const,progress:1,stage:{name:"resolving",label:"test",progress:1},voiceId:"source-passthrough",
+    cancelRequested:false,request:request({songId:asset.id,outputKind:"full"})};
+  const {track}=await h.coordinator.run(job,progress());
+  await h.repo.update(s=>{s.tracks.push(track);});
+  const backup=new MemoryConfigAccess();
+  const restored=new StateRepository(backup);
+  await restored.update(s=>{s.tracks=(JSON.parse(JSON.stringify([track])) as StateRoot["tracks"]);});
+  const reopened=new StateRepository(backup);
+  assert.deepEqual((await reopened.read()).tracks[0].embeddedLyrics,
+    {timed:true,rows:[{ms:400,text:"风声"},{ms:1200,text:"月光"}]});
+  assert.equal((await h.repo.read()).songs[0].source,"opensubsonic");
+  assert.deepEqual(calls,["search","audio-only"]);
 });

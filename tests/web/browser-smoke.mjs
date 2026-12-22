@@ -16,6 +16,7 @@ if (screenshotDirectory) await mkdir(screenshotDirectory, { recursive: true });
 const publicFiles = new Map([
   ["index.html", "index.html"],
   ["app.js", "app.js"],
+  ["player-lyrics.js", "player-lyrics.js"],
   ["styles.css", "styles.css"],
   ["assets/dafeiyu-chibi-avatar.png", "assets/dafeiyu-chibi-avatar.png"],
   ["assets/dafeiyu-chibi-transparent.png", "assets/dafeiyu-chibi-transparent.png"],
@@ -50,6 +51,7 @@ let externalEngineSavedUrl = "";
 let failNextVoiceModelUpload = false;
 let failNextExternalAuth = false;
 let state = fixtureState();
+const onlineLyricsCalls = [];
 assert.deepEqual(validateMockExternalEngineUrl("https://engine.example.test/"), {
   url: "https://engine.example.test",
   mode: "remote-https",
@@ -594,7 +596,40 @@ try {
       && Math.abs(refreshBox.width - refreshBox.height) <= 1
       && getComputedStyle(start).marginTop === '0px';
   })()`), true);
-  assert.equal(await cdp.value(`!!document.querySelector('[data-source-tab="site"], [data-site-search-form]')`), false);
+  await cdp.value(`document.querySelector('[data-source-tab="site"]').click()`);
+  await cdp.wait(`document.querySelector('[data-music-config]')`, 4000);
+  assert.equal(await cdp.value(`document.querySelector('#musicSiteUrl').value`), "");
+  assert.equal(await cdp.value(`!document.querySelector('#musicSiteQuery') || document.querySelector('#musicSiteQuery').disabled`), true);
+  assert.equal(await cdp.value(`document.querySelector('[name="studioLyricsConsent"]').checked`),false);
+  await cdp.value(`document.querySelector('[data-source-tab="file"]').click()`);
+  await cdp.value(`(() => {
+    document.querySelector('[data-source-tab="site"]').click();
+    const f = document.querySelector('[data-music-config]');
+    f.elements.url.value = 'https://library.example.net/';
+    f.elements.apiKey.value = 'fixture-only-key-0123456789';
+    f.elements.url.dispatchEvent(new Event('input',{bubbles:true}));
+    f.elements.confirmed.checked = true;
+    f.elements.studioLyricsConsent.checked = true;
+    f.requestSubmit();
+  })()`);
+  await cdp.wait(`document.querySelector('#musicSiteQuery') && !!document.querySelector('#musicSiteQuery') || document.querySelector('#musicSiteQuery').disabled`, 4000);
+  await cdp.value(`(() => {
+    const f=document.querySelector('[data-music-search]'); f.elements.query.value='合成测试';f.requestSubmit();
+  })()`);
+  await cdp.wait(`document.querySelector('[data-music-download]')`,4000);
+  assert.equal(await cdp.value(`document.querySelector('.opt-in-results').textContent.includes('音乐库未声明同步歌词')`),true);
+  assert.equal(await cdp.value(`!!document.querySelector('[data-music-with-lyrics]')`),false);
+  await cdp.value(`document.querySelector('[data-music-auto-lyrics]').click()`);
+  await cdp.wait(`document.querySelector('#confirmAccept').closest('dialog')?.open`,4000);
+  await cdp.value(`document.querySelector('#confirmAccept').click()`);
+  await cdp.wait(`document.querySelector('.source-current').textContent.includes('合成测试') && document.querySelector('.source-lyrics-actions').textContent.includes('已绑定原曲歌词')`,4000);
+  assert.equal(actions.filter(row=>row.action==="save-music-site").at(-1).studioLyricsConsent,true);
+  assert.equal(actions.filter(row=>row.action==="import-music-site").at(-1).lyricsConfirmed,undefined);
+  await captureScreenshot(cdp,"website-companion-desktop.png");
+  await cdp.value(`document.querySelector('[data-source-tab="site"]').click()`);
+  await cdp.value(`document.querySelector('[data-music-clear]').click()`);
+  await cdp.wait(`document.querySelector('#musicSiteUrl')?.value === '' && !document.querySelector('#musicSiteQuery')`,4000);
+  await cdp.value(`document.querySelector('[data-source-tab="file"]').click()`);
   await captureScreenshot(cdp, "create-desktop.png");
   assert.equal(await cdp.value(`(() => {
     const f = document.querySelector('[data-cover-form]');
@@ -764,6 +799,8 @@ try {
   await cdp.value(`document.querySelector('[data-player-control="play"]').click()`);
   await cdp.wait(`document.querySelector('#nowSourceState').textContent==='已暂停'`, 4000);
   await captureScreenshot(cdp, "player-desktop.png");
+  await lyricsBrowserCases(cdp, "desktop");
+  await onlineLyricsBrowserCases(cdp,"desktop");
   const beforeExportDirectory = actions.filter((item) => item.action === "save-config").length;
   await cdp.value(`document.querySelector('.delivery-dir-editor > summary').click()`);
   await cdp.wait(`document.querySelector('.delivery-dir-editor').open`, 3_000);
@@ -959,6 +996,8 @@ try {
       && getComputedStyle(repeat, '::after').display === 'none';
   })()`), true);
   await captureScreenshot(cdp, "player-mobile.png");
+  await lyricsBrowserCases(cdp, "mobile");
+  await onlineLyricsBrowserCases(cdp,"mobile");
   for (const [label, glyph, active] of [["单曲循环", "repeat-one", true], ["关闭循环", "repeat", false], ["列表循环", "repeat", true]]) {
     const mode = await cdp.value(`(() => {
       const selector = '[data-player-control="repeat"]';
@@ -1080,10 +1119,14 @@ try {
   await new Promise((resolveDelay) => setTimeout(resolveDelay, 150));
   assert.equal(await cdp.value(`document.documentElement.scrollWidth <= window.innerWidth + 1`), true);
   assert.equal(await cdp.value(`[...document.querySelectorAll('.import-tab')].every(button => button.getBoundingClientRect().height >= 44)`), true);
-  assert.equal(await cdp.value(`!!document.querySelector('[data-source-tab="site"], [data-site-search-form]')`), false);
+  await cdp.value(`document.querySelector('[data-source-tab="site"]').click()`);
+  await cdp.wait(`document.querySelector('[data-music-config]')`, 4000);
+  assert.equal(await cdp.value(`document.querySelector('#musicSiteUrl').value`), "");
+  assert.equal(await cdp.value(`!document.querySelector('#musicSiteQuery') || document.querySelector('#musicSiteQuery').disabled`), true);
+  await cdp.value(`document.querySelector('[data-source-tab="file"]').click()`);
   await cdp.value(`document.querySelector('[data-source-tab="file"]').click()`);
   await cdp.wait(`document.querySelector('[data-pick-song]')`, 4_000);
-  assert.equal(await cdp.value(`document.querySelector('[data-select-song="song-download"]').textContent.includes('历史导入')`), true);
+  assert.equal(await cdp.value(`document.querySelector('[data-select-song="song-download"]').textContent.includes('网站原曲 · 已保存本机')`), true);
   await cdp.value(`document.querySelector('[data-select-song="song-folder"]').click()`);
   assert.equal(await cdp.value(`document.querySelector('.source-current').textContent.includes('时长待检测') &&
     !document.querySelector('.source-current').textContent.includes('local-folder')`), true);
@@ -1095,6 +1138,7 @@ try {
     const transfer = new DataTransfer();
     transfer.items.add(new File([new Uint8Array(512)], '原曲一.wav', { type: 'audio/wav' }));
     transfer.items.add(new File([new Uint8Array(1024)], '原曲二.wav', { type: 'audio/wav' }));
+    transfer.items.add(new File(['[00:00.00]同选的原创歌词'], '原曲二.lrc', { type: 'text/plain' }));
     const input = document.querySelector('#localSongFolderInput');
     input.files = transfer.files;
     input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -1107,6 +1151,9 @@ try {
   const importAction = actions.find((item) => item.action === "import-local-song");
   assert.deepEqual(importAction.uploadIds, ["upload-2", "upload-3"]);
   assert.equal(importAction.collectionId, uploads[1].batch);
+  assert.deepEqual(importAction.lyricPairs,[{uploadId:"upload-3",name:"原曲二.lrc",lyrics:"[00:00.00]同选的原创歌词"}]);
+  await cdp.wait(`document.querySelector('.source-lyrics-actions').textContent.includes('已绑定原曲歌词')`,4000);
+  await captureScreenshot(cdp,"local-companion-mobile.png");
   assert.equal(await cdp.value(`document.documentElement.scrollWidth <= window.innerWidth + 1`), true);
   await captureScreenshot(cdp, "create-mobile.png");
   await cdp.value(`(() => {
@@ -1503,6 +1550,17 @@ async function handleApi(request, response, url) {
     stateRequests += 1;
     return json(response, 200, { ok: true, state: { ...state, csrfToken: "test-csrf-token" } });
   }
+  if (url.pathname === "/plugins/whale-song/api/online-lyrics" && request.method === "POST") {
+    const payload = JSON.parse(await readBody(request));
+    onlineLyricsCalls.push(payload);
+    if (request.headers["x-whale-song-csrf"] !== "test-csrf-token" || payload.consent !== true) return json(response,403,{ok:false});
+    const rows = [{ms:0,text:"初入港湾"},{ms:360,text:"晚风摇灯"},{ms:1360,text:"小船渐远"}];
+    return json(response,200,{ok:true,result:payload.trackId==="track-2" ? {state:"found",lyrics:{timed:true,rows}} : {state:"not-eligible"}});
+  }
+  if (url.pathname === "/plugins/whale-song/api/lyrics" && request.method === "GET") {
+    const rows = [{ms:0,text:"港湾夜色"},{ms:460,text:"灯塔照亮水面"},{ms:1040,text:"小船归来"}];
+    return json(response,200,{ok:true,lyrics:url.searchParams.get("id")==="track-1" ? {timed:true,rows} : null});
+  }
   if (url.pathname === "/plugins/whale-song/api/audio" && request.method === "GET") {
     const range = request.headers.range;
     let start = 0;
@@ -1712,6 +1770,23 @@ async function handleApi(request, response, url) {
       state.voices.push(voice);
       return json(response, 200, { ok: true, result: voice });
     }
+    if (input.action === "save-music-site") {
+      state.config.musicSite = {url:input.url ?? "",enabled:Boolean(input.url),credentialReady:Boolean(input.apiKey),qqFallback:false,studioAutoLyrics:input.studioLyricsConsent===true && Boolean(input.url)};
+      return json(response,200,{ok:true,result:{enabled:state.config.musicSite.enabled}});
+    }
+    if (input.action === "search-music-site") {
+      return json(response,200,{ok:true,result:{results:[{id:"test-track",title:"合成测试",artist:"合成",durationSec:4,mayHaveCompanion:true},{id:"test-audio-only",title:"无词样本",artist:"合成",durationSec:3,mayHaveCompanion:false}]}});
+    }
+    if (input.action === "import-music-site") {
+      const song={id:"test-site-import",title:"合成测试",artist:"合成",source:"jbsou",durationSec:4,hasAttachedLyrics:input.lyricsConfirmed===true || state.config.musicSite.studioAutoLyrics===true,lyricStatus:input.lyricsConfirmed===true || state.config.musicSite.studioAutoLyrics===true ? "saved" : undefined};
+      state.songs.push(song);
+      return json(response,200,{ok:true,result:song});
+    }
+    if (input.action === "import-local-song" && input.lyricPairs?.length) {
+      const song={id:"local-paired",title:"原曲二",artist:"合成",source:"upload",durationSec:60,hasAttachedLyrics:true};
+      state.songs.unshift(song);
+      return json(response,200,{ok:true,result:{imported:[{...song,lyricLinked:true}]}});
+    }
     if (input.action === "save-config") {
       if (input.patch?.effects) state.config.effects = input.patch.effects;
       if (input.patch?.runtime && typeof input.patch.runtime === "object") {
@@ -1899,8 +1974,8 @@ function fixtureState() {
       { id: "song-folder", title: "文件夹原曲", artist: "", durationSec: null, source: "local-folder" },
     ],
     tracks: [
-      { id: "track-1", title: "晚风告白", artist: "测试歌手", voiceName: "海盐", durationSec: 2, voiceEligible: true, fileEligible: true, qqDeliveryAvailable: true },
-      { id: "track-2", title: "潮汐来信", artist: "测试歌手", voiceName: "清澈原声", durationSec: 180, voiceEligible: true, fileEligible: false },
+      { id: "track-1", hasEmbeddedLyrics: true, title: "晚风告白", artist: "测试歌手", voiceName: "海盐", durationSec: 2, voiceEligible: true, fileEligible: true, qqDeliveryAvailable: true },
+      { id: "track-2", onlineLyricsEligible: true, title: "潮汐来信", artist: "测试歌手", voiceName: "清澈原声", durationSec: 180, voiceEligible: true, fileEligible: false },
     ],
     playlists: [],
     jobs: [],
@@ -2186,4 +2261,143 @@ async function connectCdp(url) {
       await waitFor(async () => Boolean(await evaluate(expression)), timeoutMs, expression);
     },
   };
+}
+
+async function lyricsBrowserCases(cdp, device) {
+  const sel = name => `document.querySelector('[data-lyrics-${name}]')`;
+  const inject = (name, text) => cdp.value(`(() => {
+    const input=${sel("file")}, transfer=new DataTransfer();
+    transfer.items.add(new File([${JSON.stringify(text)}], ${JSON.stringify(name)}, {type:"text/plain"}));
+    input.files=transfer.files;input.dispatchEvent(new Event("change",{bubbles:true}));
+  })()`);
+  const wait = expression => cdp.wait(expression,5000);
+  const words = "晚风吹过码头|船笛轻轻响|潮水拍着旧木桩|海鸟向南方|我把今天的月光|折进一封信|不写远方的地址|只画一朵云|风停的那一刻|海面亮了起来|水纹轻轻摇|银色一路铺开|灯塔不说话|替我眨眨眼|小船刚好靠岸|夜色还很浅|明天的海风|还会来敲窗|带来清晨第一束光|落在你的手掌|晚安吧小港湾|潮声渐远".split("|");
+  const rows = words.map((line,i)=>`[00:0${Math.floor(i/10)}.${i%10}0]${line}`).join("\n");
+  // Use real media and a long-enough list to cover touch/keyboard scroll,
+  // click seek, forward/backward playback and association switching.
+  await cdp.value(`document.querySelector('[data-play-track="track-1"]').click()`);
+  await wait(`document.querySelector('#audioEngine').readyState >= 1 && document.querySelector('#audioEngine').dataset.trackId === 'track-1'`);
+  await cdp.value(`(() => {const a=document.querySelector('#audioEngine');a.pause();a.currentTime=0;})()`);
+  try {
+  await wait(`!${sel("body")}.hidden && ${sel("summary")}.textContent==='自动继承 · 逐行同步'`);
+  } catch (error) {
+    console.error(await cdp.value(`({summary:${sel("summary")}.textContent, bodyHidden:${sel("body")}.hidden, empty:${sel("empty")}.textContent, track:document.querySelector('#audioEngine').dataset.trackId, local:localStorage.getItem('whale-song:local-lyrics:v1:track-1')})`),cdp.errors);
+    throw error;
+  }
+  assert.equal(await cdp.value(`localStorage.getItem('whale-song:local-lyrics:v1:track-1')`),null);
+  await cdp.value(`document.querySelector('[data-lyric-index="1"]').click()`);
+  await wait(`Math.abs(document.querySelector('#audioEngine').currentTime-.46)<.06 && document.querySelector('[data-lyric-index="1"][aria-current=true]').textContent.includes('灯塔照亮水面')`);
+  await cdp.value(`${sel("panel")}.scrollIntoView({behavior:"instant",block:"center"})`);
+  await captureScreenshot(cdp,"embedded-lyrics-"+device+".png");
+  await cdp.value(`document.querySelector('#audioEngine').currentTime=0`);
+  await inject("测试.lrc",rows);
+  await wait(`${sel("summary")}.textContent==='逐行同步' && ${sel("list")}.children.length===22`);
+  await wait(`document.querySelector('[data-lyric-index="0"]').getAttribute('aria-current')==='true'`);
+  await cdp.value(`document.querySelector('[data-lyric-index="15"]').click()`);
+  await wait(`Math.abs(document.querySelector('#audioEngine').currentTime-1.5)<0.06 && document.querySelector('[data-lyric-index="15"]').getAttribute('aria-current')==='true' && ${sel("scroll")}.scrollTop>0`);
+  assert.equal(await cdp.value(`document.querySelector('#audioEngine').paused`),true);
+  await cdp.value(`${sel("scroll")}.dispatchEvent(new WheelEvent('wheel',{deltaY:-30,bubbles:true}))`);
+  assert.equal(await cdp.value(`${sel("follow")}.getAttribute('aria-pressed')`),"false");
+  await cdp.value(`${sel("follow")}.click()`);
+  await cdp.value(`(() => {const t=document.querySelector('#timeline');t.value=0.3;t.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  await wait(`document.querySelector('[data-lyric-index="3"]').getAttribute('aria-current')==='true'`);
+  await cdp.value(`document.querySelector('[data-player-control="play"]').click()`);
+  await wait(`Number(document.querySelector('button[data-lyric-index][aria-current=true]')?.dataset.lyricIndex) >= 5`);
+  await cdp.value(`document.querySelector('#audioEngine').pause()`);
+  await cdp.value(`(() => {const b=document.querySelector('[data-player-control="shuffle"]');b.focus();b.click();})()`);
+  assert.deepEqual(await cdp.value(`(() => {const b=document.querySelector('[data-player-control="shuffle"]');return [b.getAttribute('aria-pressed'),b.textContent.includes('开'),b===document.activeElement,localStorage.getItem('whale-song:shuffle')];})()`),["true",true,true,"1"]);
+  // Scroll the test viewport as a user would when opening the lower player panel.
+  await cdp.value(`${sel("panel")}.scrollIntoView({behavior:"instant",block:"center"})`);
+  const pageY=await cdp.value("scrollY");
+  await cdp.value(`document.querySelector('[data-lyric-index="9"]').click()`);
+  await wait(`document.querySelector('[data-lyric-index="9"]').getAttribute('aria-current')==='true'`);
+  assert.equal(await cdp.value("scrollY"),pageY,"synchronized lyrics must never scroll the page");
+  await captureScreenshot(cdp,"lyrics-"+device+".png");
+  await inject("无时间.lrc","只有文字");
+  await wait(`${sel("message")}.textContent.includes('时间戳') && ${sel("list")}.children.length===22`);
+  await cdp.value(`document.querySelector('[data-player-control="next"]').click()`);
+  await wait(`document.querySelector('#audioEngine').dataset.trackId==='track-2' && ${sel("summary")}.textContent==='尚未关联'`);
+  await cdp.value(`document.querySelector('#audioEngine').pause()`);
+  await inject("另一首.txt","没有时间轴\n也可以读");
+  await wait(`${sel("summary")}.textContent==='纯文本' && ${sel("list")}.children.length===2 && ${sel("follow")}.hidden`);
+  await cdp.value(`${sel("remove")}.click()`);
+  await wait(`document.querySelector('#confirmDialog').open`);
+  await cdp.value(`document.querySelector('#confirmAccept').click()`);
+  await wait(`${sel("summary")}.textContent==='尚未关联' && !document.querySelector('#confirmDialog').open`);
+  await cdp.value(`document.querySelector('[data-player-control="prev"]').click()`);
+  await wait(`document.querySelector('#audioEngine').dataset.trackId==='track-1' && ${sel("list")}.children.length===22`);
+  await cdp.value(`document.querySelector('#audioEngine').pause()`);
+  // Verify a genuine full page reload, including the local LRC binding and shuffle preference.
+  await cdp.send("Page.reload",{ignoreCache:true});
+  await wait(`document.querySelector('[data-view="player"] [data-lyrics-toggle]') && ${sel("summary")}.textContent==='逐行同步'`);
+  assert.equal(await cdp.value(`document.querySelector('[data-player-control="shuffle"]').getAttribute('aria-pressed')`),"true");
+  await cdp.value(`document.querySelector('[data-player-control="shuffle"]').click()`);
+  assert.equal(await cdp.value(`document.querySelector('[data-player-control="shuffle"]').textContent.includes('关')`),true);
+  assert.equal(await cdp.value(`${sel("remove")}.textContent`),"恢复内嵌歌词");
+  await cdp.value(`${sel("remove")}.click()`);
+  await wait(`document.querySelector('#confirmDialog').open`);
+  await cdp.value(`document.querySelector('#confirmAccept').click()`);
+  await wait(`${sel("summary")}.textContent==='自动继承 · 逐行同步' && ${sel("list")}.children.length===3`);
+  assert.equal(await cdp.value(`document.documentElement.scrollWidth <= innerWidth+1`),true);
+  await cdp.value(`${sel("toggle")}.click()`);
+}
+
+async function onlineLyricsBrowserCases(cdp,device) {
+  const sel = name => `document.querySelector('[data-lyrics-${name}]')`;
+  const wait = expression => cdp.wait(expression,5000);
+  const before = onlineLyricsCalls.length;
+  await cdp.value(`document.querySelector('[data-play-track="track-2"]').click()`);
+  await wait(`document.querySelector('#audioEngine').dataset.trackId==='track-2'`);
+  await cdp.value(`document.querySelector('#audioEngine').pause()`);
+  if (await cdp.value(`${sel("body")}.hidden`)) await cdp.value(`${sel("toggle")}.click()`);
+  // A legacy trial toggle is not public-version consent.
+  await cdp.value("localStorage.setItem('whale-song:online-lyrics:lrclib:v1','1')");
+  await cdp.send("Page.reload",{ignoreCache:true});
+  await wait(`document.querySelector('[data-view="player"] [data-lyrics-toggle]')`);
+  if (await cdp.value(`${sel("body")}.hidden`)) await cdp.value(`${sel("toggle")}.click()`);
+  await wait(`${sel("online")}.textContent.includes('关') && !${sel("online")}.hidden`);
+  assert.equal(onlineLyricsCalls.length,before);
+  await cdp.value(`${sel("online")}.click()`);
+  await wait(`document.querySelector('#confirmDialog').open && document.querySelector('#confirmDialog').textContent.includes('热门搜索')`);
+  await cdp.value(`document.querySelector('#confirmDialog .dialog-actions [data-confirm-value="cancel"]').click()`);
+  await wait(`!document.querySelector('#confirmDialog').open`);
+  assert.equal(onlineLyricsCalls.length,before);
+  await cdp.value(`${sel("online")}.click()`);
+  await wait(`document.querySelector('#confirmDialog').open`);
+  await cdp.value(`document.querySelector('#confirmAccept').click()`);
+  await wait(`${sel("summary")}.textContent==='联网匹配 · 逐行同步' && ${sel("online-source")}.textContent.includes('LRCLIB')`);
+  assert.equal(onlineLyricsCalls.length,before+1);
+  assert.deepEqual(onlineLyricsCalls.at(-1),{trackId:"track-2",consent:true});
+  await cdp.value(`document.querySelector('[data-lyric-index="1"]').click()`);
+  await wait(`document.querySelector('[data-lyric-index="1"][aria-current=true]').textContent.includes('晚风摇灯')`);
+  await cdp.value(`${sel("panel")}.scrollIntoView({behavior:"instant",block:"center"})`);
+  await captureScreenshot(cdp,"online-lyrics-"+device+".png");
+  assert.equal(await cdp.value(`JSON.stringify(localStorage).includes('晚风摇灯')`),false);
+  await cdp.send("Page.reload",{ignoreCache:true});
+  await wait(`${sel("summary")}.textContent==='联网匹配 · 逐行同步'`);
+  assert.equal(onlineLyricsCalls.length,before+2);
+  const localBody = device==="mobile" ? "手动手机词" : "手动桌面词";
+  await cdp.value(`(() => {
+    const input=${sel("file")}, x=new DataTransfer();
+    x.items.add(new File([${JSON.stringify(localBody)}],"my.txt")); input.files=x.files;
+    input.dispatchEvent(new Event("change",{bubbles:true}));
+  })()`);
+  await wait(`${sel("summary")}.textContent==='纯文本' && ${sel("online-source")}.hidden`);
+  // Revoke on another track even when that track has its own embedded lyrics.
+  await cdp.value(`document.querySelector('[data-play-track="track-1"]').click()`);
+  await wait(`${sel("summary")}.textContent==='自动继承 · 逐行同步' && !${sel("online")}.hidden`);
+  await cdp.value(`${sel("online")}.click()`);
+  await wait(`${sel("online")}.hidden`);
+  await cdp.value(`document.querySelector('[data-play-track="track-2"]').click()`);
+  await wait(`${sel("online")}.textContent.includes('关') && ${sel("summary")}.textContent==='纯文本'`);
+  await cdp.value(`${sel("remove")}.click()`);
+  await wait(`document.querySelector('#confirmDialog').open`);
+  await cdp.value(`document.querySelector('#confirmAccept').click()`);
+  await wait(`${sel("summary")}.textContent==='尚未关联'`);
+  assert.equal(onlineLyricsCalls.length,before+2);
+  await cdp.value(`document.querySelector('[data-play-track="track-1"]').click()`);
+  await wait(`${sel("summary")}.textContent==='自动继承 · 逐行同步'`);
+  await cdp.value(`document.querySelector('#audioEngine').pause()`);
+  assert.equal(await cdp.value(`${sel("online")}.hidden`),true);
+  await cdp.value(`${sel("toggle")}.click()`);
 }

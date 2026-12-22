@@ -28,7 +28,7 @@ type SingArgs = {
   keep_harmony?: boolean;
   eq_and_deartifact?: boolean;
   loudness_target?: boolean;
-  delivery_format?: QQDeliveryFormat;
+  delivery_format?: QQDeliveryFormat | "player";
 };
 
 type StatusArgs = {
@@ -161,21 +161,21 @@ function buildRequest(
   }
   const songQuery = args.song === undefined || args.song === "" ? undefined : text(args.song, "歌名", 120);
   const random = args.random === true || !songQuery;
-  const deliveryFormat: QQDeliveryFormat =
-    args.delivery_format ?? "voice";
-  if (deliveryFormat !== "voice" && deliveryFormat !== "file") {
-    throw new Error("delivery_format 必须是 voice 或 file。");
+  const deliveryFormat = args.delivery_format === undefined ? "voice" : args.delivery_format;
+  if (!["voice", "file", "player"].includes(deliveryFormat)) {
+    throw new Error("delivery_format 必须是 voice、file 或 player。");
   }
   const rawKind = args.kind ?? "auto";
   if (!["auto", "full", "clip", "voice"].includes(rawKind)) throw new Error("成品类型无效。");
-  const outputKind: OutputKind =
-    rawKind === "auto"
-      ? random
-        ? "clip"
-        : deliveryFormat === "file"
-          ? "full"
-          : "voice"
-      : (rawKind as OutputKind);
+  const playerOnly = deliveryFormat === "player";
+  const wantsClip = args.clip_seconds !== undefined || args.clip_start_seconds !== undefined;
+  let outputKind: OutputKind;
+  if (rawKind === "auto") {
+    if (random || (playerOnly && wantsClip)) outputKind = "clip";
+    else outputKind = deliveryFormat === "voice" ? "voice" : "full";
+  } else {
+    outputKind = playerOnly && rawKind === "voice" ? "clip" : rawKind;
+  }
   if (deliveryFormat === "file" && outputKind === "voice") {
     throw new Error("音频文件投递不能同时选择 voice 成品类型；请改用 full 或 clip。");
   }
@@ -205,6 +205,7 @@ function buildRequest(
     ...(clipStartSec !== undefined ? { clipStartSec } : {}),
     voiceId: voice.id,
     voiceMode: "rvc",
+    ...(songQuery && !random && state.settings.musicSite?.qqFallback ? { musicSiteRevision: state.settings.musicSite.revision } : {}),
     keySemitones: key,
     effects: { ...state.settings.effects },
     instrumental: state.settings.instrumental,
@@ -212,8 +213,8 @@ function buildRequest(
     autoHarmony: keepHarmony === undefined,
     eqAndDeartifact: eqAndDeartifact ?? state.settings.eqAndDeartifact,
     loudnessTarget: loudnessTarget ?? state.settings.loudnessTarget,
-    deliverToQQ: true,
-    deliveryFormat,
+    deliverToQQ: !playerOnly,
+    ...(!playerOnly ? { deliveryFormat } : {}),
     qqTarget: targetFromSession(session),
   };
 }
@@ -237,7 +238,7 @@ function visibleJob(job: JobRecord): Record<string, unknown> {
     progress: job.progress,
     stage: job.stage.label,
     outputKind: job.request.outputKind,
-    deliveryFormat: job.request.deliveryFormat ?? "voice",
+    deliveryFormat: job.request.deliverToQQ ? job.request.deliveryFormat ?? "voice" : "player",
     ...(job.error
       ? {
           error: {
@@ -309,7 +310,7 @@ export function registerQQTools(
     danger: "ask",
     origin: { platform: "QQ 私聊", action: "点唱歌曲" },
     description:
-      "在已验证的 QQ 私聊里自动点唱。用户说“唱一下《某首歌》”“给我唱某歌”“随便唱个片段”“发一段语音”“唱整首”“发音频文件”时调用。传 song=用户点名的歌名；用户说“随便/任意/来一首”时不传 song 并设 random=true。delivery_format 默认 voice（WAV 语音条）；用户明确要整首 MP3/音频文件时设 file，需要 QQ 插件 0.32.0 或更新版本。kind=auto 会根据整首/片段/语音请求选择。工具只创建后台任务并立即返回，随后只在本机查找或复用用户提供的原曲、分离、换声、混音，并按所选格式发回当前 QQ 私聊，不需要重复调用。当前会话必须有完全执行权限。",
+      "在有完全权限的 QQ 私聊中点歌。说“不用发到 QQ”“别发给我”“我去插件听”“只存播放器”时，必须设 delivery_format=player，即使要求整首 MP3 也只保存，不再调用其他发送工具。若是在补充上一首的要求，改用 whale_song_player_only，切勿重新点歌。普通点歌默认 voice，要求发文件用 file。song 只填歌名，随便唱时不填并设 random=true。优先找本机原曲，只有主人已开启网站点歌且点名未命中才查已设置站点。后台制作，入队后不要重复调用。",
     schema: {
       type: "object",
       additionalProperties: false,
@@ -330,46 +331,41 @@ export function registerQQTools(
         loudness_target: { type: "boolean" },
         delivery_format: {
           type: "string",
-          enum: ["voice", "file"],
+          enum: ["voice", "file", "player"],
           description:
-            "投递形式：voice 为 WAV 语音条（默认），file 为完整 MP3 音频文件（需要 QQ 插件 0.32.0+）。",
+            "只在插件听或不要发 QQ 必选 player，点名默认整首，随机默认片段。普通语音条用 voice（默认），不要语音而要发 MP3 文件用 file。",
         },
       },
     },
     async run(args, session) {
       try {
-        const requestedFormat: QQDeliveryFormat =
-          args?.delivery_format ?? "voice";
-        if (requestedFormat !== "voice" && requestedFormat !== "file") {
-          return { ok: false, status: "blocked", message: "delivery_format 必须是 voice 或 file。" };
-        }
-        const health = await qqHealth();
-        if (!health.available) {
-          return { ok: false, status: "blocked", message: health.detail };
-        }
-        if (requestedFormat === "voice" && !health.voiceApi) {
-          return { ok: false, status: "blocked", message: health.detail };
-        }
-        if (requestedFormat === "file" && health.fileApi !== true) {
-          return {
-            ok: false,
-            status: "blocked",
-            message:
-              "当前官方 QQ 插件不支持公开音频文件接口，需要 0.32.0 或更新版本；也可以改用 voice 发送 WAV 语音条。",
-          };
-        }
         const state = await repo.read();
         const request = buildRequest(args, session, state);
+        if (request.deliverToQQ) {
+          const health = await qqHealth();
+          if (!health.available || (request.deliveryFormat === "voice" && !health.voiceApi)) {
+            return { ok: false, status: "blocked", message: health.detail };
+          }
+          if (request.deliveryFormat === "file" && health.fileApi !== true) {
+            return {
+              ok: false,
+              status: "blocked",
+              message: "当前官方 QQ 插件不支持公开音频文件接口，需要 0.32.0 或更新版本；也可以改用 voice 发送 WAV 语音条。",
+            };
+          }
+        }
         const job = await queue.enqueue(request);
         return {
           ok: true,
           status: "queued",
           jobId: job.id,
-          deliveryFormat: request.deliveryFormat ?? "voice",
+          deliveryFormat: request.deliverToQQ ? request.deliveryFormat : "player",
           message:
-            request.deliveryFormat === "file"
-              ? "已经开始制作。完成后会自动把 MP3 音频文件发回这条 QQ 私聊；不会重复创建同一任务。"
-              : "已经开始制作。完成后会自动把语音条发回这条 QQ 私聊；不会重复创建同一任务。",
+            !request.deliverToQQ
+              ? "已开始制作，完成后只保存到鲸鱼歌声的成品播放器，不会自动发到 QQ。"
+              : request.deliveryFormat === "file"
+                ? "已经开始制作。完成后会自动把 MP3 音频文件发回这条 QQ 私聊；不会重复创建同一任务。"
+                : "已经开始制作。完成后会自动把语音条发回这条 QQ 私聊；不会重复创建同一任务。",
           statusTool: "whale_song_status",
         };
       } catch (error) {
@@ -410,12 +406,45 @@ export function registerQQTools(
     },
     });
 
+  register<StatusArgs, Record<string, unknown>>({
+    name: "whale_song_player_only",
+    danger: "safe",
+    origin: { platform: "QQ 私聊", action: "改为只存播放器" },
+    description:
+      "已经点过歌，用户补充“刚才那首不用发了”“继续唱，别发 QQ”“我去播放器里听”时调用。仅关闭这首歌的自动发送，继续原任务，不取消、不重做、不另发。默认当前私聊最近一次点歌，指定其他任务时填 job_id。",
+    schema: {
+      type: "object",
+      additionalProperties: false,
+      properties: { job_id: { type: "string", maxLength: 80 } },
+    },
+    async run(args, session) {
+      try {
+        targetFromSession(session);
+        const jobId = args.job_id === undefined ? undefined : text(args.job_id, "任务编号", 80);
+        const job = (await repo.read()).jobs.find(
+          (entry) => sameTarget(entry, session) && (jobId === undefined || jobId === entry.id),
+        );
+        if (!job) return { ok: false, message: "这个 QQ 私聊里没有找到对应任务。" };
+        const saved = await queue.keepInPlayer(job.id);
+        return {
+          ok: true,
+          jobId: saved.id,
+          status: saved.status,
+          deliveryFormat: "player",
+          message: "这首歌只保存到鲸鱼歌声的成品播放器，不会自动发到 QQ。原来的歌曲长度和制作设置不变。",
+        };
+      } catch (error) {
+        return { ok: false, message: error instanceof Error ? error.message : "暂时无法更改发送方式。" };
+      }
+    },
+  });
+
   register<CancelArgs, Record<string, unknown>>({
     name: "whale_song_cancel",
     danger: "safe",
     origin: { platform: "QQ 私聊", action: "取消点歌" },
     description:
-      "用户明确说不要唱了、停下或取消鲸鱼歌声任务时调用。只取消当前 QQ 私聊里的任务；若语音条或音频文件发送已提交，不会伪称撤回。",
+      "仅在用户明确要求停止制作时调用。只说不用发 QQ、改在播放器听时用 whale_song_player_only。只取消当前 QQ 私聊里的任务，无法撤回已提交的发送。",
     schema: {
       type: "object",
       additionalProperties: false,

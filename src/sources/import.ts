@@ -5,7 +5,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { link, mkdir, rename, stat, unlink } from "node:fs/promises";
+import { link, mkdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -19,6 +19,8 @@ import {
 import {
   SourceError,
   abortError,
+  type DownloadedAudio,
+  type RemoteSong,
   type LocalSong,
   type SongAsset,
 } from "./types.ts";
@@ -150,6 +152,34 @@ export class SongSource {
       }
     }
     throw new SourceError("not_found", "本地曲库没有可用音频。请先在创作室导入有权使用的原曲。");
+  }
+
+  async importDownloadedAudio(
+    result: RemoteSong, audio: DownloadedAudio, destination: string,
+    options: { signal?: AbortSignal; maxBytes: number },
+  ): Promise<SongAsset> {
+    ensureSignalOpen(options.signal);
+    if (!audio.bytes.length || audio.bytes.length > Math.min(options.maxBytes, this.#maxLocalBytes)) {
+      throw new SourceError("file_size", "网站原曲文件的大小超出允许范围。");
+    }
+    const hash = createHash("sha256").update(audio.bytes).digest("hex");
+    if (hash !== audio.sha256) throw new SourceError("invalid_response", "网站原曲校验失败。");
+    await ensureDirectory(destination);
+    const temp = join(destination, `.import-${randomUUID()}.part`);
+    try {
+      await writeFile(temp, audio.bytes, { flag: "wx", signal: options.signal });
+      const { asset } = await this.#publishTemp(temp, {
+        title: result.title, artist: result.artist, source: "local", sha256: hash,
+        filenameStem: sanitizeFileStem(result.title, "song"),
+        extension: audio.extension, mime: audio.mime,
+      }, destination, options.signal);
+      asset.downloadedFromSite = true;
+      if (result.provider !== "opensubsonic") asset.legacyWebImport = true;
+      asset.durationSec ??= result.durationSec;
+      return asset;
+    } finally {
+      await unlink(temp).catch(() => {});
+    }
   }
 
   async #copyLocal(

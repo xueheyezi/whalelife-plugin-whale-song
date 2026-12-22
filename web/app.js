@@ -1,3 +1,4 @@
+import { createLyricsPlayer, lyricsMarkup } from "./player-lyrics.js";
 (() => {
   "use strict";
 
@@ -86,9 +87,52 @@
   const voiceImportDialog = document.getElementById("voiceImportDialog");
   const confirmDialog = document.getElementById("confirmDialog");
   const localSongInput = document.getElementById("localSongInput");
+  const originalLrcInput = document.getElementById("originalLrcInput");
+  let originalLrcTarget = null;
   const localSongFolderInput = document.getElementById("localSongFolderInput");
   const trainingAudioInput = document.getElementById("trainingAudioInput");
   const trainingFolderInput = document.getElementById("trainingFolderInput");
+
+  let pendingLyricSeek = null;
+  const lyricPlayer = createLyricsPlayer({
+    audio,
+    async loadEmbeddedLyrics(id) {
+      const response = await fetch(`${BASE}/api/lyrics?id=${encodeURIComponent(id)}`, { cache: "no-store" });
+      if (!response.ok) throw Error("内嵌歌词暂不可读取。");
+      return (await response.json()).lyrics;
+    },
+    canUseOnline: () => !viewState?.remote && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname),
+    async loadOnlineLyrics(trackId, signal) {
+      const response = await fetch(`${BASE}/api/online-lyrics`, {
+        method: "POST", cache: "no-store", signal,
+        headers: {"Content-Type":"application/json","x-whale-song-csrf":csrfToken},
+        body: JSON.stringify({trackId,consent:true}),
+      });
+      if (!response.ok) throw Error("联网歌词暂不可读取。");
+      return (await response.json()).result;
+    },
+    confirmOnline: () => chooseConfirm(
+      "开启联网歌词 · 仅本机浏览器",
+      "仅对缺少本地歌词的网站来源成品，向 LRCLIB 发送歌名和歌手；可能进入服务方的热门搜索或推荐。原曲时长只在本机比对，不上传音频、账号、本地曲库或文件路径。只在你有权使用这些歌词时开启。歌词不保存、分享或导出，可随时关闭。",
+      "同意并开启",
+    ),
+    confirmRemove: (hasEmbedded, attached) => chooseConfirm(
+      hasEmbedded ? (attached ? "恢复原曲歌词" : "恢复内嵌歌词") : "移除本地歌词",
+      "只移除此浏览器中这首成品的自选歌词，不会删除音频或原歌词文件。",
+      hasEmbedded ? (attached ? "恢复原曲歌词" : "恢复内嵌歌词") : "移除歌词",
+    ),
+    seekTo: (trackId, seconds) => {
+      const track = currentTrack();
+      if (!track || track.id !== trackId) return;
+      if (audio.dataset.trackId !== track.id) loadTrack(track, false);
+      if (audio.readyState < 1) {
+        pendingLyricSeek = { id: track.id, seconds };
+      } else {
+        audio.currentTime = clamp(seconds, 0, Number.isFinite(audio.duration) ? audio.duration : track.durationSec);
+        syncPlayerUi();
+      }
+    },
+  });
 
   let viewState = null;
   let csrfToken = "";
@@ -106,6 +150,14 @@
 
   const ui = {
     sourceTab: "file",
+    musicDraft: null,
+    musicEditing: false,
+    musicError: "",
+    musicConfirmed: false,
+    musicQQ: null,
+    musicStudioLyrics: null,
+    musicQuery: "",
+    musicResults: [],
     songImporting: false,
     songImportProgress: 0,
     trainingName: "我的新声音",
@@ -761,6 +813,7 @@
     app.innerHTML = renderers[stage]();
     bindStageEvents();
     updateChrome();
+    lyricPlayer.mount(stage === "player" ? app.querySelector("[data-lyrics-panel]") : null, currentTrack());
     if (stage === "player") syncPlayerUi();
     if (focusKey) {
       const target = app.querySelector(`[data-focus-key="${CSS.escape(focusKey)}"]`);
@@ -2159,6 +2212,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     const sourceTabs = [
       ["file", "file", "本地文件"],
       ["folder", "folder", "本地文件夹"],
+      ["site", "link", "音乐网站"],
     ];
     const voiceStatus = viewState.qq.available && viewState.qq.voice ? "QQ 语音条已就绪" : "QQ 语音条尚未就绪";
     const canStart = Boolean(selectedSongId && ui.selectedVoiceId && viewState.onboarding.installed && backend.readyForCover);
@@ -2198,12 +2252,12 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         <div class="create-main studio-stack-a">
           <article class="import-card source-panel-a">
             <div class="import-head">
-              <div><h2>选择原曲</h2><p>从文件、文件夹或已有的本地曲库选歌。</p></div>
+              <div><h2>选择原曲</h2><p>可用文件、文件夹或本地曲库；音乐网站需手动设置。</p></div>
               <div class="import-tabs" role="tablist" aria-label="歌曲来源">
                 ${sourceTabs.map(([value, iconName, label]) => `<button class="import-tab ${ui.sourceTab === value ? "active" : ""}" type="button" data-source-tab="${value}" role="tab" aria-selected="${ui.sourceTab === value}">${icon(iconName)}${label}</button>`).join("")}
               </div>
             </div>
-            ${renderLocalSource(songs, ui.sourceTab === "folder" ? "folder" : "file")}
+            ${ui.sourceTab === "site" ? renderMusicSite() : renderLocalSource(songs, ui.sourceTab === "folder" ? "folder" : "file")}
             ${renderCurrentSource(songs, selectedSong)}
           </article>
 
@@ -2325,8 +2379,186 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
 
   function songSourceLabel(song) {
     if (["folder", "local-folder"].includes(song.source)) return "本地文件夹";
-    if (["site", "jbsou"].includes(song.source)) return "历史导入";
+    if (song.source === "opensubsonic") return "授权音乐库 · 已保存本机";
+    if (song.source === "jbsou") return "旧版网站原曲 · 已保存本机";
+    if (song.source === "site") return "历史导入";
     return "本地音频";
+  }
+
+  function renderMusicSite() {
+    const site = viewState.config.musicSite ?? {};
+    const saved = site.enabled === true;
+    const working = busy("music-site");
+    const clean = ui.musicDraft === null;
+    const unlocked = site.credentialReady === true;
+    const canSearch = saved && unlocked && clean && !working && !viewState.remote;
+    const autoLyrics = site.studioAutoLyrics === true && !viewState.remote;
+    const header = `<span class="station-mark">${icon("link")}</span><span class="station-head">
+      <b>${saved ? "音乐网站已保存" : "设置音乐网站"}</b>
+      <small>${!clean ? "设置已更改，保存后可搜索" : !saved ? "可选，留空时只使用本地曲库" : viewState.remote ? "网站设置由主机管理" : esc(new URL(site.url).hostname) + " · " + (!unlocked ? "请重新输入 API Key" : autoLyrics ? "随音频保存歌词" : "仅下载音频")}</small></span>`;
+    const option = (name, title, text, checked) => `<label class="station-choice">
+      <input name="${name}" type="checkbox" ${checked ? "checked" : ""} ${working ? "disabled" : ""}>
+      <span><b>${title}</b><small>${text}</small></span></label>`;
+    return `<div class="import-panel site-import-panel opt-in-music-site">
+      ${viewState.remote ? `<div class="station-summary">${header}</div>` : `
+      <details class="station-settings" ${(!saved || !unlocked || !clean || ui.musicEditing) ? "open" : ""}>
+        <summary class="station-summary" data-site-summary>${header}<span class="station-edit">网站设置 ${icon("chevron")}</span></summary>
+        <form class="station-form" data-music-config>
+          <label for="musicSiteUrl">音乐库地址（Navidrome / OpenSubsonic）</label>
+          <input id="musicSiteUrl" name="url" type="url" maxlength="240" autocomplete="off"
+            placeholder="输入你的音乐库 HTTPS 地址" value="${esc(ui.musicDraft ?? site.url ?? "")}" ${working ? "disabled" : ""}>
+          <small>仅连接有权访问的 OpenSubsonic 兼容音乐库；不抓取普通音乐网页。清除地址不删除已下载的原曲。</small>
+          <label for="musicSiteKey">音乐库 API Key</label>
+          <input id="musicSiteKey" name="apiKey" type="password" autocomplete="off" maxlength="160"
+            placeholder="${unlocked ? "留空则沿用当前会话的密钥" : "填写音乐库为你创建的 API Key"}" ${working ? "disabled" : ""}>
+          <small>密钥只保留在宿主内存，切换地址或重启要重新填写。不要填写音乐库账号密码。</small>
+          <div class="station-choices">
+            ${option("confirmed","确认使用权限","搜索词会发往我填的音乐库。我只下载和使用已获授权的音频与歌词。",ui.musicConfirmed)}
+            ${option("qqFallback","允许 QQ 点歌搜索网站","仅点名歌曲在本机找不到时搜索，随机点歌仍只用本地曲库。",ui.musicQQ ?? site.qqFallback)}
+            ${option("studioLyricsConsent","下载音频时一并保存歌词","仅保存音乐库里同一首原曲提供的授权同步歌词。取词失败不影响音频，QQ 点歌不自动取词。",ui.musicStudioLyrics ?? autoLyrics)}
+          </div>
+          <div class="station-actions"><button class="outline-aqua" type="submit" ${working ? "disabled" : ""}>保存网站</button>
+            ${saved || !clean ? `<button class="station-secondary" type="button" data-music-clear ${working ? "disabled" : ""}>清除地址</button>` : ""}</div>
+        </form>
+      </details>`}
+      ${saved ? `<form class="station-search" data-music-search>
+        <input id="musicSiteQuery" aria-label="歌曲名称" name="query" type="search" maxlength="120" required placeholder="输入歌名或歌手" value="${esc(ui.musicQuery)}" ${canSearch ? "" : "disabled"}>
+        <button class="outline-aqua" type="submit" ${canSearch ? "" : "disabled"}>${icon("search")} ${working ? "处理中" : "搜索"}</button>
+      </form>` : ""}
+      ${canSearch && ui.musicError ? `<div class="station-help" role="status"><b>${esc(ui.musicError)}</b>
+        <small>可直接选择本地音频和同名 LRC 一起导入。</small></div>` : ""}
+      ${saved ? `<div class="station-actions station-links" ${canSearch ? "" : "hidden"}>
+        <button type="button" class="station-secondary" data-pick-song>${icon("upload")}导入音频和歌词</button>
+        ${!viewState.remote && ui.musicResults.some(song=>!song.durationSec) ? `<button type="button" class="station-secondary" data-music-measure title="只查询已经选中的曲目资料，不下载音频">检测时长</button>` : ""}
+      </div>` : ""}
+      ${saved && clean && ui.musicResults.length ? `<ul class="opt-in-results">${ui.musicResults.map(song => `<li>
+        <span><strong>${esc(song.title)}</strong> ${esc(song.artist || "")}
+          <small>${song.durationSec ? esc(songDuration(song)) : song.measured ? "下载后检测" : "时长未知"} · ${song.mayHaveCompanion ? "音乐库支持同曲歌词" : "音乐库未声明同步歌词"}</small></span>
+        <div class="music-download-options"><button class="outline-aqua" type="button" data-music-download="${idAttr(song.id)}"${autoLyrics && song.mayHaveCompanion ? ' data-music-auto-lyrics' : ""}
+            ${working ? "disabled" : ""}>${autoLyrics && song.mayHaveCompanion ? "下载音频＋歌词" : "下载音频"}</button>${song.mayHaveCompanion && !viewState.remote && !autoLyrics
+            ? `<button class="outline-aqua" type="button" data-music-download="${idAttr(song.id)}" data-music-with-lyrics ${working ? "disabled" : ""}>下载音频＋歌词</button>` : ""}</div></li>`).join("")}</ul>` : ""}
+    </div>`;
+  }
+
+  function bindMusicSite() {
+    const config = app.querySelector("[data-music-config]");
+    const settings = config?.closest("details");
+    settings?.addEventListener("toggle", () => {
+      if (settings.isConnected) ui.musicEditing = settings.open;
+    });
+    config?.addEventListener("input", event => {
+      ui.musicConfirmed = config.elements.confirmed.checked;
+      ui.musicQQ = config.elements.qqFallback.checked;
+      ui.musicStudioLyrics = config.elements.studioLyricsConsent.checked;
+      if (event.target.name !== "confirmed") {
+        ui.musicDraft = config.elements.url.value;
+        ui.musicResults = [];
+        ui.musicError = "";
+        app.querySelectorAll(".station-links,.station-help,.opt-in-results").forEach(node => node.hidden = true);
+        const note = app.querySelector(".station-head small");
+        if (note) note.textContent = "设置已更改，保存后可搜索";
+        app.querySelectorAll("[data-music-search] :is(input,select,button),[data-music-download]").forEach(node => node.disabled = true);
+      }
+    });
+    config?.addEventListener("submit", event => {
+      event.preventDefault();
+      const url = config.elements.url.value.trim();
+      const confirmed = config.elements.confirmed.checked;
+      if (url && !confirmed) {
+        toast("请先勾选「确认使用权限」，再保存网站。", "error");
+        config.elements.confirmed.focus();
+        return;
+      }
+      const qqFallback = config.elements.qqFallback.checked;
+      const apiKey = config.elements.apiKey.value.trim();
+      config.elements.apiKey.value = "";
+      void saveMusicSite(url, confirmed, qqFallback, config.elements.studioLyricsConsent.checked, apiKey);
+    });
+    app.querySelector("[data-music-clear]")?.addEventListener("click", () => void saveMusicSite(null, false, false));
+    const search = app.querySelector("[data-music-search]");
+    search?.addEventListener("input", () => {
+      ui.musicQuery = search.elements.query.value;
+      ui.musicError = "";
+      ui.musicResults = [];
+      app.querySelectorAll(".station-help,.opt-in-results").forEach(node => node.hidden = true);
+    });
+    search?.addEventListener("submit", event => {
+      event.preventDefault();
+      if (!viewState.config.musicSite?.enabled || ui.musicDraft !== null) return;
+      const query = search.elements.query.value.trim();
+      if (!query) return;
+      ui.musicError = "";
+      ui.musicResults = [];
+      void withBusy("music-site", async () => {
+        ui.musicQuery = query; ui.musicResults = [];
+        try {
+          ui.musicResults = (await runAction("search-music-site", { query })).result.results;
+          if (!ui.musicResults.length) ui.musicError = "没有找到匹配的歌曲，可换个关键词。";
+        } catch (error) {
+          const message = String(error.message);
+          ui.musicError = /HTTP 403|网站拒绝/.test(message) ? "网站拒绝了插件的搜索请求（403）。"
+            : /HTTP 404/.test(message) ? "没有找到音乐库接口（404），请检查 OpenSubsonic 服务地址。"
+            : message;
+        }
+      });
+    });
+    app.querySelector("[data-music-measure]")?.addEventListener("click",async event=>{
+      const button=event.currentTarget;
+      const results=ui.musicResults;
+      const ids=results.filter(song=>!song.durationSec).map(song=>song.id);
+      button.disabled=true;
+      button.textContent="检测中…";
+      try {
+        const { measured }=(await runAction("measure-music-site",{ids,confirmed:true})).result;
+        if (ui.musicResults!==results) return;
+        for (const song of results) {
+          song.durationSec ??= measured[song.id];
+          song.measured=true;
+        }
+        if (button.isConnected) renderStage({restoreFocus:true});
+      } catch(error) { toast(error.message,"error"); }
+      finally { button.disabled=false; button.textContent="检测时长"; }
+    });
+    app.querySelectorAll("[data-music-download]").forEach(button => {
+      button.addEventListener("click", async () => {
+        const resultId = button.dataset.musicDownload;
+        if (!viewState.config.musicSite?.enabled || ui.musicDraft !== null) return;
+        const oneOffLyrics = button.hasAttribute("data-music-with-lyrics");
+        const withLyrics = oneOffLyrics || button.hasAttribute("data-music-auto-lyrics");
+        if (!await chooseConfirm(
+          withLyrics ? "下载音频＋歌词" : "确认下载",
+          withLyrics ? "只使用你有权下载和使用的音频及歌词。若音乐库为这个曲目提供同步歌词，会与原曲绑定并在成品播放；歌词不可取时仍保存音频。"
+            : "请确认你有权下载和使用这首歌曲。下载后会保存到本机原曲目录。",
+          "确认下载",
+        )) return;
+        await withBusy("music-site", async () => {
+          const selected = (await runAction("import-music-site", { resultId, confirmed: true, ...(oneOffLyrics ? {lyricsConfirmed:true} : {}) })).result;
+          ui.selectedSongId = selected.id;
+          ui.sourceTab = "file";
+          ui.musicResults = [];
+          await getState();
+          toast(selected.lyricStatus === "saved" ? "音频已保存，歌词已绑定到这首原曲。"
+            : selected.lyricStatus === "kept" ? "音频已保存，保留这首原曲已有的歌词。"
+            : (withLyrics || selected.lyricStatus === "unavailable") ? "音频已保存；未取得可用歌词，可在原曲旁导入 .lrc。"
+            : "歌曲已保存到本机并设为原曲。");
+        });
+      });
+    });
+  }
+
+  async function saveMusicSite(url, confirmed, qqFallback, studioLyricsConsent = false, apiKey = "") {
+    await withBusy("music-site", async () => {
+      await runAction("save-music-site", { url, confirmed, qqFallback, studioLyricsConsent, ...(apiKey ? { apiKey } : {}) });
+      ui.musicDraft = null;
+      ui.musicEditing = false;
+      ui.musicError = "";
+      ui.musicQQ = null;
+      ui.musicStudioLyrics = null;
+      ui.musicConfirmed = false;
+      ui.musicResults = [];
+      await getState();
+      toast(url ? "已保存音乐网站。" : "已清除网站地址，只使用本机曲库。");
+    });
   }
 
   function renderLocalSource(songs, mode = "file") {
@@ -2340,10 +2572,10 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         <h3>${fromFolder ? "从整个文件夹里寻找原始音频" : "把想唱的歌交给鲸鱼"}</h3>
         <p>${fromFolder
           ? `${mobile ? "手机浏览器不能可靠选择整个文件夹，因此使用多文件选择器。" : "只打开目录选择器，并只导入其中受支持的音频。"} 鲸鱼会筛出 MP3、WAV、FLAC、M4A、OGG 等文件。${processingCopy}`
-          : `选择一个常见音频文件，或继续使用下方已有原曲。${processingCopy}`}</p>
+          : `可在同一个文件选择窗口选中音频及同名 .lrc（最多 32 KiB），也可继续使用下方已有原曲。${processingCopy}`}</p>
         ${fromFolder
           ? `<button class="outline-aqua" type="button" data-pick-song-folder>${icon("folder")}${mobile ? "一次选择多个音频" : "选择原曲文件夹"}</button>`
-          : `<button class="outline-aqua" type="button" data-pick-song>${icon("upload")}选择本机音频</button>`}
+          : `<button class="outline-aqua" type="button" data-pick-song>${icon("upload")}选择音频／同名 LRC</button>`}
       </div>
       ${ui.songImporting ? `<div class="summary-note import-progress" data-song-import-progress><b>正在上传原曲 ${Math.round(ui.songImportProgress * 100)}%</b><progress class="progress-track" max="100" value="${clamp(ui.songImportProgress * 100, 0, 100)}" aria-label="原曲上传进度"></progress></div>` : ""}
       ${songs.length ? `<div class="site-results-head"><span>${songs.length} 首本地原曲</span><span>点击选用</span></div><div class="site-results local-songs">${songs.map((song) => `<button class="search-result site-result ${String(song.id) === String(ui.selectedSongId) ? "selected active" : ""}" type="button" data-select-song="${idAttr(song.id)}">
@@ -2355,11 +2587,15 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
   }
 
   function renderCurrentSource(songs, selected = songs.find((song) => String(song.id) === String(ui.selectedSongId)) ?? null) {
-    return selected ? `<div class="selected-track source-current">
+    return selected ? `<div class="source-current-wrap"><div class="selected-track source-current">
       <div class="cover-art art-${songCoverTone(selected, songs.indexOf(selected))}"><span class="art-word">SONG</span></div>
       <div class="selected-copy"><strong>${esc(selected.title ?? selected.name)}</strong><span>${esc(selected.artist || songSourceLabel(selected))} · ${songDuration(selected)} · 当前创作原曲</span></div>
       <span class="selected-source">${songSourceLabel(selected)}</span>
-    </div>` : `<div class="site-status"><strong>还没有选择原曲</strong>请选择有权使用的本地音频或文件夹。</div>`;
+    </div><div class="source-lyrics-actions">
+      <span>${selected.hasAttachedLyrics ? "已绑定原曲歌词 · 成品自动继承" : "有 .lrc 可以只绑定原曲一次，成品自动继承。"}</span>
+      <button class="outline-aqua" type="button" data-original-lrc="${idAttr(selected.id)}">${selected.hasAttachedLyrics ? "更换原曲歌词" : "绑定原曲歌词"}</button>
+      ${selected.hasAttachedLyrics ? `<button class="outline-aqua" type="button" data-remove-original-lrc="${idAttr(selected.id)}">解除绑定</button>` : ""}
+    </div></div>` : `<div class="site-status"><strong>还没有选择原曲</strong>请选择有权使用的本地音频或文件夹。</div>`;
   }
 
   function renderPlayer() {
@@ -2564,12 +2800,26 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
   }
 
   function renderPlayerCard(track, queueIndex = 0, queueLength = 1) {
+    const deliveries = deliveriesForTrack(track.id);
+    const sent = deliveries.file?.status === "sent";
+    const sending = busy("send-file") || ["pending", "submitting"].includes(deliveries.file?.status);
+    const uncertain = Object.values(deliveries).some(d => d?.status === "uncertain");
+    const issue = sent ? "这首歌的 MP3 已经发到 QQ" : sending ? "正在发送" :
+      uncertain ? "发送结果未知，请先在 QQ 核对" :
+      !viewState.qq.available || !viewState.qq.file ? "QQ 文件发送服务不可用" :
+      !track.fileEligible ? "没有符合发送条件的 MP3 文件" :
+      viewState.remote && !track.qqDeliveryAvailable ? "请在主机播放器确认收件人" : "";
     const tone = trackCoverTone(track, queueIndex);
     const voiceName = track.voiceName || track.artist || "鲸鱼歌声";
     return `<section class="player-panel now-playing" aria-label="当前成品播放器">
       <div class="now-head">
         <span class="eyebrow" title="${esc(queueLabel())}">${icon("audio-lines")} ${String(queueIndex + 1).padStart(2, "0")} / ${String(Math.max(1, queueLength)).padStart(2, "0")}</span>
-        <span class="now-source" id="nowSourceState">已暂停</span>
+        <div class="now-actions">
+          <span class="now-source" id="nowSourceState">已暂停</span>
+          <button class="player-qq" type="button" data-send-track="file" data-track-ref="${idAttr(track.id)}" title="${esc(issue || '发送当前成品的 MP3 文件')}" ${issue ? 'disabled' : ''}>
+            ${icon(sent ? "check" : "send")}${sent ? "QQ 已送达" : sending ? "发送中" : "发到 QQ"}
+          </button>
+        </div>
       </div>
       <div class="now-hero">
         <div class="album-stage" aria-hidden="true">
@@ -2582,6 +2832,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
           <div class="now-wave"><canvas id="spectrumCanvas" aria-label="${esc(track.title)} 的实时频谱"></canvas></div>
         </div>
       </div>
+      ${lyricsMarkup}
       <div class="transport">
         <div class="progress-row">
           <span class="time" id="elapsedTime">0:00</span>
@@ -2591,13 +2842,13 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         <div class="transport-main">
           <div class="volume-zone">${icon("volume")}<input id="volume" class="volume" type="range" min="0" max="1" step="0.01" value="${clamp(audio.volume, 0, 1)}" aria-label="音量"></div>
           <div class="control-cluster">
-            <button class="transport-button transport-btn ${ui.shuffle ? "active" : ""}" type="button" data-player-control="shuffle" aria-pressed="${ui.shuffle}" aria-label="随机播放">${icon("shuffle")}</button>
+            <button class="transport-button transport-btn ${ui.shuffle ? "active" : ""}" type="button" data-player-control="shuffle" aria-pressed="${ui.shuffle}" aria-label="随机播放" title="${ui.shuffle ? "关闭随机播放，切回顺序播放" : "开启随机播放"}">${icon("shuffle")}</button>
             <button class="transport-button transport-btn" type="button" data-player-control="prev" aria-label="上一首">${icon("prev")}</button>
             <button class="transport-button transport-btn play-main" type="button" data-player-control="play" aria-label="播放"><span id="playIcon">${icon("play")}</span></button>
             <button class="transport-button transport-btn" type="button" data-player-control="next" aria-label="下一首">${icon("next")}</button>
             <button class="transport-button transport-btn ${ui.repeatMode !== "off" ? "active" : ""}" type="button" data-player-control="repeat" aria-label="循环模式：${repeatLabel()}" title="${repeatLabel()}，点击切换">${icon(ui.repeatMode === "one" ? "repeat-one" : "repeat")}</button>
           </div>
-          <div class="mode-zone"><span class="mode-label" aria-live="polite">${repeatLabel()}</span></div>
+          <div class="mode-zone"><span class="mode-label" aria-live="polite"><span class="shuffle-label">随机 <b>${ui.shuffle ? "开" : "关"}</b></span> · ${repeatLabel()}</span></div>
         </div>
       </div>
     </section>`;
@@ -2633,30 +2884,30 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     const qq = viewState.qq;
     const trustedTarget = Boolean(track?.qqDeliveryAvailable);
     const voiceAvailable = qq.available && qq.voice && track?.voiceEligible && trustedTarget;
-    const fileAvailable = qq.available && qq.file && track?.fileEligible && trustedTarget;
+    const fileAvailable = qq.available && qq.file && track?.fileEligible && (trustedTarget || !viewState.remote);
     const anyDeliveryUncertain = [voiceDelivery, fileDelivery].some((delivery) => delivery?.status === "uncertain");
     const deliveryReady = (delivery) => !anyDeliveryUncertain && !["pending", "submitting", "sent", "uncertain"].includes(delivery?.status ?? "");
     const voiceReason = voiceAvailable
       ? "WAV 语音，大小不超过 25 MiB；成功后核对平台消息 ID。"
       : !trustedTarget
-        ? "该作品没有可信的 QQ 来源会话。请从 QQ 私聊里点歌，让系统把成品发回原私聊。"
+        ? "语音条仅支持自动回传的 QQ 点歌。其他作品可在主机播放器发送 MP3。"
         : !qq.available
           ? "官方 QQ 插件当前不可用。请先确认 WhaleLife 已启用官方 QQ 插件。"
           : !qq.voice
             ? "当前 QQ 插件缺少语音发送接口。"
             : "这首歌的 WAV 语音超出当前接口限制，或还在生成。";
     const fileReason = fileAvailable
-      ? "通过官方 QQ v0.32 文件接口发送 MP3 整首，大小不超过 20 MiB 安全上限。"
-      : !trustedTarget
-        ? "没有可信的 QQ 来源会话；请从 QQ 私聊发起。"
+      ? "将当前成品的 MP3 文件发到 QQ。"
+      : !trustedTarget && viewState.remote
+        ? "请在主机播放器确认收件人。"
         : qq.file
           ? "这首歌尚未生成可发送文件格式，或大小超出接口限制。"
           : "当前官方 QQ 插件没有公开音频文件接口；接口出现后会自动开放。";
     const exportPath = viewState.remote ? "主机私有路径已隐藏" : viewState.paths.exports || "主机默认目录";
     const voiceDisabled = !(track && voiceAvailable && deliveryReady(voiceDelivery));
-    const fileDisabled = !(track && fileAvailable && deliveryReady(fileDelivery));
+    const fileDisabled = busy("send-file") || !(track && fileAvailable && deliveryReady(fileDelivery));
     const voiceActionLabel = voiceDelivery?.status === "not_sent" ? "重新发送 QQ 语音条" : "发送 QQ 语音条";
-    const fileActionLabel = fileDelivery?.status === "not_sent" ? "重新发送音频文件" : "发送音频文件";
+    const fileActionLabel = fileDelivery?.status === "sent" ? "QQ 文件已送达" : fileDelivery?.status === "not_sent" ? "重新发送音频文件" : "发送音频文件";
     const capabilityVersion = qq.version ? `v${String(qq.version)}` : "当前版本";
     const interfaceCopy = !qq.available
       ? "官方 QQ 插件当前不可用；恢复后将按实际公开能力开放语音条或文件发送。"
@@ -2737,6 +2988,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
   }
 
   function deliveryLabel(delivery) {
+    if (delivery.status === "not_requested") return "未开启自动发送";
     if (delivery.confirmed || delivery.status === "sent" || delivery.status === "delivered") return "QQ 已确认送达";
     if (delivery.status === "uncertain") return "发送结果未知";
     if (delivery.status === "cancelled") return "发送已取消";
@@ -2947,9 +3199,10 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         job.delivery?.status,
         Object.entries(job.deliveries ?? {}).map(([format, delivery]) => [format, delivery?.status, delivery?.messageId, delivery?.error]),
       ]),
-      tracks: state.tracks.map((track) => [track.id, track.voiceEligible, track.fileEligible, Object.entries(track.deliveries ?? {}).map(([format, delivery]) => [format, delivery?.status, delivery?.messageId, delivery?.error])]),
+      tracks: state.tracks.map((track) => [track.id, track.hasEmbeddedLyrics, track.hasAttachedLyrics, track.onlineLyricsEligible, track.voiceEligible, track.fileEligible, Object.entries(track.deliveries ?? {}).map(([format, delivery]) => [format, delivery?.status, delivery?.messageId, delivery?.error])]),
       voices: state.voices.map((voice) => [voice.id, voice.name, voice.status, voice.origin, voice.kind, voice.externalMountId]),
-      songs: state.songs.map((song) => [song.id, song.title]),
+      songs: state.songs.map((song) => [song.id, song.title, song.hasAttachedLyrics]),
+      musicSite: state.config.musicSite,
       playlists: state.playlists,
       components: state.components.map((component) => [
         component.id,
@@ -3089,13 +3342,42 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     if (note) note.textContent = `正在上传样本 ${Math.round(ui.trainingUploadProgress * 100)}%`;
   }
 
+  async function readOriginalLrcFile(file) {
+    if (!file || !/\.lrc$/i.test(file.name) || file.size > 32*1024) throw Error("请选择不超过 32 KiB 的 .lrc 文件。");
+    try { return new TextDecoder("utf-8",{fatal:true}).decode(await file.arrayBuffer()); }
+    catch { throw Error("请把歌词保存为 UTF-8 编码后重新选择。"); }
+  }
+
+  async function saveOriginalLrc(songId, file) {
+    await withBusy("original-lyrics",async()=>{
+      const lyrics = file === null ? null : await readOriginalLrcFile(file);
+      await runAction("save-original-lyrics",{songId,lyrics});
+      await getState();
+      toast(file ? "已绑定到这首原曲；成品会自动读取。" : "已解除原曲歌词绑定，音频未改动。");
+    });
+  }
+
   async function importLocalSongFiles(fileList, fromFolder = false) {
-    const files = Array.from(fileList ?? []).filter(isAudioFile).slice(0, MAX_TRAINING_FILES);
+    const selectedFiles = Array.from(fileList ?? []);
+    const files = selectedFiles.filter(isAudioFile).slice(0, MAX_TRAINING_FILES);
+    const lyricFiles = selectedFiles.filter(file=>/\.lrc$/i.test(file.name));
+    const stem = (file) => ((fromFolder && file.webkitRelativePath) || file.name)
+      .replace(/\.[^.]+$/,"").normalize("NFC").toLowerCase();
+    const lyricPairs = [];
+    const lyricsByStem = new Map();
+    const audioCounts = new Map();
+    for (const file of lyricFiles) {
+      const key=stem(file);
+      lyricsByStem.set(key,lyricsByStem.has(key) ? null : file);
+    }
+    for (const file of files) audioCounts.set(stem(file),(audioCounts.get(stem(file))??0)+1);
+
     if (!files.length) {
       toast("请选择 MP3、WAV、FLAC、M4A、OGG、AAC 或 OPUS 音频。", "error");
       return;
     }
     if (ui.songImporting) return;
+    if (ui.sourceTab === "site") ui.sourceTab = "file";
     ui.songImporting = true;
     ui.songImportProgress = 0;
     renderStage({ restoreFocus: false });
@@ -3110,24 +3392,35 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
           ui.songImportProgress = totalBytes ? (completedBytes + file.size * fraction) / totalBytes : (index + fraction) / files.length;
           updateSongImportProgress();
         });
-        uploadIds.push(String(uploaded.uploadId ?? uploaded.id ?? ""));
+        const uploadId = String(uploaded.uploadId ?? uploaded.id ?? "");
+        uploadIds.push(uploadId);
+        const key = stem(file);
+        const companion = audioCounts.get(key)===1 ? lyricsByStem.get(key) : null;
+        if (companion && lyricPairs.length < 20) {
+          try { lyricPairs.push({uploadId,name:companion.name,lyrics:await readOriginalLrcFile(companion)}); }
+          catch { /* Preserve the audio even with a malformed, oversized or non-UTF-8 sidecar. */ }
+        }
         completedBytes += file.size;
         ui.songImportProgress = totalBytes ? completedBytes / totalBytes : (index + 1) / files.length;
         updateSongImportProgress();
       }
-      await runAction("import-local-song", {
+      const result = await runAction("import-local-song", {
         uploadIds,
+        ...(lyricPairs.length ? {lyricPairs} : {}),
         batch,
         collectionId: files.length > 1 ? batch : "",
         fileName: files.length === 1 ? files[0].name : `${files.length} 个本地音频`,
       });
       await getState();
-      const newest = viewState.songs[0];
+      const imported = result.result?.imported ?? [];
+      const newest = imported.at(-1) ?? viewState.songs[0];
       if (newest) ui.selectedSongId = String(newest.id);
       ui.draftDirty = false;
       ui.notice = "";
       ui.songImportProgress = 1;
-      toast(files.length === 1 ? "原曲已由主机校验并加入创作室。" : `已从文件夹导入 ${files.length} 首原曲。`);
+      const added = imported.filter(row=>row.lyricLinked).length;
+      toast(lyricFiles.length ? `音频已导入，绑定 ${added} 份同名歌词。${added < lyricFiles.length ? " 其余歌词未绑定，可为对应原曲手动选择。" : ""}`
+        : files.length === 1 ? "原曲已由主机校验并加入创作室。" : `已导入 ${files.length} 首原曲。`);
     } catch (error) {
       ui.notice = error.message;
       toast(error.message, "error");
@@ -3245,6 +3538,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     const wasCurrent = ui.currentTrackId === trackId;
     await withBusy(`track-delete:${trackId}`, async () => {
       await runAction("delete-track", { trackId });
+      lyricPlayer.forget(trackId);
       await getState();
       if (wasCurrent || !viewState.tracks.some((item) => item.id === ui.currentTrackId)) {
         audio.pause();
@@ -3627,10 +3921,45 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     });
   }
 
-  async function sendCurrentTrack(format) {
-    const track = viewState.tracks.find((item) => item.id === ui.currentTrackId);
+  async function confirmPlayerFile(track) {
+    const { result: choices } = await runAction("player-qq-targets", { trackId: track.id });
+    if (!choices?.length) throw new Error("请先在 QQ 私聊中点一次歌。");
+    if (new Set(choices.map(c => c.label)).size !== choices.length) {
+      throw new Error("有多位收件人尾号相同，无法安全区分。请从目标 QQ 私聊点歌。");
+    }
+    if (ui.currentTrackId !== track.id || confirmDialog.open) return;
+    const only = choices.length === 1 ? choices[0] : null;
+    const accepted = chooseConfirm("发到 QQ", `将《${track.title}》的 MP3 文件发送给${only ? only.label : "选中的点歌好友"}？`, "发送文件");
+    const accept = document.getElementById("confirmAccept");
+    const select = document.createElement("select");
+    accept.classList.add("qq-confirm");
+    if (!only) {
+      select.setAttribute("aria-label", "QQ 收件人");
+      select.add(new Option("请选择收件人", ""));
+      for (const c of choices) select.add(new Option(c.label, c.jobId));
+      accept.disabled = true;
+      select.addEventListener("change", () => { accept.disabled = !select.value; });
+      document.getElementById("confirmMessage").after(select);
+    }
+    try {
+      if (!await accepted) return;
+      if (ui.currentTrackId !== track.id) throw new Error("当前歌曲已切换，未发送。请重新选择。");
+      const recipientJobId = only?.jobId || select.value;
+      if (!recipientJobId) return;
+      return runAction("send-player-track", { trackId: track.id, recipientJobId, confirmed: true });
+    } finally {
+      accept.disabled = false;
+      accept.classList.remove("qq-confirm");
+      select.remove();
+    }
+  }
+
+  async function sendCurrentTrack(format, trackId = ui.currentTrackId) {
+    if (trackId !== ui.currentTrackId) return;
+    const track = viewState.tracks.find((item) => item.id === trackId);
     if (!track) return;
-    if (!track.qqDeliveryAvailable) {
+    const manualFile = format === "file" && !viewState.remote;
+    if (!track.qqDeliveryAvailable && !manualFile) {
       toast("该作品没有可信的 QQ 来源会话。请从 QQ 私聊里点歌发送。", "error");
       return;
     }
@@ -3653,10 +3982,14 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
       return;
     }
     await withBusy(`send-${format}`, async () => {
-      await runAction("send-track", { trackId: track.id, format });
+      const response = manualFile ? await confirmPlayerFile(track) : await runAction("send-track", { trackId: track.id, format });
+      if (!response) return;
       await getState();
       ui.notice = "";
-      toast("发送任务已提交；结果只以 QQ 官方插件回执为准。");
+      const receipt = deliveriesForTrack(track.id)[format];
+      if (receipt?.status === "sent") toast(`《${track.title}》已发到 QQ。`);
+      else if (receipt?.status === "uncertain") toast("发送结果未知，请先在 QQ 核对。", "error");
+      else toast(receipt?.error || "尚未确认送达，请检查 QQ 连接和回执。", "error");
     });
   }
 
@@ -4257,6 +4590,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     if (!track) return;
     const targetUrl = new URL(track.audioUrl || `${API}/audio?id=${encodeURIComponent(track.id)}`, location.href);
     if (audio.dataset.trackId !== track.id || new URL(audio.src || "about:blank", location.href).pathname !== targetUrl.pathname) {
+      pendingLyricSeek = null;
       audio.pause();
       audio.src = targetUrl.href;
       audio.dataset.trackId = track.id;
@@ -4290,7 +4624,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     const currentDuration = Number.isFinite(audio.duration) ? audio.duration : track?.durationSec ?? 0;
     if (elapsed) elapsed.textContent = formatTime(audio.currentTime);
     if (duration) duration.textContent = formatTime(currentDuration);
-    if (timeline && document.activeElement !== timeline) {
+    if (timeline && !timeline.matches(":active")) {
       timeline.max = String(Math.max(1, currentDuration || 1));
       timeline.value = String(clamp(audio.currentTime || 0, 0, Math.max(1, currentDuration || 1)));
     }
@@ -4302,6 +4636,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     const volume = document.getElementById("volume");
     if (volume && document.activeElement !== volume) volume.value = String(audio.volume);
     drawSpectrum();
+    lyricPlayer.sync();
   }
 
   function orderedQueue(queue) {
@@ -4403,7 +4738,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         return;
       }
       if (event.target === voiceImportDialog && ui.voiceImporting) event.preventDefault();
-    });
+    }, true); // Native dialog cancel events do not bubble.
     document.querySelectorAll("dialog").forEach((dialog) => {
       dialog.addEventListener("click", (event) => {
         if (event.target !== dialog || dialog === confirmDialog) return;
@@ -4421,7 +4756,16 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     audio.addEventListener("play", syncPlayerUi);
     audio.addEventListener("pause", syncPlayerUi);
     audio.addEventListener("timeupdate", syncPlayerUi);
-    audio.addEventListener("loadedmetadata", syncPlayerUi);
+    audio.addEventListener("seeking", syncPlayerUi);
+    audio.addEventListener("seeked", syncPlayerUi);
+    audio.addEventListener("loadedmetadata", () => {
+      const target = pendingLyricSeek;
+      pendingLyricSeek = null;
+      if (target && target.id === audio.dataset.trackId && target.id === ui.currentTrackId) {
+        audio.currentTime = clamp(target.seconds, 0, Number.isFinite(audio.duration) ? audio.duration : target.seconds);
+      }
+      syncPlayerUi();
+    });
     audio.addEventListener("durationchange", syncPlayerUi);
     audio.addEventListener("ended", onAudioEnded);
     audio.addEventListener("error", () => {
@@ -4432,6 +4776,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     window.addEventListener("resize", () => {
       configureTrainingInputs();
       drawSpectrum();
+      lyricPlayer.sync(true);
     });
     window.addEventListener("pagehide", () => {
       stopRuntimeClock();
@@ -4515,6 +4860,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
   }
 
   function bindStageEvents() {
+    bindMusicSite();
     app.querySelector("[data-open-voice-import]")?.addEventListener("click", openVoiceImport);
     app.querySelectorAll("[data-source-tab]").forEach((button) => {
       button.addEventListener("click", () => {
@@ -4622,6 +4968,14 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
       trainingFolderInput.click();
     });
     app.querySelector("[data-pick-song]")?.addEventListener("click", () => localSongInput.click());
+    app.querySelector("[data-original-lrc]")?.addEventListener("click",event=>{
+      originalLrcTarget=event.currentTarget.dataset.originalLrc;
+      originalLrcInput.click();
+    });
+    app.querySelector("[data-remove-original-lrc]")?.addEventListener("click",async event=>{
+      const id=event.currentTarget.dataset.removeOriginalLrc;
+      if (await chooseConfirm("解除原曲歌词绑定","这首原曲及相关成品将不再继承这份歌词；音频、自选和内嵌歌词不受影响。","解除绑定")) await saveOriginalLrc(id,null);
+    });
     app.querySelector("[data-pick-song-folder]")?.addEventListener("click", () => {
       configureTrainingInputs();
       localSongFolderInput.click();
@@ -4793,8 +5147,12 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
           ui.shuffle = !ui.shuffle;
           resetShuffleOrder();
           savePlaybackState();
-          renderStage({ restoreFocus: false });
-          syncPlayerUi();
+          button.classList.toggle("active", ui.shuffle);
+          button.setAttribute("aria-pressed", String(ui.shuffle));
+          button.title = ui.shuffle ? "关闭随机播放，切回顺序播放" : "开启随机播放";
+          app.querySelector(".shuffle-label b").textContent = ui.shuffle ? "开" : "关";
+          const mode = app.querySelector(".library-mode");
+          if (mode) mode.textContent = `${queueTracks().length} 首 · ${ui.shuffle ? "随机播放" : "顺序播放"}`;
         } else if (control === "repeat") {
           ui.repeatMode = ui.repeatMode === "list" ? "one" : ui.repeatMode === "one" ? "off" : "list";
           savePlaybackState();
@@ -4814,7 +5172,7 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     volume?.addEventListener("input", () => {
       audio.volume = clamp(asNumber(volume.value, 0.8), 0, 1);
     });
-    app.querySelectorAll("[data-send-track]").forEach((button) => button.addEventListener("click", () => void sendCurrentTrack(button.dataset.sendTrack)));
+    app.querySelectorAll("[data-send-track]").forEach((button) => button.addEventListener("click", () => void sendCurrentTrack(button.dataset.sendTrack, button.dataset.trackRef)));
     app.querySelectorAll("[data-action='refresh-state']").forEach((button) => {
       button.addEventListener("click", () => void withBusy("refresh", async () => {
         if (!(await refreshState())) return;
@@ -4925,9 +5283,15 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
       trainingFolderInput.value = "";
     });
     localSongInput.addEventListener("change", async () => {
-      const file = localSongInput.files?.[0];
-      if (file) await importLocalSongFiles([file], false);
+      const files = Array.from(localSongInput.files ?? []);
+      if (files.length) await importLocalSongFiles(files, false);
       localSongInput.value = "";
+    });
+    originalLrcInput.addEventListener("change",async()=>{
+      const file=originalLrcInput.files?.[0], id=originalLrcTarget;
+      originalLrcInput.value="";
+      originalLrcTarget=null;
+      if (file && id) await saveOriginalLrc(id,file);
     });
     localSongFolderInput.addEventListener("change", async () => {
       const files = localSongFolderInput.files;

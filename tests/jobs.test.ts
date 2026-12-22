@@ -1617,3 +1617,25 @@ test("a definitive remote failure clears recovery ownership and permits a new re
   );
   queue.stop();
 });
+
+test("manual QQ file recipient choices exclude indistinguishable masked identities", async () => {
+  const repo = new StateRepository(new MemoryConfigAccess());
+  const queue = new JobQueue({ repo, logger, lifetime: new AbortController().signal, worker: { async run() { throw Error("worker should not run"); } } });
+  const now = new Date().toISOString();
+  const full = fileTrack();
+  const task = (id: string, requested: CoverRequest, trackId?: string) => ({
+    id, createdAt: now, updatedAt: now, status: "ready" as const, progress: 100,
+    stage: {name: "ready", label: "ready", progress: 100}, voiceId: "source-passthrough",
+    cancelRequested: false, request: requested, ...(trackId ? {trackId} : {}),
+  });
+  await repo.update(state => {
+    state.tracks.push(full);
+    state.jobs.push(task("studio-original",request(false),full.id));
+    state.jobs.push(task("private-a",request()));
+    state.jobs.push(task("private-b",{...request(),qqTarget:{...target(),peer:"direct:777456",sender:"777456",sessionId:"another-private-qa"}}));
+    state.jobs.push(task("private-c",{...request(),qqTarget:{...target(),peer:"direct:555994",sender:"555994",sessionId:"distinct-private-qa"}}));
+  });
+  assert.deepEqual(await queue.playerRecipients(full.id),[{jobId:"private-c",label:"点歌好友 · QQ 尾号 994"}]);
+  await repo.update(state => { state.jobs[0].request.qqTarget=target(); });
+  assert.deepEqual(await queue.playerRecipients(full.id),[{jobId:"studio-original",label:"原点歌私聊 · QQ 尾号 456"}]);
+});

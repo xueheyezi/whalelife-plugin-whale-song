@@ -8,6 +8,7 @@ import { lstat, readFile, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 
+
 const PLUGIN_ID = "whale-song";
 const STABLE_VERSION = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 // Built-in voice weights are downloaded after an explicit user click and must not
@@ -71,6 +72,7 @@ const FORBIDDEN_FILE_NAMES = [
   /^(?:id_rsa|id_ecdsa|id_ed25519)$/i,
 ];
 const FORBIDDEN_FILE_EXTENSIONS = [
+  /\.(?:lrc|srt|vtt|wav|wave|mp2|mp3|mp4|flac|m4a|aac|ogg|opus|aiff?|alac|ape|amr|wma|webm|midi?)$/i,
   /\.(?:key|pem|pfx|p12|ppk|jks|kdbx|wlpkg\.gz)$/i,
   /\.(?:sqlite3?|db|log|map|tsbuildinfo|pyc|pyo)$/i,
   /\.(?:exe|dll|node|so(?:\.\d+)*|dylib|a|o|obj|lib|class|jar|wasm)$/i,

@@ -40,9 +40,9 @@ export const BUILTIN_DFY_METADATA = {
   epochCount: 300,
 };
 
-export type SourceSite = "jbsou";
+export type SourceSite = "jbsou" | "opensubsonic";
 export type SearchPlatform = "netease" | "qq" | "kugou" | "kuwo";
-export type SongImportSource = "upload" | "local-folder" | "jbsou";
+export type SongImportSource = "upload" | "local-folder" | SourceSite;
 export type VoiceKind = "source-passthrough" | "builtin-rvc" | "custom-rvc";
 export type VoiceOrigin = "source" | "builtin" | "trained" | "imported";
 export type VoiceStatus = "ready" | "missing" | "training" | "failed";
@@ -78,7 +78,16 @@ export interface RuntimeSettings {
   rvcIndexPath: string;
 }
 
+export interface MusicSiteSettings {
+  readonly schema: "authorized-opensubsonic-v1";
+  readonly url: string;
+  readonly qqFallback: boolean;
+  readonly studioAutoLyrics?: true;
+  readonly revision: string;
+}
+
 export interface PluginSettings {
+  musicSite?: MusicSiteSettings;
   directories: DirectoryConfig;
   runtime: RuntimeSettings;
   defaultVoiceId: string;
@@ -114,6 +123,7 @@ export interface SongRecord {
   createdAt: string;
   localPath: string;
   coverUrl?: string;
+  attachedLyrics?: import("../sources/embedded-lyrics.ts").EmbeddedLyrics;
   playlistHint?: string;
 }
 
@@ -173,6 +183,7 @@ export interface TrackRecord {
   mp3Path?: string;
   mp3SizeBytes?: number;
   mp3Sha256?: string;
+  embeddedLyrics?: import("../sources/embedded-lyrics.ts").EmbeddedLyrics;
   recipe: Record<string, unknown>;
   delivery: DeliveryState;
   /** Independent QQ delivery histories; `delivery` mirrors the latest update. */
@@ -248,6 +259,8 @@ export interface CoverExecution {
 
 export interface CoverRequest {
   songQuery?: string;
+  /** Only a newly opted-in named QQ request can use the current source. */
+  musicSiteRevision?: string;
   random?: boolean;
   songId?: string;
   uploadIds?: string[];
@@ -378,9 +391,12 @@ export interface RedactedState {
     required: boolean;
   }>;
   voices: Array<Omit<VoiceRecord, "storageRoot" | "modelPath" | "indexPath" | "previewPath" | "externalMountConfigId">>;
-  songs: Array<Omit<SongRecord, "localPath" | "sourceUrl">>;
+  songs: Array<Omit<SongRecord, "localPath" | "sourceUrl" | "attachedLyrics"> & { hasAttachedLyrics?: true }>;
   tracks: Array<
-    Omit<TrackRecord, "filePath" | "mp3Path" | "recipe" | "delivery" | "deliveries"> & {
+    Omit<TrackRecord, "filePath" | "mp3Path" | "recipe" | "embeddedLyrics" | "delivery" | "deliveries"> & {
+      hasEmbeddedLyrics?: true;
+      hasAttachedLyrics?: true;
+      onlineLyricsEligible?: true;
       audioUrl: string;
       deliverableVoice: boolean;
       voiceEligible: boolean;
@@ -414,6 +430,7 @@ export interface RedactedState {
     voiceClipSeconds: number;
     effects: SingingEffects;
     naturalEffects: SingingEffects;
+    musicSite: { url: string; enabled: boolean; qqFallback: boolean; credentialReady?: boolean; studioAutoLyrics?: true };
     instrumental: boolean;
     keepHarmony: boolean;
     eqAndDeartifact: boolean;

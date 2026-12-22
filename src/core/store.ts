@@ -2,8 +2,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
+import { validateEmbeddedLyrics } from "../sources/embedded-lyrics.ts";
 import { randomBytes } from "node:crypto";
 import { singingEffects } from "../audio/effects.ts";
+import { sanitiseSavedMusicSite } from "../sources/configured-site.ts";
 import { isAbsolute, join, resolve } from "node:path";
 import {
   BUILTIN_DFY_METADATA,
@@ -365,6 +367,9 @@ export function validateState(raw: unknown): StateRoot {
   // Discard retired remote lookup settings while preserving existing files and library identities.
   Reflect.deleteProperty(state.settings, "siteUrl");
   Reflect.deleteProperty(state.settings, "siteUrlConfigured");
+  const savedMusicSite = sanitiseSavedMusicSite(state.settings.musicSite);
+  if (savedMusicSite) state.settings.musicSite = savedMusicSite;
+  else delete state.settings.musicSite;
   Reflect.deleteProperty(state.settings, "randomSearchTerms");
   state.voices = validateAndMigrateVoices(state.voices, state.updatedAt);
   const configuredDefaultReady = state.voices.some(
@@ -385,6 +390,12 @@ export function validateState(raw: unknown): StateRoot {
           voice.id !== DEFAULT_VOICE_ID && voice.status === "ready",
       )?.id ??
       BUILTIN_DFY_VOICE_ID;
+  }
+  for (const song of state.songs) {
+    if (!isObject(song) || song.attachedLyrics === undefined) continue;
+    const lyrics = validateEmbeddedLyrics(song.attachedLyrics);
+    if (lyrics?.timed) song.attachedLyrics = lyrics;
+    else delete song.attachedLyrics;
   }
   state.tracks = state.tracks.map((candidate) => {
     if (!isObject(candidate) || typeof candidate.id !== "string") {
@@ -411,6 +422,9 @@ export function validateState(raw: unknown): StateRoot {
     ) {
       throw new StateFormatError("插件成品缺少 QQ 投递状态，已阻止覆盖。");
     }
+    const lyrics = validateEmbeddedLyrics(track.embeddedLyrics);
+    if (lyrics) track.embeddedLyrics = lyrics;
+    else delete track.embeddedLyrics;
     track.delivery = migrated.delivery;
     track.deliveries = migrated.deliveries;
     return track;
@@ -558,6 +572,7 @@ export class StateRepository {
       const rawVersion = rawRecord?.version;
       const migrateSettings = isObject(rawRecord?.settings) &&
         (rawRecord.settings.effects === undefined || rawRecord.settings.instrumental === undefined ||
+          (Object.hasOwn(rawRecord.settings, "musicSite") && !sanitiseSavedMusicSite(rawRecord.settings.musicSite)) ||
           ["siteUrl", "siteUrlConfigured", "randomSearchTerms"].some((key) => Object.hasOwn(rawRecord.settings as object, key)));
       const empty =
         !raw || (rawRecord !== undefined && Object.keys(rawRecord).length === 0);

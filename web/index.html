@@ -8,7 +8,7 @@
   <title>鲸鱼歌声</title>
   <link rel="icon" type="image/png" href="/plugins/whale-song/assets/dafeiyu-chibi-avatar.png">
   <link rel="stylesheet" href="/plugins/whale-song/styles.css">
-  <script src="/plugins/whale-song/app.js" defer></script>
+  <script type="module" src="/plugins/whale-song/app.js" defer></script>
 </head>
 <body data-stage="first">
   <a class="skip-link" href="#app">跳到主要内容</a>
@@ -282,7 +282,8 @@
     </div>
   </dialog>
 
-  <input id="localSongInput" type="file" class="visually-hidden" accept=".mp3,.wav,.flac,.m4a,.ogg,.aac,.opus">
+  <input id="localSongInput" type="file" multiple class="visually-hidden" accept=".mp3,.wav,.flac,.m4a,.ogg,.aac,.opus,.lrc">
+  <input id="originalLrcInput" type="file" class="visually-hidden" accept=".lrc">
   <input id="localSongFolderInput" type="file" class="visually-hidden" accept=".mp3,.wav,.flac,.m4a,.ogg,.aac,.opus" multiple>
   <input id="trainingAudioInput" type="file" class="visually-hidden">
   <input id="trainingFolderInput" type="file" class="visually-hidden" multiple>

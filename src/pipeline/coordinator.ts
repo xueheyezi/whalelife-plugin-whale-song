@@ -2,6 +2,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
+import { lyricsForOutput, readEmbeddedLyrics, type EmbeddedLyrics } from "../sources/embedded-lyrics.ts";
+import { OpenSubsonicClient } from "../sources/opensubsonic.ts";
+import { rankRemoteSongs } from "../sources/remote-media.ts";
+import type { MusicProvider, RemoteSong } from "../sources/types.ts";
 import { singingEffects } from "../audio/effects.ts";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
@@ -83,6 +87,8 @@ export type CoverCoordinatorOptions = {
   dataRoot: string;
   pipeline?: CoverPipeline;
   source?: SongSource;
+  musicSite?: Pick<OpenSubsonicClient, "search" | "download"> & Partial<Pick<OpenSubsonicClient,
+    "downloadIssuedLyrics" | "probeDuration" | "setCredential" | "clearCredential" | "canReuseCredential" | "reuseCredential" | "ready">>;
   runner?: ProcessRunner;
   random?: () => number;
   external?: ExternalCoverRunner;
@@ -117,6 +123,7 @@ export class CoverCoordinator implements CoverWorker {
   readonly #dataRoot: string;
   readonly #pipeline: CoverPipeline;
   readonly #source: SongSource;
+  readonly #musicSite: NonNullable<CoverCoordinatorOptions["musicSite"]>;
   readonly #runner: ProcessRunner;
   readonly #random: () => number;
   readonly #external: ExternalCoverRunner | undefined;
@@ -132,6 +139,7 @@ export class CoverCoordinator implements CoverWorker {
 
   constructor(options: CoverCoordinatorOptions) {
     this.#repo = options.repo;
+    this.#musicSite = options.musicSite ?? new OpenSubsonicClient();
     this.#dataRoot = resolve(options.dataRoot);
     this.#pipeline = options.pipeline ?? new CoverPipeline();
     this.#runner = options.runner ?? new ProcessRunner();
@@ -221,6 +229,7 @@ export class CoverCoordinator implements CoverWorker {
       ) {
         throw new JobError("source_changed", "导入后的原曲内容发生变化，已停止制作。");
       }
+      const sourceLyrics = await readEmbeddedLyrics(asset.hostPath);
 
       if (execution.backend === "external") {
         if (!execution.externalJobId) this.#checkFull(job.request, asset, asset.durationSec);
@@ -237,7 +246,7 @@ export class CoverCoordinator implements CoverWorker {
             }
           : await this.#voiceChoice(state, job, progress.signal, execution.configId);
         return await this.#runExternal(
-          job, progress, asset, sourceSha, voice, settings, exportsDir, workDir, execution,
+          job, progress, asset, sourceSha, voice, settings, exportsDir, workDir, execution, sourceLyrics,
         );
       }
 
@@ -384,12 +393,14 @@ export class CoverCoordinator implements CoverWorker {
 
       return {
         track: this.#trackFor({
+          sourceLyrics,
           job,
           asset,
           voice,
           rangeStartSec,
           rangeDurationSec,
           durationSec: output.durationSec ?? rangeDurationSec,
+          lyricPlannedSec: plannedDuration,
           wavPath: output.wavPath,
           mp3Path: output.mp3Path ?? undefined,
           mp3Bytes: output.mp3Bytes ?? undefined,
@@ -474,6 +485,7 @@ export class CoverCoordinator implements CoverWorker {
     exportsDir: string,
     workDir: string,
     execution: CoverExecution,
+    sourceLyrics?: EmbeddedLyrics,
   ): Promise<CoverWorkerResult> {
     const { configId, externalJobId } = execution;
     const sourceSongId = asset.id;
@@ -575,12 +587,14 @@ export class CoverCoordinator implements CoverWorker {
       plannedDuration ?? output.audio.durationSec;
     return {
       track: this.#trackFor({
+        sourceLyrics,
         job,
         asset,
         voice,
         rangeStartSec: selection.kind === "clip" ? selection.startSec : 0,
         rangeDurationSec: fallbackDuration,
         durationSec: output.audio.durationSec,
+        lyricPlannedSec: plannedDuration,
         wavPath: output.audio.wavPath,
         mp3Path: output.audio.mp3Path,
         mp3Bytes: output.audio.mp3Bytes,
@@ -597,12 +611,14 @@ export class CoverCoordinator implements CoverWorker {
   }
 
   #trackFor(options: {
+    sourceLyrics?: EmbeddedLyrics;
     job: Parameters<CoverWorker["run"]>[0];
     asset: SongAsset;
     voice: Pick<VoiceChoice, "id" | "name">;
     rangeStartSec: number | null;
     rangeDurationSec: number;
     durationSec: number;
+    lyricPlannedSec?: number;
     wavPath: string;
     mp3Path?: string;
     mp3Bytes?: number;
@@ -611,6 +627,12 @@ export class CoverCoordinator implements CoverWorker {
     wavSha256: string;
     recipe: Record<string, unknown>;
   }): TrackRecord {
+    const embeddedLyrics = lyricsForOutput(options.sourceLyrics, {
+      full: options.job.request.outputKind === "full",
+      startSec: options.rangeStartSec,
+      plannedSec: options.lyricPlannedSec,
+      actualSec: options.durationSec,
+    });
     const now = new Date().toISOString();
     const deliveryFormat = options.job.request.deliveryFormat ?? "voice";
     const mp3Ready =
@@ -645,6 +667,7 @@ export class CoverCoordinator implements CoverWorker {
         : options.mp3Path
           ? { mp3Path: options.mp3Path }
           : {}),
+      ...(embeddedLyrics ? { embeddedLyrics } : {}),
       recipe: options.recipe,
       delivery: {
         state: options.job.request.deliverToQQ ? "pending" : "not_requested",
@@ -706,6 +729,58 @@ export class CoverCoordinator implements CoverWorker {
       "upload",
     );
     return asset;
+  }
+
+  configuredMusicReady(revision: string): boolean { return this.#musicSite.ready?.(revision) ?? true; }
+  canReuseMusicCredential(revision: string, url: string): boolean {
+    return this.#musicSite.canReuseCredential?.(revision,url) ?? false;
+  }
+  setMusicCredential(revision: string, url: string, key: string) {
+    this.#musicSite.setCredential?.(revision,url,key);
+  }
+  reuseMusicCredential(previous: string, revision: string, url: string) {
+    this.#musicSite.reuseCredential?.(previous,revision,url);
+  }
+  clearMusicCredential() { this.#musicSite.clearCredential?.(); }
+
+  async downloadConfiguredCompanion(song: RemoteSong, revision: string, signal: AbortSignal): Promise<EmbeddedLyrics | undefined> {
+    await this.#configuredSite(revision);
+    const lyrics = await this.#musicSite.downloadIssuedLyrics?.(song,signal,revision);
+    await this.#configuredSite(revision);
+    return lyrics;
+  }
+
+  async searchConfiguredMusic(query: string, provider: MusicProvider, revision: string, signal: AbortSignal) {
+    await this.#configuredSite(revision);
+    const result = await this.#musicSite.search(query, { provider, signal, revision });
+    await this.#configuredSite(revision);
+    return result;
+  }
+
+  async measureConfiguredSong(song: RemoteSong, revision: string, signal: AbortSignal) {
+    await this.#configuredSite(revision);
+    return this.#musicSite.probeDuration?.(song,{signal,revision});
+  }
+
+  async importConfiguredMusic(song: RemoteSong, revision: string, signal: AbortSignal): Promise<SongAsset> {
+    const state = await this.#configuredSite(revision);
+    if (!state.settings.directories.songs) throw new JobError("directories", "请先选择原曲保存目录。");
+    const destination = (await ensureWritableDirectory(state.settings.directories.songs)).path;
+    const audio = await this.#musicSite.download(song, { signal, revision, maxBytes:state.settings.maxDownloadBytes });
+    await this.#configuredSite(revision);
+    const asset = await this.#source.importDownloadedAudio(song, audio, destination, {
+      signal, maxBytes: state.settings.maxDownloadBytes,
+    });
+    await this.#recordSong(asset, "opensubsonic");
+    return asset;
+  }
+
+  async #configuredSite(revision: string) {
+    const state = await this.#repo.read();
+    if (!revision || state.settings.musicSite?.revision !== revision) {
+      throw new SourceError("unsupported_site", "请先保存网站地址，或在更改地址后重新搜索。");
+    }
+    return state;
   }
 
   async acquireForAction(
@@ -788,12 +863,25 @@ export class CoverCoordinator implements CoverWorker {
           signal,
         });
       }
-      return await this.#source.findOrAcquire({
-        query: request.songQuery,
-        destinationDir: destination,
-        localDirectory: destination,
-        signal,
-      });
+      try {
+        return await this.#source.findOrAcquire({
+          query: request.songQuery, destinationDir: destination, localDirectory: destination, signal,
+        });
+      } catch (error) {
+        const site = settings.musicSite;
+        if (!(error instanceof SourceError && error.code === "not_found") || request.qqTarget?.channel !== "qq" ||
+            !site?.qqFallback || request.musicSiteRevision !== site.revision) throw error;
+        const hits = await this.searchConfiguredMusic(request.songQuery, "opensubsonic", site.revision, signal);
+        const normalise = (value: string) => value.normalize("NFKC").trim().toLocaleLowerCase();
+        const exactMatches = rankRemoteSongs(request.songQuery, hits).filter(song =>
+          [song.title, `${song.title} ${song.artist}`, `${song.title} - ${song.artist}`].some(
+            text => normalise(text) === normalise(request.songQuery!)) &&
+          (song.provider === "opensubsonic" || request.outputKind !== "full" || !previewWarning(song.durationSec)));
+        const exact = exactMatches.length===1 ? exactMatches[0] : undefined;
+        if (!exact) throw new SourceError("not_found", "音乐库未找到唯一可下载的同名原曲。请在创作室手动选择有权使用的歌曲。");
+        const asset = await this.importConfiguredMusic(exact, site.revision, signal);
+        return { asset, matched: "local", reused: false };
+      }
     } catch (error) {
       if (signal.aborted) throw new JobError("cancelled", "任务已取消。");
       throw error;
@@ -852,7 +940,7 @@ export class CoverCoordinator implements CoverWorker {
         id: asset.id,
         title: asset.title,
         artist: asset.artist,
-        source: sourceOverride ??
+        source: sourceOverride ?? (asset.downloadedFromSite ? "jbsou" : undefined) ??
           (asset.hostPath.startsWith(`${this.#uploadsRoot}${sep}`)
               ? "upload"
               : "local-folder"),

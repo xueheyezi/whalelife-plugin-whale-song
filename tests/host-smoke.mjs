@@ -205,6 +205,11 @@ export function apply(ctx) {
   return root;
 }
 
+const lyricTrackId = "dda01130-5d3b-42ff-aec1-5551b802fa52";
+const linkedSongId = "4cf5ada2-9f04-418f-8efa-3c761f40c112";
+const linkedTrackId = "f622ecf7-6371-41f5-8238-a513080d1b21";
+const lyricRows = [{ms:0,text:"宿主试验词"},{ms:500,text:"灯塔照水面"}];
+
 async function seedReadyQQVoice(root) {
   // The real host smoke must not depend on the 158.7 MiB optional voice
   // assets or on ModelScope availability. Seed one schema-valid managed voice
@@ -253,6 +258,18 @@ async function seedReadyQQVoice(root) {
     sampleRateHz: 40000,
   });
   state.settings.defaultVoiceId = voiceId;
+  state.tracks.push({
+    id: lyricTrackId, title: "港湾试验成品", artist: "", songId: null, voiceId, voiceName: "宿主烟测音色",
+    outputKind: "full", rangeStartSec: 0, rangeDurationSec: 1, durationSec: 1,
+    format: "wav", mimeType: "audio/wav", sizeBytes: wav.length, sha256: "c".repeat(64),
+    createdAt: state.updatedAt, filePath: join(songsRoot,"夜航.wav"), recipe: {},
+    embeddedLyrics: {timed:true,rows:lyricRows},
+    delivery: {state:"not_requested",actionId:"not-requested",format:"voice",fileSha256:"c".repeat(64),updatedAt:state.updatedAt},
+  });
+  state.songs.push({id:linkedSongId,title:"配对原曲测试",artist:"夹具",source:"upload",sha256:"c".repeat(64),
+    durationSec:1,sizeBytes:wav.length,createdAt:state.updatedAt,localPath:join(songsRoot,"夜航.wav")});
+  const linkedTrack = {...state.tracks[0],id:linkedTrackId,songId:linkedSongId,title:"验证原曲歌词",embeddedLyrics:undefined};
+  state.tracks.push(linkedTrack);
   const stateFile = join(root, "plugins", "whale-song", "data", "state.json");
   await mkdir(dirname(stateFile), { recursive: true });
   await writeFile(stateFile, JSON.stringify(state, null, 2));
@@ -285,12 +302,51 @@ async function runScenario(withQQ) {
     const script = await fetch(`${baseUrl}/plugins/whale-song/app.js`, { headers });
     assert.equal(script.status, 200);
     assert.match(await script.text(), /createMediaElementSource/);
+    const lyricsModule = await fetch(`${baseUrl}/plugins/whale-song/player-lyrics.js`, { headers });
+    assert.equal(lyricsModule.status, 200);
+    assert.match(lyricsModule.headers.get("content-type") || "", /javascript/);
+    assert.match(await lyricsModule.text(), /function createLyricsPlayer/);
     const stateResponse = await fetch(`${baseUrl}/plugins/whale-song/api/state`, {
       headers,
     });
     assert.equal(stateResponse.status, 200);
     const stateBody = await stateResponse.json();
     assert.equal(stateBody.ok, true);
+    const lyricRoute = `${baseUrl}/plugins/whale-song/api/lyrics?id=${lyricTrackId}`;
+    if (withQQ) {
+      const track = stateBody.state.tracks.find(item=>item.id===lyricTrackId);
+      assert.equal(track?.hasEmbeddedLyrics,true);
+      assert.equal(track.embeddedLyrics,undefined);
+      const response = await fetch(lyricRoute,{headers});
+      assert.equal(response.status,200);
+      assert.equal(response.headers.get("cache-control"),"no-store");
+      assert.deepEqual((await response.json()).lyrics,{timed:true,rows:lyricRows});
+    } else {
+      assert.equal((await fetch(lyricRoute,{headers})).status,404);
+    }
+    const linkedRoute = `${baseUrl}/plugins/whale-song/api/lyrics?id=${linkedTrackId}`;
+    if (withQQ) {
+      assert.equal((await (await fetch(linkedRoute,{headers})).json()).lyrics,null);
+      const attached = await fetch(`${baseUrl}/plugins/whale-song/api/action`,{
+        method:"POST",headers:{...headers,Origin:baseUrl,"Content-Type":"application/json","x-whale-song-csrf":stateBody.state.csrfToken},
+        body:JSON.stringify({action:"save-original-lyrics",songId:linkedSongId,lyrics:"[00:00.500]测试绑定"}),
+      });
+      assert.equal(attached.status,200);
+      assert.deepEqual((await (await fetch(linkedRoute,{headers})).json()).lyrics,{timed:true,rows:[{ms:500,text:"测试绑定"}]});
+      const linkedState=(await (await fetch(`${baseUrl}/plugins/whale-song/api/state`,{headers})).json()).state;
+      assert.equal(linkedState.songs.find(row=>row.id===linkedSongId).hasAttachedLyrics,true);
+      assert.equal(linkedState.songs.find(row=>row.id===linkedSongId).attachedLyrics,undefined);
+      assert.equal(linkedState.tracks.find(row=>row.id===linkedTrackId).hasAttachedLyrics,true);
+    }
+    const onlineRoute = `${baseUrl}/plugins/whale-song/api/online-lyrics`;
+    const lookup = (consent, extra = {}) => fetch(onlineRoute,{
+      method:"POST", headers:{...headers,Origin:baseUrl,"Content-Type":"application/json",
+        "x-whale-song-csrf":stateBody.state.csrfToken,...extra},
+      body:JSON.stringify({trackId:lyricTrackId,consent}),
+    });
+    assert.equal((await lookup(false)).status,403);
+    assert.equal((await lookup(true,{"x-whale-song-csrf":"missing-session-token"})).status,403);
+    assert.deepEqual((await (await lookup(true)).json()).result,{state:"not-eligible"});
     assert.equal(stateBody.state.qq.available, withQQ);
     assert.equal(stateBody.state.qq.voiceApi, withQQ);
     assert.equal(stateBody.state.qq.fileApi, false);
@@ -336,6 +392,22 @@ async function runScenario(withQQ) {
       assert.equal(configured.state.config.directories.tools.configured, true);
       assert.equal(configured.state.paths.tools, toolsDir);
 
+      assert.deepEqual(configured.state.config.musicSite, {url:"",enabled:false,qqFallback:false});
+      async function musicAction(action, fields = {}) {
+        return fetch(`${baseUrl}/plugins/whale-song/api/action`, {
+          method:"POST", headers:{...headers,"Content-Type":"application/json",Origin:baseUrl,"x-whale-song-csrf":csrfToken},
+          body:JSON.stringify({action,...fields}),
+        });
+      }
+      const beforeMusic = await musicAction("search-music-site",{query:"合成测试"});
+      assert.equal(beforeMusic.status,400);
+      assert.match((await beforeMusic.json()).error,/尚未启用/);
+      const savedMusic = await musicAction("save-music-site", {url:"https://library.example.net/",confirmed:true,qqFallback:false,apiKey:"fixture-only-key-0123456789",studioLyricsConsent:true});
+      assert.equal(savedMusic.status,200);
+      assert.equal((await (await fetch(`${baseUrl}/plugins/whale-song/api/state`,{headers})).json()).state.config.musicSite.studioAutoLyrics,true);
+      const clearedMusic = await musicAction("save-music-site", {url:null});
+      assert.equal(clearedMusic.status,200);
+      assert.deepEqual((await (await fetch(`${baseUrl}/plugins/whale-song/api/state`,{headers})).json()).state.config.musicSite,{url:"",enabled:false,qqFallback:false});
       const effectsSaved = await fetch(`${baseUrl}/plugins/whale-song/api/action`, {
         method: "POST", headers: { ...headers, "Content-Type": "application/json", Origin: baseUrl,
           "x-whale-song-csrf": csrfToken },
@@ -461,6 +533,10 @@ async function runScenario(withQQ) {
     assert.equal(app.runtime.records.get("whale-song")?.status, "active");
     const restarted = await fetch(`${baseUrl}/plugins/whale-song/settings`, { headers });
     assert.equal(restarted.status, 200);
+    if (withQQ) {
+      assert.deepEqual((await (await fetch(lyricRoute,{headers})).json()).lyrics.rows,lyricRows);
+      assert.deepEqual((await (await fetch(linkedRoute,{headers})).json()).lyrics.rows,[{ms:500,text:"测试绑定"}]);
+    }
   } finally {
     if (previousDataRoot === undefined) delete process.env.WHALE_SONG_DATA_DIR;
     else process.env.WHALE_SONG_DATA_DIR = previousDataRoot;

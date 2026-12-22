@@ -336,6 +336,30 @@ function executionOf(job: JobRecord): CoverExecution {
   return job.execution ?? job.request.execution ?? { backend: "local" };
 }
 
+// Only use destinations from authenticated QQ requests. A studio job has
+// no recipient of its own, so its user must explicitly choose a conversation.
+function playerRecipients(state: StateRoot, job: JobRecord) {
+  const seen = new Set<string>();
+  const choices: Array<{ jobId: string; label: string }> = [];
+  for (const source of job.request.qqTarget ? [job] : state.jobs) {
+    const target = source.request.qqTarget;
+    if (!target || target.channel !== "qq" || !target.account || !target.sessionId ||
+        !/^[1-9]\d{4,19}$/.test(target.sender) || target.peer !== `direct:${target.sender}`) continue;
+    const key = JSON.stringify([target.account, target.sender]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    choices.push({
+      jobId: source.id,
+      label: `${job.request.qqTarget ? "原点歌私聊" : "点歌好友"} · QQ 尾号 ${target.sender.slice(-3)}`,
+    });
+  }
+  // Conflicting masks give the owner no way to tell these chats apart; require a
+  // known original private request instead of offering indistinguishable choices.
+  const counts = new Map<string, number>();
+  for (const item of choices) counts.set(item.label, (counts.get(item.label) ?? 0) + 1);
+  return choices.filter(item => counts.get(item.label) === 1);
+}
+
 function requestKey(request: CoverRequest): string {
   const copy = structuredClone(request);
   delete copy.execution;
@@ -749,6 +773,27 @@ export class JobQueue {
     return queued;
   }
 
+  async keepInPlayer(jobId: string): Promise<JobRecord> {
+    // Publication sets trackId in this same serialized store. Never promise
+    // suppression once the delivery path can have observed the finished track.
+    const saved = await this.#repo.update((state) => {
+      const job = state.jobs.find((entry) => entry.id === jobId);
+      if (!job?.request.qqTarget) throw new JobError("not_found", "找不到这个点歌任务。");
+      if (job.cancelRequested || job.status === "cancelled" || job.status === "failed") {
+        throw new JobError("state", "任务已停止或失败，无法更改发送方式。");
+      }
+      if (!job.request.deliverToQQ) return structuredClone(job);
+      if (job.trackId || !["queued", "resolving", "running", "exporting"].includes(job.status)) {
+        throw new JobError("state", "歌曲已制作完成，无法再关闭本次自动发送或撤回已提交的消息。请查询点歌状态。");
+      }
+      job.request.deliverToQQ = false;
+      job.updatedAt = now();
+      return structuredClone(job);
+    });
+    this.#notify();
+    return saved;
+  }
+
   async cancel(jobId: string): Promise<JobRecord> {
     const job = await this.#repo.update((state) => {
       const target = state.jobs.find((entry) => entry.id === jobId);
@@ -851,9 +896,21 @@ export class JobQueue {
     return resumed;
   }
 
+  async playerRecipients(trackId: string) {
+    const state = await this.#repo.read();
+    const job = state.jobs.find(entry => entry.trackId === trackId);
+    if (!job || !state.tracks.some(track => track.id === trackId)) {
+      throw new JobError("not_found", "找不到这首歌的原始任务。");
+    }
+    const choices = playerRecipients(state, job);
+    if (!choices.length) throw new JobError("request", "请先在 QQ 私聊中点一次歌，建立可用的收件人。");
+    return choices;
+  }
+
   async retryDelivery(
     jobId: string,
     requestedFormat?: QQDeliveryFormat,
+    playerRecipientJobId?: string,
   ): Promise<JobRecord> {
     const snapshot = await this.#repo.read();
     const job = snapshot.jobs.find((entry) => entry.id === jobId);
@@ -864,7 +921,17 @@ export class JobQueue {
     if (!this.#publisher) {
       throw new JobError("qq_unavailable", "没有可用的官方 QQ 服务。");
     }
-    if (!job.request.deliverToQQ || !job.request.qqTarget) {
+    const manual = playerRecipientJobId !== undefined;
+    if (manual) {
+      if (requestedFormat !== "file" || !["ready","delivered"].includes(job.status) ||
+          !playerRecipients(snapshot, job).some(choice => choice.jobId === playerRecipientJobId)) {
+        throw new JobError("request", "收件人或成品状态已变化，请重新选择。");
+      }
+      // Use a transient copy. Never bind a local track to someone else's chat
+      // or turn automatic delivery back on for a player-only request.
+      const source = snapshot.jobs.find(entry => entry.id === playerRecipientJobId)!;
+      job.request.qqTarget = structuredClone(source.request.qqTarget);
+    } else if (!job.request.deliverToQQ || !job.request.qqTarget) {
       throw new JobError("request", "这个任务没有配置 QQ 投递。");
     }
     if (!job.trackId) throw new JobError("state", "成品尚未生成。");
@@ -884,10 +951,10 @@ export class JobQueue {
         job.delivery,
         deliveryFormatOfRequest(job.request),
       );
-    const existing = deliveries[format];
+    const existing = deliveries[format] ?? deliveriesOf(track)[format];
     if (
       existing &&
-      !["not_sent", "pending"].includes(existing.state)
+      !(manual ? ["not_sent", "not_requested"] : ["not_sent", "pending"]).includes(existing.state)
     ) {
       throw new JobError(
         existing.state === "sent" ? "delivery_sent" : "delivery_unknown",
@@ -904,15 +971,17 @@ export class JobQueue {
       );
       if (!verified.ok) throw new JobError("file", verified.error);
     }
+    if (this.#controllers.has(jobId)) throw new JobError("busy", "这个任务正在发送。");
     const controller = new AbortController();
     this.#controllers.set(jobId, { controller, userCancelled: false });
     try {
       return await this.#deliver(
         jobId,
         track,
-        undefined,
+        manual ? job : undefined,
         format,
         true,
+        playerRecipientJobId,
       );
     } finally {
       const current = this.#controllers.get(jobId);
@@ -1163,9 +1232,16 @@ export class JobQueue {
     await this.#repo.update((state) => {
       const job = state.jobs.find((entry) => entry.id === jobId);
       if (!job) throw new JobError("not_found", "任务在保存成品前消失。");
+      // The worker may have started before the user switched to player only.
+      const result = structuredClone(track);
+      if (!job.request.deliverToQQ && result.delivery.state === "pending") {
+        putDelivery(result, deliveryFormatOf(result.delivery), {
+          ...result.delivery, state: "not_requested", actionId: "not-requested", updatedAt: now(),
+        });
+      }
       const index = state.tracks.findIndex((entry) => entry.id === track.id);
-      if (index >= 0) state.tracks[index] = structuredClone(track);
-      else state.tracks.unshift(structuredClone(track));
+      if (index >= 0) state.tracks[index] = result;
+      else state.tracks.unshift(result);
       if (state.tracks.length > 1000) state.tracks.length = 1000;
       state.songs = state.songs.slice(0, 1000);
       const execution = executionOf(job);
@@ -1174,7 +1250,7 @@ export class JobQueue {
         setExecution(job, execution);
       }
       job.trackId = track.id;
-      job.status = track.delivery.state === "pending" ? "ready" : "ready";
+      job.status = "ready";
       job.progress = 100;
       job.stage = {
         name: "exported",
@@ -1262,6 +1338,7 @@ export class JobQueue {
     provided?: JobRecord,
     format: QQDeliveryFormat = "voice",
     retry = false,
+    playerRecipientJobId?: string,
   ): Promise<JobRecord> {
     if (!this.#publisher) {
       throw new JobError("qq_unavailable", "官方 QQ 投递服务不可用。");
@@ -1307,7 +1384,7 @@ export class JobQueue {
         ? previousAttempt + 1
         : previousAttempt;
     const base =
-      existing && existing.state !== "not_sent"
+      existing && existing.state !== "not_sent" && existing.state !== "not_requested"
         ? existing
         : existing
           ? { ...existing, actionId: actionId(jobId, format, attempt), format }
@@ -1341,6 +1418,18 @@ export class JobQueue {
     await this.#repo.update((state) => {
       const target = state.jobs.find((entry) => entry.id === jobId);
       if (!target) throw new JobError("not_found", "找不到待发送任务。");
+      if (playerRecipientJobId !== undefined) {
+        const saved = state.tracks.find(entry => entry.id === target.trackId);
+        if (!saved || saved.id !== track.id || !["ready","delivered"].includes(target.status) ||
+            !playerRecipients(state, target).some(choice => choice.jobId === playerRecipientJobId) ||
+            anyDeliveryUncertain(target) || anyDeliveryUncertain(saved) ||
+            [target, saved].some(owner => {
+              const current = deliveriesOf(owner)[format];
+              return current && !["not_requested", "not_sent"].includes(current.state);
+            })) throw new JobError("state", "成品状态已变化，请刷新后确认，未重复发送。");
+      } else if (!target.request.deliverToQQ) {
+        throw new JobError("request", "这首歌仅保存到播放器。");
+      }
       target.status = "delivering";
       putDelivery(target, format, delivery);
       target.stage = {
@@ -1416,6 +1505,7 @@ export class JobQueue {
     // notification starts. A slow or stuck sendText call cannot leave an
     // already-confirmed voice/file delivery in "submitting".
     this.#notify();
+    if (playerRecipientJobId !== undefined) return finalJob;
     let completedJob = finalJob;
     if (
       this.#publisher.notifyDelivery &&
@@ -1616,6 +1706,7 @@ export class JobQueue {
         return;
       }
       if (
+        final.request.deliverToQQ &&
         final.request.qqTarget &&
         this.#publisher?.notifyFailure &&
         finalCode !== "cancelled"
