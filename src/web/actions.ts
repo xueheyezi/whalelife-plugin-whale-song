@@ -6,8 +6,8 @@ import { randomUUID } from "node:crypto";
 import { readOriginalLrc, sameLrcName } from "../sources/attached-lyrics.ts";
 import type { EmbeddedLyrics } from "../sources/embedded-lyrics.ts";
 import { readMusicApiKey } from "../sources/opensubsonic.ts";
-import { explicitMusicSite } from "../sources/configured-site.ts";
-import type { MusicProvider, RemoteSong } from "../sources/types.ts";
+import { explicitMusicSite, musicSiteForRevision } from "../sources/configured-site.ts";
+import type { RemoteSong } from "../sources/types.ts";
 import { singingEffects } from "../audio/effects.ts";
 import {
   TRAINING_SELECTION_MAX,
@@ -26,6 +26,7 @@ import {
   removeStaleBuiltinMount,
   type CoverRequest,
   type OutputKind,
+  type MusicSiteSlot,
   type QQDeliveryFormat,
   type RedactedState,
   type StateRoot,
@@ -303,10 +304,13 @@ export class WhaleSongActions implements WebActions {
       },
       context,
     );
-    if (!context.remote && state.settings.musicSite) {
-      const web = state.settings.musicSite.schema==="public-website-v1";
-      rendered.config.musicSite.mode = web ? "website" : "library";
-      rendered.config.musicSite.credentialReady = web || (this.#coordinator.configuredMusicReady?.(state.settings.musicSite.revision) ?? false);
+    if (!context.remote) for (const slot of ["primary","backup"] as const) {
+      const field = slot === "primary" ? "musicSite" : "musicSiteBackup";
+      const site = state.settings[field];
+      if (!site) continue;
+      const web = site.schema === "manual-website-v1";
+      rendered.config[field].mode = web ? "website" : "library";
+      rendered.config[field].credentialReady = web || (this.#coordinator.configuredMusicReady?.(site.revision,slot) ?? false);
     }
     if (this.#training) {
       rendered.jobs = [...rendered.jobs, ...(await this.#training.listJobs())] as typeof rendered.jobs;
@@ -426,47 +430,68 @@ export class WhaleSongActions implements WebActions {
   async #saveMusicSite(payload: Record<string, unknown>, context: WebRequestContext) {
     if (context.remote) throw new HttpError(403, "请在 WhaleLife 主机页面管理音乐网站。");
     if (this.#musicBusy || this.#measuring) throw new HttpError(409,"请等待音乐库操作完成。");
+    const slot: MusicSiteSlot = payload.slot === undefined || payload.slot === "primary" ? "primary" :
+      payload.slot === "backup" ? "backup" : (()=>{throw new HttpError(400,"音乐来源槽位无效。");})();
+    const field = slot === "primary" ? "musicSite" : "musicSiteBackup";
+    const otherField = slot === "primary" ? "musicSiteBackup" : "musicSite";
     const clear = payload.url === null || (typeof payload.url === "string" && !payload.url.trim());
-    const previous=(await this.#repo.read()).settings.musicSite;
-    const setting = clear ? undefined : explicitMusicSite(payload.url,payload.confirmed,payload.qqFallback,payload.studioLyricsConsent,payload.mode);
-    const website = setting?.schema === "public-website-v1";
-    if(website && payload.apiKey) throw new Error("普通网站不接受密钥，请切换到音乐库模式。");
-    const rawKey=payload.apiKey;
-    const hasKey=setting && typeof rawKey==="string" && Boolean(rawKey.trim());
-    const apiKey=hasKey ? readMusicApiKey(rawKey) : undefined;
-    if (setting && !website && !apiKey && (!previous || !this.#coordinator.canReuseMusicCredential?.(previous.revision,setting.url))) {
-      throw new Error("请输入音乐库为鲸鱼歌声生成的 API Key；切换地址或宿主重启后必须重新输入。");
-    }
-    await this.#repo.update(state => {
-      if (setting) state.settings.musicSite = setting;
-      else delete state.settings.musicSite;
-    });
-    if (!setting || website) this.#coordinator.clearMusicCredential?.();
-    else if (apiKey) this.#coordinator.setMusicCredential?.(setting.revision,setting.url,apiKey);
-    else if (previous) this.#coordinator.reuseMusicCredential?.(previous.revision,setting.revision,setting.url);
-    this.#musicResults.clear();
-    return { enabled: Boolean(setting) };
+    this.#musicBusy = true;
+    try {
+      const settings=(await this.#repo.read()).settings;
+      const previous=settings[field];
+      const setting = clear ? undefined : explicitMusicSite(payload.url,payload.confirmed,payload.qqFallback,payload.studioLyricsConsent,payload.mode);
+      if (setting && slot === "backup" && !settings.musicSite) throw new Error("先保存主来源，再配置备选网址。");
+      if (setting && settings[otherField]?.url === setting.url) throw new Error("主来源与备选来源需使用不同的服务地址。");
+      const website = setting?.schema === "manual-website-v1";
+      if (website && payload.apiKey) throw new Error("普通网站不接受密钥，请切换到音乐库模式。");
+      const rawKey=payload.apiKey;
+      const hasKey=setting && typeof rawKey==="string" && Boolean(rawKey.trim());
+      const apiKey=hasKey ? readMusicApiKey(rawKey) : undefined;
+      if (setting && !website && !apiKey && (!previous || !this.#coordinator.canReuseMusicCredential?.(previous.revision,setting.url,slot))) {
+        throw new Error("请输入此音乐库单独生成的 API Key；切换地址或宿主重启后必须重新输入。");
+      }
+      await this.#repo.update(state => {
+        if (setting) state.settings[field] = setting;
+        else {
+          delete state.settings[field];
+          if (slot === "primary") delete state.settings.musicSiteBackup;
+        }
+      });
+      if (!setting || website) this.#coordinator.clearMusicCredential?.(slot);
+      else if (apiKey) this.#coordinator.setMusicCredential?.(setting.revision,setting.url,apiKey,slot);
+      else if (previous) this.#coordinator.reuseMusicCredential?.(previous.revision,setting.revision,setting.url,slot);
+      if (slot === "primary" && !setting) this.#coordinator.clearMusicCredential?.("backup");
+      this.#musicResults.clear();
+      return { enabled: Boolean(setting) };
+    } finally { this.#musicBusy = false; }
   }
 
   async #searchMusicSite(payload: Record<string, unknown>, context: WebRequestContext) {
     if (context.remote) throw new HttpError(403,"请在 WhaleLife 主机页面搜索授权音乐库。");
-    const site = (await this.#repo.read()).settings.musicSite;
-    if (!site) throw new Error("尚未启用网站搜索；请在主机页面手动填写并保存。");
+    const {musicSite:primary,musicSiteBackup:backup} = (await this.#repo.read()).settings;
+    if (!primary) throw new Error("尚未启用网站搜索；请在主机页面手动填写并保存。");
+    const selectBackup = payload.slot === "backup";
+    if (payload.slot !== undefined && !selectBackup && payload.slot !== "primary") throw new HttpError(400,"音乐来源槽位无效。");
+    if ((selectBackup && (primary.schema !== "manual-website-v1" || backup?.schema !== "authorized-opensubsonic-v1")) ||
+        (!selectBackup && primary.schema === "manual-website-v1")) {
+      throw new HttpError(400,"普通网站只支持打开原站并手动导入；可明确选择已授权的备选音乐库。");
+    }
     const query = typeof payload.query === "string" ? payload.query.trim() : "";
-    const provider: MusicProvider = site.schema==="public-website-v1" ? "website" : "opensubsonic";
-    if (!query || Array.from(query).length > 120) throw new Error("歌曲搜索参数无效。");
-    if (this.#musicBusy) throw new HttpError(409, "正在处理前一个网站请求。");
+    if (!query || Array.from(query).length > 120 || /[\x00-\x1f\x7f]/.test(query)) throw new Error("歌曲搜索参数无效。");
+    if (this.#musicBusy || this.#measuring) throw new HttpError(409, "正在处理前一个网站请求。");
     this.#musicBusy = true;
+    this.#musicResults.clear();
     try {
       const signal = AbortSignal.any([AbortSignal.timeout(50_000), ...(context.signal ? [context.signal] : [])]);
-      const songs = await this.#coordinator.searchConfiguredMusic(query, provider, site.revision, signal);
-      this.#musicResults.clear();
-      return { results: songs.slice(0, 30).map(song => {
+      const {songs,site,slot} = selectBackup && backup
+        ? {songs:await this.#coordinator.searchConfiguredMusic(query,"opensubsonic",backup.revision,signal),site:backup,slot:"backup" as const}
+        : await this.#coordinator.searchConfiguredMusicSources(query,primary.revision,signal);
+      const source = new URL(site.url);
+      return { sourceSlot:slot, results: songs.slice(0, 30).map(song => {
         const id = randomUUID();
         this.#musicResults.set(id, { revision: site.revision, expires: Date.now() + 5 * 60_000, song });
         return { id, title: song.title.slice(0, 160), artist: song.artist.slice(0, 100),
-          ...(provider==="website" && song.pageUrl && new URL(song.pageUrl).origin===new URL(site.url).origin
-              ? {pageUrl:song.pageUrl,manualFallback:new URL(site.url).hostname==="www.gequhai.com"} : {}),
+          sourceSlot:slot, sourceLabel:source.hostname, sourceMode:"library", autoLyrics:site.studioAutoLyrics === true,
           durationSec: song.durationSec, quality: song.quality, mayHaveCompanion: Boolean(song.mayHaveCompanion) };
       }) };
     } finally { this.#musicBusy = false; }
@@ -478,14 +503,14 @@ export class WhaleSongActions implements WebActions {
     const ids = [...new Set(array(payload.ids,"待检测歌曲",30).map(id=>identifier(id,"搜索结果")))];
     this.#measuring = true;
     try {
-      const revision = (await this.#repo.read()).settings.musicSite?.revision;
+      const settings = (await this.#repo.read()).settings;
       const signal = AbortSignal.any([AbortSignal.timeout(20_000), ...(context.signal ? [context.signal] : [])]);
       const measured: Record<string,number> = {};
       const worker = async () => {
         while (ids.length && !signal.aborted) {
           const id = ids.shift()!;
           const entry = this.#musicResults.get(id);
-          if (!entry || entry.revision !== revision || entry.expires <= Date.now()) continue;
+          if (!entry || !musicSiteForRevision(settings,entry.revision) || entry.expires <= Date.now()) continue;
           try {
             const seconds = entry.song.durationSec ?? await this.#coordinator.measureConfiguredSong(entry.song,entry.revision,signal);
             if (seconds) measured[id] = seconds;
@@ -501,21 +526,19 @@ export class WhaleSongActions implements WebActions {
     if (context.remote) throw new HttpError(403,"请在 WhaleLife 主机页面从授权音乐库导入。");
     const id = identifier(payload.resultId, "搜索结果");
     const entry = this.#musicResults.get(id);
-    const setting = (await this.#repo.read()).settings.musicSite;
-    const revision = setting?.revision;
-    if (payload.confirmed !== true || !entry || entry.revision !== revision || entry.expires <= Date.now()) {
+    const setting = musicSiteForRevision((await this.#repo.read()).settings,entry?.revision)?.site;
+    if (payload.interactive === true) throw new HttpError(400,"普通网站请在原站下载后手动导入。");
+    if (payload.confirmed !== true || !entry || setting?.schema !== "authorized-opensubsonic-v1" || entry.expires <= Date.now()) {
       throw new Error("请重新搜索，选择结果并确认你有权下载和使用。");
     }
-    if (this.#musicBusy) throw new HttpError(409, "正在处理前一个网站请求。");
+    if (this.#musicBusy || this.#measuring) throw new HttpError(409, "正在处理前一个网站请求。");
     this.#musicBusy = true;
+    // An approved result can start exactly one download path. A refusal cannot
+    // turn into a second automated request through another browser or source.
+    this.#musicResults.delete(id);
     try {
-      const interactive = payload.interactive === true && setting?.schema==="public-website-v1" &&
-        !!entry.song.pageUrl && new URL(setting.url).hostname==="www.gequhai.com";
-      const signal = AbortSignal.any([AbortSignal.timeout(interactive ? 180_000 : 90_000), ...(context.signal ? [context.signal] : [])]);
-      const song = await this.#coordinator.importConfiguredMusic(entry.song, entry.revision, signal,{
-        interactive, lyrics:setting?.studioAutoLyrics===true || payload.lyricsConfirmed===true,
-      });
-      this.#musicResults.delete(id); // The approved search result is single-use.
+      const signal = AbortSignal.any([AbortSignal.timeout(90_000), ...(context.signal ? [context.signal] : [])]);
+      const song = await this.#coordinator.importConfiguredMusic(entry.song, entry.revision, signal);
       let lyricStatus: "saved" | "unavailable" | "kept" | undefined;
       if (!context.remote && (setting?.studioAutoLyrics === true || payload.lyricsConfirmed === true)) {
         lyricStatus = "unavailable";
@@ -620,7 +643,7 @@ export class WhaleSongActions implements WebActions {
   async #storeOriginalLyrics(songId: string, lyrics: EmbeddedLyrics | undefined, replace: boolean, revision?: string) {
     return await this.#repo.update(state=>{
       const song = state.songs.find(row=>row.id===songId);
-      if (!song || (revision && revision !== state.settings.musicSite?.revision) ||
+      if (!song || (revision && !musicSiteForRevision(state.settings,revision)) ||
         (!replace && song.attachedLyrics)) return false;
       if (lyrics) song.attachedLyrics = lyrics;
       else delete song.attachedLyrics;

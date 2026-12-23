@@ -205,7 +205,10 @@ function buildRequest(
     ...(clipStartSec !== undefined ? { clipStartSec } : {}),
     voiceId: voice.id,
     voiceMode: "rvc",
-    ...(songQuery && !random && state.settings.musicSite?.qqFallback ? { musicSiteRevision: state.settings.musicSite.revision } : {}),
+    ...(songQuery && !random && state.settings.musicSite?.schema === "authorized-opensubsonic-v1" && state.settings.musicSite.qqFallback ? {
+      musicSiteRevision: state.settings.musicSite.revision,
+      ...(state.settings.musicSiteBackup?.schema === "authorized-opensubsonic-v1" && state.settings.musicSiteBackup.qqFallback ? {musicSiteBackupRevision:state.settings.musicSiteBackup.revision} : {}),
+    } : {}),
     keySemitones: key,
     effects: { ...state.settings.effects },
     instrumental: state.settings.instrumental,

@@ -3,7 +3,6 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import { attachedLyricsForTrack } from "../sources/attached-lyrics.ts";
-import { onlineLyricsSignature } from "../sources/online-lyrics.ts";
 import { NATURAL_EFFECTS } from "../audio/effects.ts";
 import { basename } from "node:path";
 import type {
@@ -233,8 +232,6 @@ export function redactedState(
         ...track,
         ...(embeddedLyrics ? { hasEmbeddedLyrics: true as const } : {}),
         ...(hasAttachedLyrics ? { hasAttachedLyrics: true as const } : {}),
-        ...(exposePaths && !hasAttachedLyrics && onlineLyricsSignature(storedTrack,sourceSong)
-          ? { onlineLyricsEligible: true as const } : {}),
         audioUrl: `/plugins/whale-song/api/audio?id=${encodeURIComponent(track.id)}`,
         deliverableVoice: voiceEligible,
         voiceEligible,
@@ -310,6 +307,9 @@ export function redactedState(
       musicSite: { url: exposePaths ? state.settings.musicSite?.url ?? "" : "",
         enabled: exposePaths && Boolean(state.settings.musicSite), qqFallback: exposePaths && Boolean(state.settings.musicSite?.qqFallback),
         ...(exposePaths && state.settings.musicSite?.studioAutoLyrics ? {studioAutoLyrics:true as const} : {}) },
+      musicSiteBackup: { url: exposePaths ? state.settings.musicSiteBackup?.url ?? "" : "",
+        enabled: exposePaths && Boolean(state.settings.musicSiteBackup), qqFallback: exposePaths && Boolean(state.settings.musicSiteBackup?.qqFallback),
+        ...(exposePaths && state.settings.musicSiteBackup?.studioAutoLyrics ? {studioAutoLyrics:true as const} : {}) },
       instrumental: state.settings.instrumental,
       keepHarmony: state.settings.keepHarmony,
       eqAndDeartifact: state.settings.eqAndDeartifact,

@@ -53,6 +53,7 @@ export type SourceErrorCode =
   | "unsupported_site"
   | "unsafe_url"
   | "network"
+  | "search_unavailable"
   | "not_found"
   | "file_type"
   | "file_size"

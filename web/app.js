@@ -101,21 +101,6 @@ import { createLyricsPlayer, lyricsMarkup } from "./player-lyrics.js";
       if (!response.ok) throw Error("内嵌歌词暂不可读取。");
       return (await response.json()).lyrics;
     },
-    canUseOnline: () => !viewState?.remote && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname),
-    async loadOnlineLyrics(trackId, signal) {
-      const response = await fetch(`${BASE}/api/online-lyrics`, {
-        method: "POST", cache: "no-store", signal,
-        headers: {"Content-Type":"application/json","x-whale-song-csrf":csrfToken},
-        body: JSON.stringify({trackId,consent:true}),
-      });
-      if (!response.ok) throw Error("联网歌词暂不可读取。");
-      return (await response.json()).result;
-    },
-    confirmOnline: () => chooseConfirm(
-      "开启联网歌词 · 仅本机浏览器",
-      "仅对缺少本地歌词的网站来源成品，向 LRCLIB 发送歌名和歌手；可能进入服务方的热门搜索或推荐。原曲时长只在本机比对，不上传音频、账号、本地曲库或文件路径。只在你有权使用这些歌词时开启。歌词不保存、分享或导出，可随时关闭。",
-      "同意并开启",
-    ),
     confirmRemove: (hasEmbedded, attached) => chooseConfirm(
       hasEmbedded ? (attached ? "恢复原曲歌词" : "恢复内嵌歌词") : "移除本地歌词",
       "只移除此浏览器中这首成品的自选歌词，不会删除音频或原歌词文件。",
@@ -151,6 +136,13 @@ import { createLyricsPlayer, lyricsMarkup } from "./player-lyrics.js";
   const ui = {
     sourceTab: "file",
     musicDraft: null,
+    musicBackupDraft: null,
+    musicBackupMode: null,
+    musicBackupEditing: false,
+    musicBackupConfirm: false,
+    musicBackupQQ: null,
+    musicBackupLyrics: null,
+    musicActiveSlot: "",
     musicMode: null,
     musicEditing: false,
     musicError: "",
@@ -2394,68 +2386,117 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     return "本地音频";
   }
 
+  function musicManualUrl(site) {
+    if (!site?.enabled || site.mode !== "website") return "";
+    try {
+      const url = new URL(site.url);
+      if (url.protocol === "https:" && !url.username && !url.password && !url.hash) return url.href;
+    } catch {}
+    return "";
+  }
+
+  function renderMusicBackup(saved, working) {
+    const site = viewState.config.musicSiteBackup ?? {};
+    const mode = ui.musicBackupMode ?? site.mode ?? "website";
+    const web = mode === "website";
+    const disabled = working || !saved ? "disabled" : "";
+    const option = (name,title,note,on) => '<label class="station-choice"><input type="checkbox" name="'+name+'" '+(on?"checked":"")+' '+disabled+'><span><b>'+title+'</b><small>'+note+'</small></span></label>';
+    return '<details class="station-settings station-backup" '+(ui.musicBackupEditing?"open":"")+'>' +
+      '<summary class="station-summary"><span class="station-mark">'+icon("link")+'</span><span class="station-head"><b>备选网址（选填）</b><small>'+
+      (!saved ? "先保存主来源；备选网址默认留空" : site.enabled ? esc(new URL(site.url).hostname)+(site.mode==="website"?" · 手动打开原站":site.credentialReady?" · 已启用":" · 请重新输入备选 API Key") : "未启用 · 主来源优先")+
+      '</small></span><span class="station-edit">设置 '+icon("chevron")+'</span></summary>' +
+      '<form class="station-form" data-music-backup-config><small>两处授权音乐库：优先主库，确认无结果或有限临时故障才尝试备选。普通网站只可手动打开，不会自动换站、搜索或下载。</small>' +
+      '<div class="music-mode" role="group" aria-label="备选音乐来源">'+
+      '<button type="button" data-backup-mode="website" aria-pressed="'+web+'" '+disabled+'>普通网站 · 手动</button>'+
+      '<button type="button" data-backup-mode="library" aria-pressed="'+!web+'" '+disabled+'>音乐库 · API Key</button></div>'+
+      '<label for="musicSiteBackupUrl">'+(web?"备选网站地址":"备选音乐库 HTTPS 地址")+'</label>'+
+      '<input id="musicSiteBackupUrl" name="url" type="'+(web?"text":"url")+'" inputmode="url" spellcheck="false" maxlength="240" autocomplete="off" placeholder="留空则不启用" value="'+esc(ui.musicBackupDraft ?? site.url ?? "")+'" '+disabled+'>'+
+      (web?"":'<label for="musicSiteBackupKey">备选音乐库 API Key</label><input id="musicSiteBackupKey" name="apiKey" type="password" maxlength="160" autocomplete="off" placeholder="'+(site.credentialReady&&site.mode==="library"?"留空可沿用当前备选密钥":"填写此音乐库单独生成的密钥")+'" '+disabled+'><small>备选密钥不与主来源共享，只在本次宿主会话使用。</small>')+
+      '<div class="station-choices">'+option("confirmed","单独确认备选站点使用权限",web?"只手动打开有权使用的网站；自行下载后导入音频和同名歌词。":"达到切换条件或手动选择授权备选音乐库时才发送搜索词。只下载有权使用的音频和歌词。",ui.musicBackupConfirm)+
+      (web?"":option("qqFallback","允许 QQ 点歌使用备选","主音乐库也开启 QQ 点歌时才生效，仍要求唯一精确匹配。",ui.musicBackupQQ ?? site.qqFallback)+
+      option("studioLyricsConsent","备选下载时一并保存歌词","仅限备选音乐库声明支持的同曲歌词。",ui.musicBackupLyrics ?? site.studioAutoLyrics))+'</div>'+
+      '<div class="station-actions"><button class="outline-aqua" type="submit" '+disabled+'>保存备选网址</button>'+
+      (site.enabled?'<button class="station-secondary" type="button" data-music-backup-clear '+disabled+'>清除备选</button>':'')+'</div></form></details>';
+  }
+
   function renderMusicSite() {
     const site = viewState.config.musicSite ?? {};
     const saved = site.enabled === true;
     const mode = ui.musicMode ?? site.mode ?? (saved ? "library" : "website");
     const web = mode === "website";
     const working = busy("music-site");
-    const clean = ui.musicDraft === null;
+    const clean = ui.musicDraft === null && ui.musicBackupDraft === null;
+    const backup = viewState.config.musicSiteBackup ?? {};
+    const manual = site.mode === "website";
     const unlocked = site.credentialReady === true;
-    const canSearch = saved && unlocked && clean && !working && !viewState.remote;
+    const backupSearch = saved && manual && backup.enabled === true && backup.mode === "library";
+    const canSearch = saved && clean && !working && !viewState.remote &&
+      (manual ? backupSearch && backup.credentialReady === true : site.mode === "library" && unlocked);
+    const mainHref = !viewState.remote && clean && !working ? musicManualUrl(site) : "";
+    const backupHref = !viewState.remote && clean && !working && saved ? musicManualUrl(backup) : "";
     const autoLyrics = site.studioAutoLyrics === true && !viewState.remote;
     const header = `<span class="station-mark">${icon("link")}</span><span class="station-head">
       <b>${saved ? "音乐网站已保存" : "设置音乐网站"}</b>
-      <small>${!clean ? "设置已更改，保存后可搜索" : !saved ? "可选，留空时只使用本地曲库" : viewState.remote ? "网站设置由主机管理" : esc(new URL(site.url).hostname) + " · " + (!unlocked ? "请重新输入 API Key" : autoLyrics ? "随音频保存歌词" : "仅下载音频")}</small></span>`;
+      <small>${!clean ? "设置已更改，保存后可搜索" : !saved ? "可选，留空时只使用本地曲库" : viewState.remote ? "网站设置由主机管理" : esc(new URL(site.url).hostname) + " · " + (manual ? "手动打开原站" : !unlocked ? "请重新输入 API Key" : autoLyrics ? "随音频保存歌词" : "仅下载音频")}</small></span>`;
     const option = (name, title, text, checked) => `<label class="station-choice">
       <input name="${name}" type="checkbox" ${checked ? "checked" : ""} ${working ? "disabled" : ""}>
       <span><b>${title}</b><small>${text}</small></span></label>`;
     return `<div class="import-panel site-import-panel opt-in-music-site">
       ${viewState.remote ? `<div class="station-summary">${header}</div>` : `
-      <details class="station-settings" ${(!saved || !unlocked || !clean || ui.musicEditing) ? "open" : ""}>
+      <details class="station-settings" ${(!saved || (!manual && !unlocked) || !clean || ui.musicEditing) ? "open" : ""}>
         <summary class="station-summary" data-site-summary>${header}<span class="station-edit">网站设置 ${icon("chevron")}</span></summary>
         <form class="station-form" data-music-config>
           <div class="music-mode" role="group" aria-label="音乐来源">
-            <button type="button" data-music-mode="website" aria-pressed="${web}" ${working ? "disabled" : ""}>普通网站</button>
+            <button type="button" data-music-mode="website" aria-pressed="${web}" ${working ? "disabled" : ""}>普通网站 · 手动</button>
             <button type="button" data-music-mode="library" aria-pressed="${!web}" ${working ? "disabled" : ""}>音乐库 · API Key</button>
           </div>
           <label for="musicSiteUrl">${web ? "搜歌网站地址" : "音乐库地址（Navidrome / OpenSubsonic）"}</label>
           <input id="musicSiteUrl" name="url" type="${web ? "text" : "url"}" inputmode="url" spellcheck="false" maxlength="240" autocomplete="off"
             placeholder="${web ? "输入网站域名或 HTTPS 首页地址" : "输入你的音乐库 HTTPS 地址"}" value="${esc(ui.musicDraft ?? site.url ?? "")}" ${working ? "disabled" : ""}>
-          ${web ? `<small>本机试用 · 无需密钥。支持部分公开搜索框和同站音频链接。部分网站需在原站确认下载。</small>` : `
+          ${web ? `<small>仅保存网址。点击打开原站，使用日常浏览器自行搜索和下载，再导入音频与同名 LRC。插件不访问这些网站，不改变浏览器网络设置。</small>` : `
           <label for="musicSiteKey">音乐库 API Key</label>
           <input id="musicSiteKey" name="apiKey" type="password" autocomplete="off" maxlength="160"
             placeholder="${unlocked && site.mode==="library" ? "留空则沿用当前会话的密钥" : "填写音乐库为你创建的 API Key"}" ${working ? "disabled" : ""}>
           <small>密钥只保留在宿主内存，切换地址或重启要重新填写。不要填写音乐库账号密码。</small>`}
           <div class="station-choices">
-            ${option("confirmed","确认使用权限","搜索词会发送到所填站点。我只下载和使用已获授权的音频与歌词。",ui.musicConfirmed)}
-            ${option("qqFallback","允许 QQ 点歌搜索网站","仅在本机找不到点名歌曲时搜索。需要网页确认的歌曲请在创作室下载。",ui.musicQQ ?? site.qqFallback)}
-            ${option("studioLyricsConsent","下载音频时一并保存歌词","仅尝试获取同一首歌的授权同步歌词。缺词不影响音频，QQ 点歌不自动取词。",ui.musicStudioLyrics ?? autoLyrics)}
+            ${option("confirmed","确认使用权限",web ? "我只手动下载和使用已获授权的音频及歌词。" : "搜索词会发送到所填音乐库。我只下载和使用已获授权的音频与歌词。",ui.musicConfirmed)}
+            ${web ? "" : option("qqFallback","允许 QQ 点歌搜索音乐库","仅在本机找不到点名歌曲时搜索授权音乐库。",ui.musicQQ ?? site.qqFallback) +
+            option("studioLyricsConsent","下载音频时一并保存歌词","仅尝试获取同一首歌的授权同步歌词。缺词不影响音频，QQ 点歌不自动取词。",ui.musicStudioLyrics ?? autoLyrics)}
           </div>
           <div class="station-actions"><button class="outline-aqua" type="submit" ${working ? "disabled" : ""}>保存网站</button>
             ${saved || !clean ? `<button class="station-secondary" type="button" data-music-clear ${working ? "disabled" : ""}>清除地址</button>` : ""}</div>
         </form>
-      </details>`}
-      ${saved ? `<form class="station-search" data-music-search>
+      </details>${renderMusicBackup(saved,working)}`}
+      ${mainHref || backupHref ? `<div class="station-actions station-links manual-site-links">
+        ${mainHref ? `<a class="station-secondary" data-music-open-primary href="${esc(mainHref)}" target="_blank" rel="noopener noreferrer">${icon("link")}打开主原站</a>` : ""}
+        ${backupHref ? `<a class="station-secondary" data-music-open-backup href="${esc(backupHref)}" target="_blank" rel="noopener noreferrer">${icon("link")}打开备选原站</a>` : ""}
+        <small>在原站自行搜索并下载有权使用的音频和歌词，插件不会自动访问或换站。</small>
+      </div>` : ""}
+      ${saved && (site.mode === "library" || backupSearch) && !viewState.remote ? `<form class="station-search" data-music-search ${backupSearch ? 'data-search-slot="backup"' : ""}>
         <input id="musicSiteQuery" aria-label="歌曲名称" name="query" type="search" maxlength="120" required placeholder="输入歌名或歌手" value="${esc(ui.musicQuery)}" ${canSearch ? "" : "disabled"}>
-        <button class="outline-aqua" type="submit" ${canSearch ? "" : "disabled"}>${icon("search")} ${working ? "处理中" : "搜索"}</button>
+        <button class="outline-aqua" type="submit" ${canSearch ? "" : "disabled"}>${icon("search")} ${working ? "处理中" : backupSearch ? "搜授权备选音乐库" : "搜索授权音乐库"}</button>
       </form>` : ""}
-      ${canSearch && ui.musicError ? `<div class="station-help" role="status"><b>${esc(ui.musicError)}</b>
-        <small>可选择本地音频和同名 LRC 一起导入。</small>
-        ${web ? `<a target="_blank" rel="noopener noreferrer" href="${esc(site.url)}">打开原站</a>` : ""}</div>` : ""}
-      ${saved ? `<div class="station-actions station-links" ${canSearch ? "" : "hidden"}>
+      ${ui.musicError ? `<div class="station-help" role="status"><b>${esc(ui.musicError)}</b>
+        <small>可选择本地音频和同名 LRC 一起导入。</small></div>` : ""}
+      ${saved || viewState.remote ? `<div class="station-actions station-links" ${working ? "hidden" : ""}>
         <button type="button" class="station-secondary" data-pick-song>${icon("upload")}导入音频和歌词</button>
         ${!viewState.remote && ui.musicResults.some(song=>!song.durationSec) ? `<button type="button" class="station-secondary" data-music-measure title="只查询已经选中的曲目资料，不下载音频">检测时长</button>` : ""}
       </div>` : ""}
-      ${saved && clean && ui.musicResults.length ? `<ul class="opt-in-results">${ui.musicResults.map(song => `<li>
-        <span><strong>${esc(song.title)}</strong> ${esc(song.artist || "")}
-          <small>${song.durationSec ? esc(songDuration(song)) : song.measured || web ? "下载后检测时长" : "时长未知"} · ${song.manualFallback ? "普通 MP3 · 可尝试同步歌词" : web ? (song.mayHaveCompanion ? "可尝试同步歌词" : "仅音频") : song.mayHaveCompanion ? "音乐库支持同曲歌词" : "音乐库未声明同步歌词"}</small></span>
-        <div class="music-download-options">
-          ${song.pageUrl && (!song.manualFallback || song.failed) ? `<a class="station-secondary" target="_blank" rel="noopener noreferrer" href="${esc(song.pageUrl)}">打开原站</a>` : ""}
-          ${song.manualFallback && song.failed ? `<button type="button" class="station-secondary" data-music-download="${idAttr(song.id)}" data-manual-import ${song.retryLyrics ? "data-music-with-lyrics" : ""} ${working ? "disabled" : ""}>原站下载并导入</button>` : ""}
-          <button class="outline-aqua" type="button" data-music-download="${idAttr(song.id)}"${autoLyrics && song.mayHaveCompanion ? ' data-music-auto-lyrics' : ""}
-            ${working ? "disabled" : ""}>${autoLyrics && song.mayHaveCompanion ? "下载音频＋歌词" : "下载音频"}</button>${song.mayHaveCompanion && !viewState.remote && !autoLyrics
-            ? `<button class="outline-aqua" type="button" data-music-download="${idAttr(song.id)}" data-music-with-lyrics ${working ? "disabled" : ""}>下载音频＋歌词</button>` : ""}</div></li>`).join("")}</ul>` : ""}
+      ${saved && clean && ui.musicActiveSlot==="backup" ? '<p class="station-help" role="status">当前结果来自授权备选音乐库；下载和歌词只使用该来源。</p>' : ""}
+      ${saved && clean && ui.musicResults.length ? '<ul class="opt-in-results">'+ui.musicResults.map(song => {
+        if (song.sourceMode==="website") return "";
+        const fromBackup=song.sourceSlot==="backup";
+        const Auto=song.autoLyrics&&song.mayHaveCompanion;
+        const attrs=' data-music-download="'+idAttr(song.id)+'" '+(working?'disabled':'');
+
+        return '<li><span><strong>'+esc(song.title)+'</strong> '+esc(song.artist||"")+'<small>'+
+          (fromBackup?"备选来源":"主来源")+' · '+esc(song.sourceLabel || "")+' · '+(song.durationSec?esc(songDuration(song)):song.measured?"下载后检测时长":"时长未知")+
+          ' · '+(song.mayHaveCompanion?"可尝试同曲同步歌词":"未声明同步歌词")+'</small></span><div class="music-download-options">'+
+          (song.failed?"":'<button class="outline-aqua" type="button"'+attrs+(Auto?' data-music-auto-lyrics':'')+'>'+(Auto?'下载音频＋歌词':'下载音频')+'</button>'+
+          (song.mayHaveCompanion&&!song.autoLyrics?'<button class="outline-aqua" type="button"'+attrs+' data-music-with-lyrics>下载音频＋歌词</button>':''))+
+          '</div></li>';
+      }).join("")+'</ul>' : ""}
+
     </div>`;
   }
 
@@ -2474,14 +2515,50 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
       renderStage();
       document.getElementById("musicSiteUrl")?.focus();
     }));
+    const backup=app.querySelector("[data-music-backup-config]");
+    const dirtyBackup=()=>{
+      ui.musicResults=[];
+      ui.musicActiveSlot="";
+      ui.musicError="";
+      app.querySelectorAll(".station-links,.station-help,.opt-in-results").forEach(node=>node.hidden=true);
+      app.querySelectorAll("[data-music-search] :is(input,select,button),[data-music-download]").forEach(node=>node.disabled=true);
+    };
+    backup?.closest("details")?.addEventListener("toggle",event=>{
+      if (event.currentTarget.isConnected) ui.musicBackupEditing=event.currentTarget.open;
+    });
+    backup?.querySelectorAll("[data-backup-mode]").forEach(button=>button.addEventListener("click",()=>{
+      if(button.getAttribute("aria-pressed")==="true") return;
+      const prev=viewState.config.musicSiteBackup;
+      ui.musicBackupMode=button.dataset.backupMode;
+      ui.musicBackupDraft=ui.musicBackupMode===prev?.mode ? prev.url : "";
+      ui.musicBackupLyrics=false; ui.musicBackupQQ=false; ui.musicBackupConfirm=false; ui.musicBackupEditing=true;
+      dirtyBackup(); renderStage();
+      document.getElementById("musicSiteBackupUrl")?.focus();
+    }));
+    backup?.addEventListener("input", event=>{
+      ui.musicBackupConfirm=backup.elements.confirmed.checked;
+      ui.musicBackupQQ=backup.elements.qqFallback?.checked ?? false;
+      ui.musicBackupLyrics=backup.elements.studioLyricsConsent?.checked ?? false;
+      if(event.target.name!=="confirmed"){ui.musicBackupDraft=backup.elements.url.value; dirtyBackup();}
+    });
+    backup?.addEventListener("submit",event=>{
+      event.preventDefault();
+      const url=backup.elements.url.value.trim();
+      const confirmed=backup.elements.confirmed.checked;
+      if(url&&!confirmed){toast("请先单独确认备选站点的使用权限。","error");backup.elements.confirmed.focus();return;}
+      const key=backup.elements.apiKey?.value.trim()??"";
+      if(backup.elements.apiKey) backup.elements.apiKey.value="";
+      void saveBackupMusicSite(url,confirmed,backup.elements.qqFallback?.checked ?? false,backup.elements.studioLyricsConsent?.checked ?? false,key);
+    });
+    app.querySelector("[data-music-backup-clear]")?.addEventListener("click",()=>void saveBackupMusicSite(null,false,false));
     const settings = config?.closest("details");
     settings?.addEventListener("toggle", () => {
       if (settings.isConnected) ui.musicEditing = settings.open;
     });
     config?.addEventListener("input", event => {
       ui.musicConfirmed = config.elements.confirmed.checked;
-      ui.musicQQ = config.elements.qqFallback.checked;
-      ui.musicStudioLyrics = config.elements.studioLyricsConsent.checked;
+      ui.musicQQ = config.elements.qqFallback?.checked ?? false;
+      ui.musicStudioLyrics = config.elements.studioLyricsConsent?.checked ?? false;
       if (event.target.name !== "confirmed") {
         ui.musicDraft = config.elements.url.value;
         ui.musicResults = [];
@@ -2501,12 +2578,15 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         config.elements.confirmed.focus();
         return;
       }
-      const qqFallback = config.elements.qqFallback.checked;
+      const qqFallback = config.elements.qqFallback?.checked ?? false;
       const apiKey = config.elements.apiKey?.value.trim() ?? "";
       if(config.elements.apiKey) config.elements.apiKey.value = "";
-      void saveMusicSite(url, confirmed, qqFallback, config.elements.studioLyricsConsent.checked, apiKey);
+      void saveMusicSite(url, confirmed, qqFallback, config.elements.studioLyricsConsent?.checked ?? false, apiKey);
     });
-    app.querySelector("[data-music-clear]")?.addEventListener("click", () => void saveMusicSite(null, false, false));
+    app.querySelector("[data-music-clear]")?.addEventListener("click", async () => {
+      if (viewState.config.musicSiteBackup?.enabled && !await chooseConfirm("清除音乐网站","主来源与备选网址会一起清除，已保存的歌曲不受影响。","清除两处地址")) return;
+      await saveMusicSite(null,false,false);
+    });
     const search = app.querySelector("[data-music-search]");
     search?.addEventListener("input", () => {
       ui.musicQuery = search.elements.query.value;
@@ -2516,15 +2596,18 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     });
     search?.addEventListener("submit", event => {
       event.preventDefault();
-      if (!viewState.config.musicSite?.enabled || ui.musicDraft !== null) return;
+      if (!viewState.config.musicSite?.enabled || ui.musicDraft !== null || ui.musicBackupDraft !== null) return;
       const query = search.elements.query.value.trim();
       if (!query) return;
       ui.musicError = "";
       ui.musicResults = [];
       void withBusy("music-site", async () => {
-        ui.musicQuery = query; ui.musicResults = [];
+        ui.musicQuery = query; ui.musicResults = []; ui.musicActiveSlot="";
         try {
-          ui.musicResults = (await runAction("search-music-site", { query })).result.results;
+          const slot = search.dataset.searchSlot;
+          const answer=(await runAction("search-music-site", { query, ...(slot==="backup" ? {slot:"backup"} : {}) })).result;
+          ui.musicResults=answer.results;
+          ui.musicActiveSlot=answer.sourceSlot;
           if (!ui.musicResults.length) ui.musicError = "没有找到匹配的歌曲，可换个关键词。";
         } catch (error) {
           const message = String(error.message);
@@ -2554,27 +2637,23 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     app.querySelectorAll("[data-music-download]").forEach(button => {
       button.addEventListener("click", async () => {
         const resultId = button.dataset.musicDownload;
-        if (!viewState.config.musicSite?.enabled || ui.musicDraft !== null) return;
+        if (!viewState.config.musicSite?.enabled || ui.musicDraft !== null || ui.musicBackupDraft !== null) return;
         const oneOffLyrics = button.hasAttribute("data-music-with-lyrics");
         const withLyrics = oneOffLyrics || button.hasAttribute("data-music-auto-lyrics");
         const selectedResult = ui.musicResults.find(item=>item.id===resultId);
-        const interactive = selectedResult?.manualFallback === true && button.hasAttribute("data-manual-import");
+        if (!selectedResult || selectedResult.sourceMode==="website") return;
         if (!await chooseConfirm(
-          interactive ? "在原站完成下载" : withLyrics ? "下载音频＋歌词" : "确认下载",
-          interactive ? `将在主机打开《${selectedResult.title}》的独立浏览器窗口。请在 3 分钟内按网站提示下载歌曲。收到音频后会自动导入${withLyrics ? "并尝试绑定同曲歌词" : ""}。关闭窗口可取消。` :
-          withLyrics ? "只使用你有权下载和使用的音频及歌词。若站点提供同曲同步歌词，会与原曲绑定。缺词不影响音频。"
+          withLyrics ? "下载音频＋歌词" : "确认下载",
+          withLyrics ? "只使用你有权下载和使用的音频及歌词。若音乐库提供同曲同步歌词，会与原曲绑定。缺词不影响音频。"
             : "请确认你有权下载和使用这首歌曲。下载后会保存到本机原曲目录。",
-          interactive ? "打开下载窗口" : "确认下载",
+          "确认下载",
         )) return;
         await withBusy("music-site", async () => {
           let selected;
           try {
-            selected = (await runAction("import-music-site", { resultId, confirmed: true, ...(interactive ? {interactive:true} : {}), ...(oneOffLyrics ? {lyricsConfirmed:true} : {}) })).result;
+            selected = (await runAction("import-music-site", { resultId, confirmed: true, ...(oneOffLyrics ? {lyricsConfirmed:true} : {}) })).result;
           } catch (error) {
-            if (selectedResult?.manualFallback) {
-              selectedResult.failed = true;
-              selectedResult.retryLyrics = withLyrics;
-            }
+            if (selectedResult) selectedResult.failed = true;
             throw error;
           }
           ui.selectedSongId = selected.id;
@@ -2590,12 +2669,29 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
     });
   }
 
+  async function saveBackupMusicSite(url,confirmed,qqFallback,studioLyricsConsent=false,apiKey="") {
+    await withBusy("music-site", async()=>{
+      const mode=ui.musicBackupMode ?? viewState.config.musicSiteBackup?.mode ?? "website";
+      await runAction("save-music-site",{slot:"backup",url,mode,confirmed,qqFallback,studioLyricsConsent,...(mode==="library"&&apiKey?{apiKey}:{})});
+      ui.musicBackupDraft=null; ui.musicBackupMode=null; ui.musicBackupEditing=false;
+      ui.musicBackupConfirm=false; ui.musicBackupQQ=null; ui.musicBackupLyrics=null;
+      ui.musicResults=[]; ui.musicActiveSlot=""; ui.musicError="";
+      await getState();
+      toast(url?"已保存备选网址。":"已清除备选网址。");
+    });
+  }
+
   async function saveMusicSite(url, confirmed, qqFallback, studioLyricsConsent = false, apiKey = "") {
     await withBusy("music-site", async () => {
       const mode=ui.musicMode ?? viewState.config.musicSite?.mode ?? "website";
       await runAction("save-music-site", { url, mode, confirmed, qqFallback, studioLyricsConsent, ...(mode==="library" && apiKey ? { apiKey } : {}) });
       ui.musicMode = null;
       ui.musicDraft = null;
+      ui.musicActiveSlot="";
+      if (!url) {
+        ui.musicBackupDraft=null; ui.musicBackupMode=null; ui.musicBackupEditing=false;
+        ui.musicBackupConfirm=false; ui.musicBackupQQ=null; ui.musicBackupLyrics=null;
+      }
       ui.musicEditing = false;
       ui.musicError = "";
       ui.musicQQ = null;
@@ -3245,10 +3341,11 @@ docker run -d --name whale-song-engine --restart unless-stopped --gpus all --shm
         job.delivery?.status,
         Object.entries(job.deliveries ?? {}).map(([format, delivery]) => [format, delivery?.status, delivery?.messageId, delivery?.error]),
       ]),
-      tracks: state.tracks.map((track) => [track.id, track.hasEmbeddedLyrics, track.hasAttachedLyrics, track.onlineLyricsEligible, track.voiceEligible, track.fileEligible, Object.entries(track.deliveries ?? {}).map(([format, delivery]) => [format, delivery?.status, delivery?.messageId, delivery?.error])]),
+      tracks: state.tracks.map((track) => [track.id, track.hasEmbeddedLyrics, track.hasAttachedLyrics, track.voiceEligible, track.fileEligible, Object.entries(track.deliveries ?? {}).map(([format, delivery]) => [format, delivery?.status, delivery?.messageId, delivery?.error])]),
       voices: state.voices.map((voice) => [voice.id, voice.name, voice.status, voice.origin, voice.kind, voice.externalMountId]),
       songs: state.songs.map((song) => [song.id, song.title, song.hasAttachedLyrics]),
       musicSite: state.config.musicSite,
+      musicSiteBackup: state.config.musicSiteBackup,
       playlists: state.playlists,
       components: state.components.map((component) => [
         component.id,

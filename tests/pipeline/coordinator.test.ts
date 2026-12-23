@@ -34,7 +34,6 @@ import {
 } from "../../src/pipeline/work-root.ts";
 import { SongSource } from "../../src/sources/import.ts";
 import { explicitMusicSite } from "../../src/sources/configured-site.ts";
-import { gequhaiFixture } from "../sources/gequhai-fixture.ts";
 import type { RemoteSong } from "../../src/sources/types.ts";
 import type { SongAsset } from "../../src/sources/types.ts";
 
@@ -229,22 +228,6 @@ test("a named QQ or web request reuses the selected songs directory and finds a 
   assert.ok([24000, 44100].includes(input.mix.sampleRate));
   assert.equal(result.track.title, "夜航");
   assert.equal((await repo.read()).songs[0]?.title, "夜航");
-});
-
-test("QQ 歌曲海点名搜歌可用歌手加歌名，自动获取 MP3，不打开浏览器、不调用歌词接口", async t=>{
-  const {api,calls}=gequhaiFixture();
-  const h=await fixture(t,{website:api,source:new SongSource({probeDuration:async()=>120})});
-  const site=explicitMusicSite("gequhai.com",true,true,true,"website");
-  await h.repo.update(s=>{s.settings.musicSite=site;});
-  const good=await h.coordinator.run({
-    id:"qq-gequhai-test",createdAt:"2026-12-18T00:00:00.000Z",updatedAt:"2026-12-18T00:00:00.000Z",
-    status:"resolving",progress:1,stage:{name:"resolving",label:"finding",progress:1},voiceId:"source-passthrough",
-    cancelRequested:false,request:request({songQuery:"歌手甲 测试曲",musicSiteRevision:site.revision,deliverToQQ:false,
-      qqTarget:{channel:"qq",account:"fixture",sender:"123456789",peer:"direct:123456789",sessionId:"synthetic-private-qq"}}),
-  },progress());
-  assert.equal(good.track.title,"测试曲");
-  assert.deepEqual(calls,["/search","/","/play/123","/api/music","/test.mp3"]);
-  assert.equal((await h.repo.read()).songs.find(s=>s.title==="测试曲")?.attachedLyrics,undefined);
 });
 
 test("QQ named online fallback is opt-in, exact-match, local-first and revocable", async (t) => {

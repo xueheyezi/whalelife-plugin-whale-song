@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
+import { networkAgent, resolveNetworkProxy } from "../sources/network-policy.ts";
 import { randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { open, rm, stat } from "node:fs/promises";
@@ -607,14 +608,32 @@ export class ExternalHttpTransport implements ExternalEngineTransport {
       input.timeoutMs,
       input.signal,
     );
-    const remainingTimeoutMs =
-      input.timeoutMs - Math.max(0, Date.now() - startedAt);
-    if (remainingTimeoutMs < 1) {
-      throw new ExternalEngineError("request_timeout");
+    const policyTimeoutMs = input.timeoutMs - Math.max(0, Date.now() - startedAt);
+    if (policyTimeoutMs < 1) throw new ExternalEngineError("request_timeout");
+    if (input.signal?.aborted) throw new ExternalEngineError("request_cancelled");
+    const policyDeadline = AbortSignal.timeout(Math.ceil(policyTimeoutMs));
+    const policySignal = input.signal ? AbortSignal.any([input.signal, policyDeadline]) : policyDeadline;
+    let agent: http.Agent;
+    try {
+      const target = new URL(path, endpoint.url);
+      if (endpoint.protocol === "http:") {
+        // A local HTTP engine can use a direct route only if that route is
+        // selected by the host's actual proxy policy. Refusing a proxy here
+        // protects audio and Bearer tokens from leaving the local link in cleartext.
+        if (await resolveNetworkProxy(target, policySignal)) throw new ExternalEngineError("proxy_incompatible");
+        agent = new http.Agent({ keepAlive: false });
+      } else {
+        agent = await networkAgent(target, policySignal);
+      }
+    } catch (error) {
+      if (input.signal?.aborted) throw new ExternalEngineError("request_cancelled");
+      if (policyDeadline.aborted) throw new ExternalEngineError("request_timeout");
+      if (error instanceof ExternalEngineError) throw error;
+      throw new ExternalEngineError("proxy_incompatible");
     }
-    if (input.signal?.aborted) {
-      throw new ExternalEngineError("request_cancelled");
-    }
+    const remainingTimeoutMs = input.timeoutMs - Math.max(0, Date.now() - startedAt);
+    if (remainingTimeoutMs < 1) { agent.destroy(); throw new ExternalEngineError("request_timeout"); }
+    if (input.signal?.aborted) { agent.destroy(); throw new ExternalEngineError("request_cancelled"); }
 
     const controller = new AbortController();
     let timedOut = false;
@@ -643,7 +662,7 @@ export class ExternalHttpTransport implements ExternalEngineTransport {
       method: input.method,
       path,
       headers,
-      agent: false,
+      agent,
       ...(endpoint.protocol === "https:" && !endpoint.isIpLiteral
         ? { servername: endpoint.hostname }
         : {}),
@@ -655,6 +674,7 @@ export class ExternalHttpTransport implements ExternalEngineTransport {
           ? https.request(options)
           : http.request(options);
     } catch {
+      agent.destroy();
       clearTimeout(timer);
       input.signal?.removeEventListener("abort", callerAborted);
       throw new ExternalEngineError("network");
@@ -725,6 +745,7 @@ export class ExternalHttpTransport implements ExternalEngineTransport {
     const finish = () => {
       if (finished) return;
       finished = true;
+      agent.destroy();
       clearTimeout(timer);
       input.signal?.removeEventListener("abort", callerAborted);
       controller.signal.removeEventListener("abort", abort);

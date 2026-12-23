@@ -166,11 +166,12 @@ test("music site is off by default; explicit save, search, confirmed import, and
   const h = harness();
   const calls: string[] = [];
   Object.assign(h.coordinator, {
-    async searchConfiguredMusic(query: string, provider: string, revision: string) {
-      assert.equal(query, "测试曲"); assert.equal(provider, "opensubsonic");
-      assert.equal(revision, (await h.repo.read()).settings.musicSite?.revision);
+    async searchConfiguredMusicSources(query: string, revision: string) {
+      assert.equal(query, "测试曲");
+      const site=(await h.repo.read()).settings.musicSite!;
+      assert.equal(revision,site.revision);
       calls.push("search");
-      return [{ id: "track", title: "测试曲", artist: "合成示例", downloadUrl: "https://fixture.invalid/media" }];
+      return {site,slot:"primary",songs:[{ id: "track", title: "测试曲", artist: "合成示例", downloadUrl: "https://fixture.invalid/media" }]};
     },
     async importConfiguredMusic(song: { id: string }, revision: string) {
       assert.equal(song.id, "track");
@@ -1335,7 +1336,9 @@ test("site companion requires independent permission; a refused lyric does not l
   const id="9274b959-4c45-452b-a0a1-caf82fb992cb";
   let succeed=false, issued=true;
   Object.assign(h.coordinator,{
-    async searchConfiguredMusic(){return [{...song,mayHaveCompanion:issued ? true : undefined}];},
+    async searchConfiguredMusicSources(){return {
+      site:(await h.repo.read()).settings.musicSite!,slot:"primary",songs:[{...song,mayHaveCompanion:issued ? true : undefined}],
+    };},
     async importConfiguredMusic(){
       calls.push("audio");
       await h.repo.update(s=>{
@@ -1377,4 +1380,60 @@ test("site companion requires independent permission; a refused lyric does not l
   assert.equal((await run()).lyricStatus,undefined);
   assert.equal(calls.filter(x=>x==="lyrics").length,3);
 
+});
+
+
+test("backup has separate local consent and cannot reuse primary API Key; clearing primary revokes both", async ()=>{
+  const h=harness(), actions=actionHarness(h.repo,h);
+  const primary={url:"https://one.example.net/",confirmed:true,qqFallback:false,apiKey:"primary-fixture-401-321"};
+  const backup={url:"https://two.example.net/",slot:"backup",confirmed:true,qqFallback:false,apiKey:"backup-fixture-402-322"};
+  for (const ctx of [LOCAL,{remote:true}]) {
+    const view=(await actions.state(ctx)).config;
+    assert.equal(view.musicSite.url,"");
+    assert.equal(view.musicSiteBackup.url,"");
+    assert.equal(view.musicSiteBackup.enabled,false);
+  }
+  await assert.rejects(actions.action("save-music-site",backup,LOCAL),/先保存主来源/);
+  await actions.action("save-music-site",primary,LOCAL);
+  await assert.rejects(actions.action("save-music-site",backup,{remote:true}),/主机/);
+  await assert.rejects(actions.action("save-music-site",{...backup,confirmed:false},LOCAL),/确认/);
+  await assert.rejects(actions.action("save-music-site",{...backup,url:primary.url},LOCAL),/不同/);
+  await assert.rejects(actions.action("save-music-site",{...backup,apiKey:undefined},LOCAL),/API Key/);
+  await actions.action("save-music-site",backup,LOCAL);
+  const settings = (await h.repo.read()).settings;
+  assert.equal(settings.musicSite?.url,primary.url);
+  assert.equal(settings.musicSiteBackup?.url,backup.url);
+  assert.notEqual(settings.musicSite?.revision,settings.musicSiteBackup?.revision);
+  assert.ok(!JSON.stringify(settings).includes("fixture-40"));
+  assert.equal((await actions.state({remote:true})).config.musicSiteBackup.url,"");
+  await actions.action("save-music-site",{url:null},LOCAL);
+  assert.equal((await h.repo.read()).settings.musicSiteBackup,undefined);
+});
+
+test("ordinary sources are data-only bookmarks; an authorized backup needs an explicit Studio search",async()=>{
+  const h=harness(), actions=actionHarness(h.repo,h);
+  const ordinary={mode:"website",url:"https://music.example.net/",confirmed:true,qqFallback:false};
+  const backup={slot:"backup",mode:"library",url:"https://authorized.example.net/",confirmed:true,qqFallback:false,apiKey:"fixture-backup-key-000019"};
+  const calls:string[]=[];
+  Object.assign(h.coordinator,{
+    async searchConfiguredMusicSources(){calls.push("unwanted");throw new Error("unexpected");},
+    async searchConfiguredMusic(query:string,_provider:string,revision:string){
+      assert.equal(revision,(await h.repo.read()).settings.musicSiteBackup?.revision);
+      calls.push(query); return [];
+    },
+  });
+  await assert.rejects(actions.action("save-music-site",{...ordinary,qqFallback:true},LOCAL),/手动导入/);
+  await assert.rejects(actions.action("save-music-site",{...ordinary,studioLyricsConsent:true},LOCAL),/手动导入/);
+  await actions.action("save-music-site",ordinary,LOCAL);
+  assert.equal((await actions.state(LOCAL)).config.musicSite.url,ordinary.url);
+  await actions.action("save-music-site",backup,LOCAL);
+  await assert.rejects(actions.action("search-music-site",{query:"fixture"},LOCAL),/手动导入/);
+  assert.deepEqual(calls,[]);
+  const answer=await actions.action("search-music-site",{query:"fixture",slot:"backup"},LOCAL);
+  assert.deepEqual(answer,{sourceSlot:"backup",results:[]});
+  assert.deepEqual(calls,["fixture"]);
+  await assert.rejects(actions.action("search-music-site",{query:"fixture",slot:"backup"},{remote:true}),/主机/);
+  assert.equal((await actions.state({remote:true})).config.musicSite.url,"");
+  assert.equal((await actions.state({remote:true})).config.musicSiteBackup.url,"");
+  await assert.rejects(actions.action("import-music-site",{resultId:"12345678-1234-4567-89ab-0123456789ab",confirmed:true,interactive:true},LOCAL),/手动导入/);
 });

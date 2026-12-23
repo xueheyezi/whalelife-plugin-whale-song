@@ -79,15 +79,19 @@ export interface RuntimeSettings {
 }
 
 export interface MusicSiteSettings {
-  readonly schema: "authorized-opensubsonic-v1" | "public-website-v1";
+  readonly schema: "authorized-opensubsonic-v1" | "manual-website-v1";
   readonly url: string;
   readonly qqFallback: boolean;
   readonly studioAutoLyrics?: true;
   readonly revision: string;
 }
 
+export type MusicSiteSlot = "primary" | "backup";
+export type RedactedMusicSite = { url: string; enabled: boolean; qqFallback: boolean; credentialReady?: boolean; studioAutoLyrics?: true; mode?: "website" | "library" };
+
 export interface PluginSettings {
   musicSite?: MusicSiteSettings;
+  musicSiteBackup?: MusicSiteSettings;
   directories: DirectoryConfig;
   runtime: RuntimeSettings;
   defaultVoiceId: string;
@@ -261,6 +265,7 @@ export interface CoverRequest {
   songQuery?: string;
   /** Only a newly opted-in named QQ request can use the current source. */
   musicSiteRevision?: string;
+  musicSiteBackupRevision?: string;
   random?: boolean;
   songId?: string;
   uploadIds?: string[];
@@ -396,7 +401,6 @@ export interface RedactedState {
     Omit<TrackRecord, "filePath" | "mp3Path" | "recipe" | "embeddedLyrics" | "delivery" | "deliveries"> & {
       hasEmbeddedLyrics?: true;
       hasAttachedLyrics?: true;
-      onlineLyricsEligible?: true;
       audioUrl: string;
       deliverableVoice: boolean;
       voiceEligible: boolean;
@@ -430,7 +434,8 @@ export interface RedactedState {
     voiceClipSeconds: number;
     effects: SingingEffects;
     naturalEffects: SingingEffects;
-    musicSite: { url: string; enabled: boolean; qqFallback: boolean; credentialReady?: boolean; studioAutoLyrics?: true; mode?: "website" | "library" };
+    musicSite: RedactedMusicSite;
+    musicSiteBackup: RedactedMusicSite;
     instrumental: boolean;
     keepHarmony: boolean;
     eqAndDeartifact: boolean;

@@ -338,15 +338,9 @@ async function runScenario(withQQ) {
       assert.equal(linkedState.songs.find(row=>row.id===linkedSongId).attachedLyrics,undefined);
       assert.equal(linkedState.tracks.find(row=>row.id===linkedTrackId).hasAttachedLyrics,true);
     }
-    const onlineRoute = `${baseUrl}/plugins/whale-song/api/online-lyrics`;
-    const lookup = (consent, extra = {}) => fetch(onlineRoute,{
-      method:"POST", headers:{...headers,Origin:baseUrl,"Content-Type":"application/json",
-        "x-whale-song-csrf":stateBody.state.csrfToken,...extra},
-      body:JSON.stringify({trackId:lyricTrackId,consent}),
-    });
-    assert.equal((await lookup(false)).status,403);
-    assert.equal((await lookup(true,{"x-whale-song-csrf":"missing-session-token"})).status,403);
-    assert.deepEqual((await (await lookup(true)).json()).result,{state:"not-eligible"});
+    // A legacy browser cannot revive the removed online lyric network route.
+    const onlineRoute=`${baseUrl}/plugins/whale-song/api/online-lyrics`;
+    assert.equal((await fetch(onlineRoute,{method:"POST",headers})).status,404);
     assert.equal(stateBody.state.qq.available, withQQ);
     assert.equal(stateBody.state.qq.voiceApi, withQQ);
     assert.equal(stateBody.state.qq.fileApi, false);

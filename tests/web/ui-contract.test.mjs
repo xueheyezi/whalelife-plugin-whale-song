@@ -240,6 +240,17 @@ test("cover studio keeps local inputs and adds an explicitly configured source w
   assert.match(js, /runAction\("import-music-site"/);
 });
 
+test("ordinary website uses only manual HTTPS link and separately selected authorized backup", async () => {
+  assert.match(js,/data-music-open-primary[^>]*target="_blank" rel="noopener noreferrer"/);
+  assert.match(js,/data-music-open-backup[^>]*target="_blank" rel="noopener noreferrer"/);
+  assert.match(js,/data-search-slot="backup"/);
+  assert.match(js,/搜授权备选音乐库/);
+  assert.doesNotMatch(js,/data-manual-import|interactive:true|api\/online-lyrics/);
+  const lyrics = await readFile(new URL("../../web/player-lyrics.js",import.meta.url),"utf8");
+  assert.doesNotMatch(lyrics,/data-lyrics-online|loadOnlineLyrics/);
+  assert.match(js,/ui\.musicBackupDraft \?\? site\.url \?\? ""/);
+});
+
 test("cover studio exposes independent outputs and audio processing choices", () => {
   assert.doesNotMatch(js, /name="vocalMode"/, "the single harmony switch determines lead handling");
   for (const name of ["outputFull", "outputClip", "outputVoice", "clipStartSec", "clipSeconds", "voiceDeliveryMode", "voiceSeconds", "keepHarmony", "eqDeblur", "loudnessMatch", "instrumental", "stereo", "f0Method"]) {

@@ -4729,7 +4729,7 @@ summary.station-summary::-webkit-details-marker{display:none}
 .opt-in-music-site .music-mode button[aria-pressed=true]{background:var(--aqua);color:#072c39;font-weight:700}
 .station-help a,.music-download-options a{color:var(--aqua);font-weight:600}
 .station-search{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:9px;align-items:center}
-.opt-in-music-site :is(#musicSiteUrl,#musicSiteKey,input[type=search],select){
+.opt-in-music-site :is(#musicSiteUrl,#musicSiteKey,#musicSiteBackupUrl,#musicSiteBackupKey,input[type=search],select){
   display:block;min-width:0;width:100%;height:46px;min-height:46px;padding:0 12px;border:1px solid #31516a;
   border-radius:13px;font:inherit;font-size:14px;color:var(--ink);background-color:#061b31;line-height:1.4;
 }
@@ -4756,6 +4756,7 @@ summary.station-summary::-webkit-details-marker{display:none}
 .station-actions .station-secondary{border:1px solid #365570;background:#142f4c;color:#cde4f5}
 .station-actions .station-secondary:hover{border-color:var(--aqua);color:var(--aqua)}
 .station-links{gap:8px}
+.manual-site-links small{flex-basis:100%}
 .station-links .station-secondary{font-size:12px;min-height:38px;padding:7px 12px}
 .station-help{padding:12px 14px;line-height:1.6;font-size:13px;border-color:#c6a77055}
 .station-help b{color:#ffda9c;font-weight:600}
@@ -4769,7 +4770,7 @@ summary.station-summary::-webkit-details-marker{display:none}
   .station-form{margin-inline:11px}
   .station-search{grid-template-columns:minmax(0,1fr) auto}
   .station-links .station-secondary{flex:1 1 auto;min-height:44px}
-  .opt-in-music-site :is(#musicSiteUrl,#musicSiteKey,input[type=search],select){font-size:16px}
+  .opt-in-music-site :is(#musicSiteUrl,#musicSiteKey,#musicSiteBackupUrl,#musicSiteBackupKey,input[type=search],select){font-size:16px}
 }
 
 /* Use the same circular controls and the same status row in both modes. */

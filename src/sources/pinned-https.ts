@@ -4,6 +4,7 @@
  */
 
 import { request as httpsRequest } from "node:https";
+import { networkAgent } from "./network-policy.ts";
 import { lookup } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
 import { SourceError, abortError } from "./types.ts";
@@ -180,6 +181,8 @@ export function createPinnedHttpsTransport(trustedLoopback?: string): SafeTransp
         (!explicitlyTrusted && (Boolean(target.url.port) || !isPublicIpAddress(target.address)))) {
       throw new SourceError("unsafe_url", "连接目标没有通过公网地址校验。");
     }
+    const agent=await networkAgent(target.url,input.signal);
+    input.signal?.throwIfAborted();
     return await new Promise<SafeHttpResponse>((resolvePromise, reject) => {
       let settled = false;
       const finish = (error: unknown, response?: SafeHttpResponse) => {
@@ -192,7 +195,7 @@ export function createPinnedHttpsTransport(trustedLoopback?: string): SafeTransp
       };
       const req = httpsRequest(
         {
-          protocol: "https:",
+          protocol: "https:", agent,
           hostname: target.address,
           family: target.family,
           port: explicitlyTrusted ? Number(target.url.port) : 443,
@@ -240,6 +243,7 @@ export function createPinnedHttpsTransport(trustedLoopback?: string): SafeTransp
         req.destroy(new SourceError("network", "网站请求超时。", { retryable: true }));
       }, input.timeoutMs);
       input.signal?.addEventListener("abort", onAbort, { once: true });
+      req.once("close",()=>agent.destroy());
       req.on("error", (error) => {
         if (input.signal?.aborted) finish(abortError(input.signal));
         else if (error instanceof SourceError) finish(error);

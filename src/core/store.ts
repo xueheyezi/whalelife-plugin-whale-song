@@ -370,6 +370,10 @@ export function validateState(raw: unknown): StateRoot {
   const savedMusicSite = sanitiseSavedMusicSite(state.settings.musicSite);
   if (savedMusicSite) state.settings.musicSite = savedMusicSite;
   else delete state.settings.musicSite;
+  const backup = sanitiseSavedMusicSite(state.settings.musicSiteBackup);
+  if (backup && savedMusicSite && backup.revision !== savedMusicSite.revision && backup.url !== savedMusicSite.url) {
+    state.settings.musicSiteBackup = backup;
+  } else delete state.settings.musicSiteBackup;
   Reflect.deleteProperty(state.settings, "randomSearchTerms");
   state.voices = validateAndMigrateVoices(state.voices, state.updatedAt);
   const configuredDefaultReady = state.voices.some(
@@ -572,7 +576,14 @@ export class StateRepository {
       const rawVersion = rawRecord?.version;
       const migrateSettings = isObject(rawRecord?.settings) &&
         (rawRecord.settings.effects === undefined || rawRecord.settings.instrumental === undefined ||
-          (Object.hasOwn(rawRecord.settings, "musicSite") && !sanitiseSavedMusicSite(rawRecord.settings.musicSite)) ||
+          (Object.hasOwn(rawRecord.settings, "musicSite") && ((!sanitiseSavedMusicSite(rawRecord.settings.musicSite)) ||
+            (isObject(rawRecord.settings.musicSite) && rawRecord.settings.musicSite.schema === "public-website-v1"))) ||
+          (Object.hasOwn(rawRecord.settings, "musicSiteBackup") && (() => {
+            const backup = sanitiseSavedMusicSite(rawRecord.settings.musicSiteBackup);
+            const primary = sanitiseSavedMusicSite(rawRecord.settings.musicSite);
+            return !backup || !primary || backup.url === primary.url || backup.revision === primary.revision ||
+              (isObject(rawRecord.settings.musicSiteBackup) && rawRecord.settings.musicSiteBackup.schema === "public-website-v1");
+          })()) ||
           ["siteUrl", "siteUrlConfigured", "randomSearchTerms"].some((key) => Object.hasOwn(rawRecord.settings as object, key)));
       const empty =
         !raw || (rawRecord !== undefined && Object.keys(rawRecord).length === 0);

@@ -15,6 +15,7 @@ import type {
   RuntimePackageManifest,
   RuntimePackagePlatform,
 } from "./manifest.ts";
+import { fetchPinnedAsset } from "./asset-fetch.ts";
 import { systemRuntimeProbe } from "./health.ts";
 import type { RuntimeProbe } from "./health.ts";
 import { extractZipSafely, ZipExtractionError } from "./zip.ts";
@@ -845,7 +846,7 @@ export class ControlledRuntimeInstaller {
       : BUILTIN_RUNTIME_MANIFEST;
     this.#platform = options.platform ?? currentPackagePlatform();
     this.#probe = options.probe ?? systemRuntimeProbe;
-    this.#fetch = options.fetchImpl ?? fetch;
+    this.#fetch = options.fetchImpl ?? fetchPinnedAsset;
     this.#freeBytes = options.freeBytes ?? freeSpace;
     this.#now = options.now ?? (() => new Date());
     this.#idFactory = options.idFactory ?? randomUUID;

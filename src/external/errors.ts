@@ -20,6 +20,7 @@ export type ExternalEngineErrorCode =
   | "request_timeout"
   | "request_cancelled"
   | "network"
+  | "proxy_incompatible"
   | "internal"
   | "protocol_invalid"
   | "unsupported"
@@ -66,6 +67,7 @@ const DETAILS: Record<ExternalEngineErrorCode, string> = {
   request_timeout: "外部引擎响应超时。",
   request_cancelled: "外部引擎请求已取消。",
   network: "无法连接外部引擎。",
+  proxy_incompatible: "无法安全地使用宿主代理连接外部引擎，未改走直连。如果是本地 HTTP 引擎，请检查宿主已有的代理例外配置，或改用 HTTPS。",
   internal: "外部训练任务在本地处理时发生内部错误。",
   protocol_invalid: "外部引擎响应不符合鲸鱼歌声协议。",
   unsupported: "外部引擎不支持本次任务所需能力。",

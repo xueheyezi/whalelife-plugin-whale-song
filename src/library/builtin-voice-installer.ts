@@ -23,6 +23,7 @@ import {
   type StateRoot,
   type VoiceRecord,
 } from "../core/model.ts";
+import { fetchPinnedAsset } from "../runtime/asset-fetch.ts";
 import { ensureWritableDirectory } from "../core/settings.ts";
 import type { StateRepository } from "../core/store.ts";
 import {
@@ -233,7 +234,7 @@ export class BuiltinDfyVoiceInstaller {
   constructor(options: BuiltinDfyVoiceInstallerOptions) {
     this.#repo = options.repo;
     this.#voicesRoot = options.voicesRoot;
-    this.#fetch = options.fetchImpl ?? fetch;
+    this.#fetch = options.fetchImpl ?? fetchPinnedAsset;
     this.#freeBytes = options.freeBytes ?? defaultFreeBytes;
     this.#now = options.now ?? (() => new Date());
     this.#idFactory = options.idFactory ?? randomUUID;

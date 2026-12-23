@@ -23,7 +23,7 @@ export function resolveOpenSubsonicUrl(input: string, trusted = trustedOpenSubso
         /(?:^|\.)(?:localhost|local|internal|test|invalid|onion|lan|home|arpa)$/i.test(url.hostname)))) {
     throw new SourceError("unsafe_url","请填写有可信证书的 OpenSubsonic HTTPS 服务域名；不能包含账号、参数、片段或任意内网地址。");
   }
-  if (/(?:^|\.)jbsou\.cn$/i.test(url.hostname)) {
+  if (/(?:^|\.)(?:jbsou\.cn|gequhai\.com)$/i.test(url.hostname)) {
     throw new SourceError("unsupported_site","该网页不是 OpenSubsonic 服务。可以手动导入有权使用的音频与同名 LRC。");
   }
   if (/\/rest\/?$/i.test(url.pathname)) throw new SourceError("unsupported_site","请填服务首页地址，不要在末尾加 /rest。");
@@ -173,6 +173,12 @@ export class OpenSubsonicClient {
     const status=response.status;
     if (status>=300 && status<400) throw new SourceError("unsafe_url","音乐库返回了重定向；不会向其他地址发送 API Key。请填写正确的 HTTPS 服务地址。");
     if (status===401 || status===403) throw new SourceError("unsafe_url","音乐库拒绝了请求（HTTP "+status+"）。");
+    // Only explicit temporary gateway statuses are eligible for a different
+    // authorized library search. Authentication, policy, TLS and rate limits
+    // are never a reason to send the user's search to another service.
+    if (route === "search3" && [502, 503, 504].includes(status)) {
+      throw new SourceError("search_unavailable","主音乐库暂时不可用（HTTP "+status+"）。");
+    }
     if (status!==200) throw new SourceError("network","音乐库请求未成功（HTTP "+status+"）。");
     return response;
   }
@@ -190,14 +196,18 @@ export class OpenSubsonicClient {
     const text=query.trim();
     if (!text || Array.from(text).length>120 || /[\x00-\x1f\x7f]/.test(text)) throw new SourceError("not_found","请输入有效的曲名或歌手。");
     const data=await this.#json("search3",session,{query:text,artistCount:"0",albumCount:"0",songCount:"30"},opts.signal);
+    const result = record(data.searchResult3);
+    if (!result || (result.song !== undefined && !Array.isArray(result.song))) {
+      throw new SourceError("invalid_response","音乐库搜索响应缺少有效结果。");
+    }
+    const rows = result.song ?? [];
+    if (!rows.length) return []; // Successful, structurally valid search.
     if (session.lyricExtension===undefined) {
       try {
         const ext=(await this.#json("getOpenSubsonicExtensions",session,{},opts.signal)).openSubsonicExtensions;
         session.lyricExtension=Array.isArray(ext) && ext.some(item=>record(item)?.name==="songLyrics");
       } catch { if (opts.signal?.aborted) opts.signal.throwIfAborted(); }
     }
-    const rows=record(data.searchResult3)?.song;
-    if (!Array.isArray(rows)) return [];
     const songs: RemoteSong[]=[];
     const seen=new Set<string>();
     for (const raw of rows.slice(0,30)) {
@@ -212,6 +222,7 @@ export class OpenSubsonicClient {
         ...(session.lyricExtension ? {mayHaveCompanion:true as const} : {}),
       });
     }
+    if (!songs.length) throw new SourceError("invalid_response","音乐库未返回可用曲目，无法确认搜索结果。");
     return rankRemoteSongs(text,songs);
   }
 

@@ -125,3 +125,16 @@ test("arbitrary private targets are unavailable; loopback needs explicit operato
   await assert.rejects(createPinnedHttpsTransport()({target:{url:new URL("https://127.0.0.1:1234/"),address:"127.0.0.1",family:4},
     method:"POST",headers:{},maxBytes:1024,timeoutMs:1000,purpose:"search"}),/校验/);
 });
+
+test("migrated ordinary websites keep their user-entered links, never automated permission",async()=>{
+  const state = initialiseState();
+  const site=explicitMusicSite("https://music.example.net/",true,false,false,"website");
+  assert.equal(site.schema,"manual-website-v1");
+  const legacy = {...site,schema:"public-website-v1",qqFallback:true,studioAutoLyrics:true};
+  Object.assign(state.settings,{musicSite:legacy});
+  const access=new MemoryConfigAccess();
+  await access.save("state.json",state);
+  const repo=new StateRepository(access);
+  assert.deepEqual((await repo.read()).settings.musicSite,site);
+  assert.equal((await access.read<typeof state>("state.json")).settings.musicSite?.schema,"manual-website-v1");
+});

@@ -78,44 +78,27 @@ export const lyricsMarkup = `
         <button type="button" data-lyrics-follow aria-pressed="true" hidden>自动跟随：开</button>
         <button type="button" data-lyrics-remove hidden>移除歌词</button>
         <input type="file" accept=".lrc,.txt" data-lyrics-file hidden>
-        <button type="button" data-lyrics-online aria-pressed="false" hidden>联网歌词：关</button>
-        <button type="button" data-lyrics-online-retry hidden>重查歌词</button>
       </div>
       <p class="lyrics-empty" data-lyrics-empty></p>
       <div class="lyrics-scroll" data-lyrics-scroll role="region" aria-label="歌词内容" tabindex="0" hidden><ol data-lyrics-list></ol></div>
       <p class="lyrics-note" data-lyrics-note></p>
       <p class="lyrics-message" data-lyrics-message role="status"></p>
-      <p class="lyrics-note" data-lyrics-online-source hidden>在线歌词来源：<a href="https://lrclib.net/" target="_blank" rel="noopener noreferrer">LRCLIB</a> · 仅本机临时显示</p>
     </div>
   </section>`;
 
 // The stage can rerender. Keep only this track's embedded text in memory;
 // browser-local overrides take precedence and are never sent to the host.
-export function createLyricsPlayer({ audio, seekTo, confirmRemove, loadEmbeddedLyrics, canUseOnline, confirmOnline, loadOnlineLyrics }) {
+export function createLyricsPlayer({ audio, seekTo, confirmRemove, loadEmbeddedLyrics }) {
   let root = null, trackId = null, current = null, open = false, follow = true, active = -2, version = 0;
   let buttons = [], lastMessage = "", transient = false;
   let manual = null, embedded = null, hasEmbedded = false, attached = false, openedManually = false;
   let autoState = "idle", epoch = 0;
-  const onlineKey = "whale-song:online-lyrics:lrclib:v2";
-  let onlineEnabled = false, onlineEligible = false, online = null, onlineState = "idle", onlineRequest = null;
-  try { onlineEnabled = localStorage.getItem(onlineKey) === "1"; } catch {}
-  const refreshCurrent = () => { current = manual ?? embedded ?? online; };
-  const onlineMessages = {
-    loading: "正在匹配联网歌词…",
-    "not-found": "LRCLIB 未找到匹配歌词，可手动导入。",
-    ambiguous: "找到多个可能的版本，已避免错配；可手动导入。",
-    unavailable: "联网歌词暂不可读，可稍后重查或手动导入。",
-    "rate-limited": "歌词服务要求等待，请稍后再查。",
-    busy: "歌词查询正忙，请稍后重查。",
-    "not-eligible": "这首成品缺少可靠的歌曲信息，未联网。",
-  };
-  function clearOnline() {
-    onlineRequest?.abort();
-    onlineRequest = null;
-    online = null;
-    onlineState = "idle";
-    refreshCurrent();
-  }
+  // Retired online-lookup consent must not be revived after an upgrade.
+  try {
+    localStorage.removeItem("whale-song:online-lyrics:lrclib:v1");
+    localStorage.removeItem("whale-song:online-lyrics:lrclib:v2");
+  } catch {}
+  const refreshCurrent = () => { current = manual ?? embedded; };
   const el = key => root?.querySelector("[data-lyrics-" + key + "]");
   function read(id) {
     try {
@@ -173,26 +156,6 @@ export function createLyricsPlayer({ audio, seekTo, confirmRemove, loadEmbeddedL
     refreshCurrent();
     paint();
   }
-  async function loadOnline() {
-    if (!root || !open || !onlineEnabled || !onlineEligible || current || onlineState !== "idle") return;
-    const request = new AbortController();
-    onlineRequest = request;
-    onlineState = "loading";
-    paint();
-    try {
-      const result = await loadOnlineLyrics(trackId,request.signal);
-      if (onlineRequest !== request) return;
-      online = result?.state === "found" && result.lyrics?.rows?.length ? result.lyrics : null;
-      onlineState = online ? "found" : Object.hasOwn(onlineMessages,result?.state) ? result.state : "unavailable";
-    } catch {
-      if (onlineRequest !== request) return;
-      onlineState = "unavailable";
-    }
-    onlineRequest = null;
-    refreshCurrent();
-    paint();
-  }
-
   function paint() {
     if (!root) return;
     el("toggle").setAttribute("aria-expanded",String(open));
@@ -201,7 +164,7 @@ export function createLyricsPlayer({ audio, seekTo, confirmRemove, loadEmbeddedL
     root.classList.toggle("synced",Boolean(open && current?.timed));
     el("summary").textContent = !current
       ? (hasEmbedded && ["idle","loading"].includes(autoState) ? (attached ? "有原曲歌词" : "有内嵌歌词") : "尚未关联")
-      : (manual ? "" : online ? "联网匹配 · " : attached ? "原曲歌词 · " : "自动继承 · ") + (current.timed ? "逐行同步" : "纯文本");
+      : (manual ? "" : attached ? "原曲歌词 · " : "自动继承 · ") + (current.timed ? "逐行同步" : "纯文本");
     el("body").hidden = !open;
     if (!open) { el("list").replaceChildren(); buttons = []; return; }
     const list = el("list"), frag = document.createDocumentFragment();
@@ -221,20 +184,15 @@ export function createLyricsPlayer({ audio, seekTo, confirmRemove, loadEmbeddedL
     list.replaceChildren(frag);
     el("scroll").hidden = !current;
     el("empty").hidden = !!current;
-    el("empty").textContent = onlineMessages[onlineState] ?? (autoState === "loading" ? "正在读取原曲的内嵌歌词…"
+    el("empty").textContent = autoState === "loading" ? "正在读取原曲的内嵌歌词…"
       : autoState === "failed" ? "暂时读不到内嵌歌词，重新展开可重试，也可以手动导入。"
-      : "这首成品没有可用的内嵌歌词。导入带时间戳的 LRC，即可随音乐逐行显示。");
-    el("online").hidden = !canUseOnline() || (!onlineEligible && !onlineEnabled);
-    el("online").setAttribute("aria-pressed",String(onlineEnabled));
-    el("online").textContent = "联网歌词：" + (onlineEnabled ? "开" : "关");
-    el("online-retry").hidden = !onlineEligible || !onlineEnabled || Boolean(current) || !["busy","rate-limited","unavailable","not-found"].includes(onlineState);
-    el("online-source").hidden = !online || Boolean(manual || embedded);
-    el("import").textContent = manual ? "替换歌词" : (embedded || online) ? "导入自选歌词" : "导入歌词";
+      : "这首成品没有可用的内嵌歌词。导入带时间戳的 LRC，即可随音乐逐行显示。";
+    el("import").textContent = manual ? "替换歌词" : embedded ? "导入自选歌词" : "导入歌词";
     el("remove").hidden = !manual;
     el("remove").textContent = hasEmbedded ? (attached ? "恢复原曲歌词" : "恢复内嵌歌词") : "移除歌词";
     el("follow").hidden = !current?.timed;
     el("note").textContent = (current?.timed ? "点击歌词跳转；手动滚动会暂停跟随。" : current ? "纯文本没有时间戳，不会自动滚动。" : "支持 UTF-8 的 .lrc 和 .txt，最大 128 KiB。") + (transient ? " 当前仅临时显示。" : manual ? " 自选歌词只保存在此浏览器。"
-      : embedded ? " 由原曲文件继承，不联网找词，不会随音频导出或发送。" : online ? " 查询结果不保存，不随音频导出或发送。" : " 手动导入的歌词只保存在此浏览器。");
+      : embedded ? " 由原曲文件继承，不联网找词，不会随音频导出或发送。" : " 手动导入的歌词只保存在此浏览器。");
     el("message").textContent = lastMessage;
     active = -2; setFollow(follow); sync(true);
   }
@@ -253,7 +211,7 @@ export function createLyricsPlayer({ audio, seekTo, confirmRemove, loadEmbeddedL
       try {
         localStorage.setItem(storeKey(id), JSON.stringify({source,kind})); transient = false;
       } catch { transient = true; }
-      manual = parsed; clearOnline(); follow = true; note(transient ? "存储不可用，歌词仅供本次查看。" : "");
+      manual = parsed; refreshCurrent(); follow = true; note(transient ? "存储不可用，歌词仅供本次查看。" : "");
       paint();
     } catch (e) {
       if (trackId === id && task === version) note(e.message || "无法读取歌词。");
@@ -264,28 +222,26 @@ export function createLyricsPlayer({ audio, seekTo, confirmRemove, loadEmbeddedL
     if (id === trackId) {
       ++version;
       manual = null; transient = false; follow = true;
-      if (!restore) { ++epoch; embedded = null; hasEmbedded = false; autoState = "idle"; clearOnline(); }
+      if (!restore) { ++epoch; embedded = null; hasEmbedded = false; autoState = "idle"; }
       else if (autoState === "failed") autoState = "idle";
       refreshCurrent(); note(""); paint();
-      if (restore) { void loadAutomatic(); void loadOnline(); }
+      if (restore) void loadAutomatic();
     }
   }
   function mount(node, track) {
     root = node;
     if (!node || !track) {
-      buttons = []; clearOnline();
+      buttons = [];
       if (attached) { ++epoch; trackId = null; embedded = null; autoState = "idle"; refreshCurrent(); }
       return;
     }
-    onlineEligible = Boolean(canUseOnline() && track.onlineLyricsEligible && !track.hasEmbeddedLyrics && !track.hasAttachedLyrics);
-    if (!onlineEligible && (online || onlineRequest)) clearOnline();
     if (track.id !== trackId || attached !== Boolean(track.hasAttachedLyrics)) {
       trackId = track.id; ++version; ++epoch;
-      manual = read(track.id); embedded = null; clearOnline();
+      manual = read(track.id); embedded = null;
       attached = Boolean(track.hasAttachedLyrics);
       hasEmbedded = Boolean(track.hasEmbeddedLyrics || attached);
       autoState = "idle";
-      if (!openedManually) open = Boolean(manual || hasEmbedded || (onlineEligible && onlineEnabled));
+      if (!openedManually) open = Boolean(manual || hasEmbedded);
       refreshCurrent(); transient = false;
       lastMessage = ""; follow = true;
     }
@@ -293,22 +249,9 @@ export function createLyricsPlayer({ audio, seekTo, confirmRemove, loadEmbeddedL
       openedManually = true;
       open = !open;
       if (open && autoState === "failed") autoState = "idle";
-      if (!open) clearOnline();
       paint();
       void loadAutomatic();
-      void loadOnline();
     };
-    el("online").onclick = async () => {
-      if (!canUseOnline() || (!onlineEligible && !onlineEnabled)) return;
-      if (!onlineEnabled && !(await confirmOnline())) return;
-      if ((!onlineEligible && !onlineEnabled) || !root) return;
-      onlineEnabled = !onlineEnabled;
-      try { localStorage.setItem(onlineKey,onlineEnabled ? "1" : "0"); } catch {}
-      clearOnline();
-      paint();
-      void loadOnline();
-    };
-    el("online-retry").onclick = () => { clearOnline(); void loadOnline(); };
     el("import").onclick = () => el("file").click();
     el("file").onchange = e => { const file = e.target.files?.[0]; e.target.value = ""; void importFile(file); };
     el("remove").onclick = async () => {
@@ -332,7 +275,6 @@ export function createLyricsPlayer({ audio, seekTo, confirmRemove, loadEmbeddedL
     };
     paint();
     void loadAutomatic();
-    void loadOnline();
   }
   return { mount, sync, forget };
 }
