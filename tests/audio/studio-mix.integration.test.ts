@@ -159,3 +159,41 @@ test("智能和声只纠正混入和声的主唱，独立和声和静音不触�
   for(let i=0;i<a.length;i++)assert.ok(Math.abs(a[i]+b[i]-x[i]-y[i])<.00001);
   for(let i=40000;i<a.length;i++)assert.ok(Math.abs(y[i]-b[i])<.0001);
 });
+
+// Synthetic regression: the independent backing is equally centred, with no vocal data from third parties.
+test("智能和声不把主唱休止时的独立中置和声送去换声，也不吞掉同段独立声部", {
+  skip: !ready && !required ? "FFmpeg and NumPy required" : false,
+},async t=>{
+  const root=await mkdtemp(join(tmpdir(),"whale-harmony-conservative-"));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const runner=new ProcessRunner();
+  const a=join(root,"original-lead.wav"), b=join(root,"original-backing.wav");
+  const tools={ffmpeg,ffprobe:"ffprobe",msst:{executable:python,root,script:"none",modelType:"none",configPath:"none",checkpointPath:"none"},
+    rvc:{executable:python,root,cliPath:"none"}};
+  const adjust=()=>rebalanceHarmony(tools,root,a,b,async (_,spec)=>{
+    const out=await runner.run({...spec,timeoutMs:30000});
+    assert.equal(out.exitCode,0,out.stderr);
+    return out;
+  });
+  const wave=(i:number,hz:number)=>Math.sin(i*2*Math.PI*hz/rate);
+  const solo=(i:number)=>.32*wave(i,557)+.07*wave(i,1114);
+  await writeFile(a,wav(2,i=>i<rate*.22 || i>rate*.78 ? .20*wave(i,337):0));
+  await writeFile(b,wav(2,solo));
+  assert.equal(await adjust(),undefined,"independent centre backing in rests must remain intact");
+
+  await writeFile(a,wav(2,i=>.17*wave(i,337)));
+  await writeFile(b,wav(2,i=>.31*wave(i,337)+solo(i)));
+  const pass=await adjust();
+  assert.ok(pass,"actual shared lead bleed remains eligible");
+  const read=(file:string)=>{
+    const out=spawnSync(ffmpeg,["-v","error","-i",file,"-ac","1","-f","f32le","-"]);
+    assert.equal(out.status,0);
+    return Float64Array.from(new Float32Array(out.stdout.buffer,out.stdout.byteOffset,out.stdout.length/4));
+  };
+  const x0=read(a), y0=read(b), x1=read(pass.lead), y1=read(pass.harmony);
+  const take=(s:Float64Array,hz:number)=>signal(s,1,0,8000,34000,hz);
+  assert.ok(take(y1,337)<.18*take(y0,337),"shared bleed is reduced");
+  assert.ok(take(x1,557)<.01*take(y0,557),"unshared component must not reach RVC");
+  assert.ok(Math.abs(take(y1,557)/take(y0,557)-1)<.01,"centred harmony remains in original backing");
+  for(let i=0;i<x0.length;i++) assert.ok(Math.abs(x0[i]+y0[i]-x1[i]-y1[i])<.00001);
+});

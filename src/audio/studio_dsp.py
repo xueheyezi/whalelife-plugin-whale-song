@@ -42,27 +42,30 @@ def harmony(lead_path, backing_path):
     similarity = cross / np.sqrt((a+1e-10)*(b+1e-10))
     active = ramp(10*np.log10(b+1e-10), -46, -33)
     shared = ramp(similarity, .14, .42) * ramp(delta, -12, -3)
-    # A collapsed lead can no longer correlate with its missing syllables.
-    # Don't move a loud, unrelated second singer solely because they are centred.
-    nearby = average(active * ramp(similarity, .10, .34), 100)
-    weak_lead = 1 - ramp(10*np.log10(a+1e-10), -47, -35)
-    dominant = (ramp(delta, 1, 8) * ramp(centre, 2, 5)
-                * np.maximum(weak_lead, ramp(nearby, .025, .22)))
-    evidence = active * ramp(centre, 1, 4) * np.maximum(shared, dominant)
-    weight = average(ramp(average(evidence, 14), .16, .58), 7)
+    # Require an audible, correlated local reference; a quiet or absent
+    # lead alone is not evidence that a centred backing singer is the lead.
+    raw_a, raw_b, _, raw_cross = stats
+    reference = ramp(10*np.log10(raw_a+1e-10), -51, -36)
+    instantaneous = raw_cross / np.sqrt((raw_a+1e-10)*(raw_b+1e-10))
+    confirmed = reference * ramp(instantaneous, .18, .44)
+    evidence = active * ramp(centre, 1, 4) * shared
+    weight = average(ramp(average(evidence, 14), .16, .58), 7) * confirmed
     if not np.any(weight > .15):
         return 0
-    # Move the centre into the RVC input, leaving a reduced stereo spread.
-    # A smooth crossfade avoids hard switches at syllables and segment edges.
+
+    # Subtract/add only the component projected onto the original lead
+    # reference. Moving the entire backing centre would also move independent
+    # harmonies that sing at the same time. Local lead silence yields zero.
+    gain = .97 * np.clip(raw_cross / (raw_a+1e-10), 0, 3.) * weight
     for start in range(0, length, hop*512):
         end = min(length, start+hop*512)
         i, j = max(0, start//hop-1), min(count, end//hop+2)
         w = np.interp(np.arange(start, end), (np.arange(i, j)+.5)*hop,
-                      weight[i:j]).astype("f")[:, None]
+                      gain[i:j]).astype("f")[:, None]
         x, y = lead[start:end], backing[start:end]
-        mid = y.mean(axis=1, keepdims=True)
-        x += mid * (.97*w)
-        y -= w * (.97*mid + .55*(y-mid))
+        matched = x.mean(axis=1, keepdims=True) * w
+        x += matched
+        y -= matched
     lead.flush()
     backing.flush()
     return round(float(weight.sum()) * .02, 2)

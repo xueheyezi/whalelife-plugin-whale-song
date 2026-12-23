@@ -42,7 +42,7 @@ import {
   type CoverStage,
 } from "./types.ts";
 
-export const COVER_PIPELINE_VERSION = "1.4.0";
+export const COVER_PIPELINE_VERSION = "1.4.1";
 
 const STAGE_TIMEOUTS: Record<CoverStage, number> = {
   probe: 30_000,
@@ -235,7 +235,7 @@ export class CoverPipeline {
           harmony = adjusted.harmony;
           emit("harmony", 49, `已修正约 ${adjusted.seconds} 秒疑似混入和声的主唱`);
         } else {
-          emit("harmony", 49, "未发现明显串音，保留原和声");
+          emit("harmony", 49, "未确认有主唱串音，保留原和声");
         }
       }
     }
