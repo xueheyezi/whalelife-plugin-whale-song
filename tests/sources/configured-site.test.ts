@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { explicitMusicSite } from "../../src/sources/configured-site.ts";
+import { explicitMusicSite, sanitiseSavedMusicSite } from "../../src/sources/configured-site.ts";
 import { initialiseState, MemoryConfigAccess, StateRepository } from "../../src/core/store.ts";
 import { OpenSubsonicClient, resolveOpenSubsonicUrl } from "../../src/sources/opensubsonic.ts";
 import { createPinnedHttpsTransport, trustedOpenSubsonicLoopback, type SafeHttpRequest, type SafeHttpResponse } from "../../src/sources/pinned-https.ts";
@@ -126,15 +126,57 @@ test("arbitrary private targets are unavailable; loopback needs explicit operato
     method:"POST",headers:{},maxBytes:1024,timeoutMs:1000,purpose:"search"}),/校验/);
 });
 
-test("migrated ordinary websites keep their user-entered links, never automated permission",async()=>{
+test("public websites persist explicit search consent while legacy manual entries remain manual-only",async()=>{
+  const site=explicitMusicSite("https://music.example.net/",true,true,true,"website",
+    undefined,undefined,"kugou",true);
+  assert.equal(site.schema,"public-website-v1");
+  assert.equal(site.provider,"kugou");
+  assert.equal(site.url,"https://music.example.net/");
+  assert.equal(site.qqFallback,true);
+  assert.equal(site.studioAutoLyrics,true);
+  assert.equal(site.qqAutoLyrics,true);
+  assert.deepEqual(sanitiseSavedMusicSite(site),site);
+  const defaults=explicitMusicSite("https://music.example.net/",true,false,false,"website");
+  assert.equal(defaults.provider,"netease");
+  assert.equal(defaults.studioAutoLyrics,undefined);
+  assert.equal(defaults.qqAutoLyrics,undefined);
+  assert.throws(()=>explicitMusicSite("https://music.example.net/",true,false,false,"website",
+    undefined,undefined,"netease",true),/需同时允许 QQ 点歌搜索网站/);
+  assert.throws(()=>explicitMusicSite("https://music.example.net/",true,true,false,"website",
+    undefined,undefined,"unknown"),/音源/);
   const state = initialiseState();
-  const site=explicitMusicSite("https://music.example.net/",true,false,false,"website");
-  assert.equal(site.schema,"manual-website-v1");
-  const legacy = {...site,schema:"public-website-v1",qqFallback:true,studioAutoLyrics:true};
+  const legacy = {...defaults,schema:"manual-website-v1" as const,qqFallback:false};
   Object.assign(state.settings,{musicSite:legacy});
   const access=new MemoryConfigAccess();
   await access.save("state.json",state);
   const repo=new StateRepository(access);
-  assert.deepEqual((await repo.read()).settings.musicSite,site);
+  const reopened=(await repo.read()).settings.musicSite;
+  assert.deepEqual(reopened,{schema:"manual-website-v1",url:"https://music.example.net/",
+    revision:legacy.revision,qqFallback:false});
+  assert.equal(reopened?.provider,undefined);
+  assert.equal(reopened?.qqAutoLyrics,undefined);
+  assert.equal(reopened?.studioAutoLyrics,undefined);
   assert.equal((await access.read<typeof state>("state.json")).settings.musicSite?.schema,"manual-website-v1");
+});
+
+test("JSON API mode alone accepts a declarative profile and requires separate automatic-access authority",()=>{
+  const profile={
+    version:1,name:"Owned fixture",documentationUrl:"https://fixture.example.net/docs",auth:"none",
+    search:{method:"GET",path:"/search",queryParam:"q",itemsPointer:"/songs",
+      fields:{id:"/id",title:"/title",artist:"/artist",downloadAllowed:"/allowed"}},
+    download:{method:"GET",path:"/audio/{id}"},
+  };
+  const site=explicitMusicSite("https://fixture.example.net/",true,true,false,"json-api",JSON.stringify(profile),true);
+  assert.equal(site.schema,"authorized-json-api-v1");
+  assert.equal(site.apiAuthorityConfirmed,true);
+  assert.deepEqual(site.apiProfile,profile);
+  assert.deepEqual(sanitiseSavedMusicSite(site),site);
+  assert.throws(()=>explicitMusicSite("https://fixture.example.net/",true,true,false,"website",profile,true),/其他授权网站 API/);
+  assert.throws(()=>explicitMusicSite("https://fixture.example.net/",true,true,false,"library",profile,true));
+  assert.throws(()=>explicitMusicSite("https://fixture.example.net/",true,true,false,"json-api",profile,false),/自动接口/);
+  assert.throws(()=>explicitMusicSite("http://fixture.example.net/",true,true,false,"json-api",profile,true));
+  assert.throws(()=>explicitMusicSite("https://fixture.example.net/",true,true,false,"json-api",
+    JSON.stringify({...profile,script:"run()"}),true));
+  assert.equal(sanitiseSavedMusicSite({...site,apiAuthorityConfirmed:undefined}),undefined);
+  assert.equal(sanitiseSavedMusicSite({...site,apiProfile:{...profile,script:"run()"}}),undefined);
 });

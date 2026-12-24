@@ -16,9 +16,13 @@ import {
 } from "../core/model.ts";
 import type { StateRepository } from "../core/store.ts";
 import type { JobQueue } from "../jobs/queue.ts";
+import { legacyPlatformHint, unsupportedPlatformMessage, type SongPlatformHint } from "../sources/named-song.ts";
+import { isAutomaticMusicSite } from "../sources/configured-site.ts";
 
 type SingArgs = {
   song?: string;
+  artist?: string;
+  source_hint?: SongPlatformHint;
   random?: boolean;
   kind?: OutputKind | "auto";
   clip_seconds?: number;
@@ -141,9 +145,12 @@ function buildRequest(
   session: ToolSession,
   state: StateRoot,
 ): CoverRequest {
+  const qqTarget = targetFromSession(session);
   if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("点歌参数无效。");
   const allowed = new Set([
     "song",
+    "artist",
+    "source_hint",
     "random",
     "kind",
     "clip_seconds",
@@ -159,8 +166,17 @@ function buildRequest(
   if (args.random !== undefined && typeof args.random !== "boolean") {
     throw new Error("random 必须是布尔值。");
   }
-  const songQuery = args.song === undefined || args.song === "" ? undefined : text(args.song, "歌名", 120);
-  const random = args.random === true || !songQuery;
+  const rawSong = args.song === undefined || args.song === "" ? undefined : text(args.song, "歌名", 120);
+  if (args.source_hint !== undefined && args.source_hint !== "netease" && args.source_hint !== "qq_music") {
+    throw new Error("source_hint 只能描述网易云音乐或 QQ 音乐，不能设置网址或授权来源。");
+  }
+  const platform = args.source_hint ?? (rawSong && legacyPlatformHint(rawSong));
+  if (platform) throw new Error(unsupportedPlatformMessage(platform));
+  const songQuery = rawSong;
+  const songArtist = args.artist === undefined ? undefined : text(args.artist, "歌手", 120);
+  if (songArtist && !songQuery) throw new Error("指定歌手时也请提供歌名。");
+  if (args.random === true && songQuery) throw new Error("已指定歌名，不能再设为随机。");
+  const random = !songQuery;
   const deliveryFormat = args.delivery_format === undefined ? "voice" : args.delivery_format;
   if (!["voice", "file", "player"].includes(deliveryFormat)) {
     throw new Error("delivery_format 必须是 voice、file 或 player。");
@@ -199,15 +215,16 @@ function buildRequest(
   const loudnessTarget = optionalBoolean(args.loudness_target, "响度对齐");
   return {
     ...(songQuery ? { songQuery } : {}),
+    ...(songArtist ? { songArtist } : {}),
     random,
     outputKind,
     ...(outputKind !== "full" ? { clipDurationSec } : {}),
     ...(clipStartSec !== undefined ? { clipStartSec } : {}),
     voiceId: voice.id,
     voiceMode: "rvc",
-    ...(songQuery && !random && state.settings.musicSite?.schema === "authorized-opensubsonic-v1" && state.settings.musicSite.qqFallback ? {
+    ...(songQuery && !random && isAutomaticMusicSite(state.settings.musicSite) && state.settings.musicSite.qqFallback ? {
       musicSiteRevision: state.settings.musicSite.revision,
-      ...(state.settings.musicSiteBackup?.schema === "authorized-opensubsonic-v1" && state.settings.musicSiteBackup.qqFallback ? {musicSiteBackupRevision:state.settings.musicSiteBackup.revision} : {}),
+      ...(isAutomaticMusicSite(state.settings.musicSiteBackup) && state.settings.musicSiteBackup.qqFallback ? {musicSiteBackupRevision:state.settings.musicSiteBackup.revision} : {}),
     } : {}),
     keySemitones: key,
     effects: { ...state.settings.effects },
@@ -218,7 +235,7 @@ function buildRequest(
     loudnessTarget: loudnessTarget ?? state.settings.loudnessTarget,
     deliverToQQ: !playerOnly,
     ...(!playerOnly ? { deliveryFormat } : {}),
-    qqTarget: targetFromSession(session),
+    qqTarget,
   };
 }
 
@@ -313,12 +330,14 @@ export function registerQQTools(
     danger: "ask",
     origin: { platform: "QQ 私聊", action: "点唱歌曲" },
     description:
-      "在有完全权限的 QQ 私聊中点歌。说“不用发到 QQ”“别发给我”“我去插件听”“只存播放器”时，必须设 delivery_format=player，即使要求整首 MP3 也只保存，不再调用其他发送工具。若是在补充上一首的要求，改用 whale_song_player_only，切勿重新点歌。普通点歌默认 voice，要求发文件用 file。song 只填歌名，随便唱时不填并设 random=true。优先找本机原曲，只有主人已开启网站点歌且点名未命中才查已设置站点。后台制作，入队后不要重复调用。",
+      "在有完全权限的 QQ 私聊中点歌。说“不用发到 QQ”“别发给我”“我去插件听”“只存播放器”时，必须设 delivery_format=player，即使要求整首 MP3 也只保存，不再调用其他发送工具。若是在补充上一首的要求，改用 whale_song_player_only，切勿重新点歌。普通点歌默认 voice，要求发文件用 file。song 必须原样保留用户点到的歌名，只填歌名，禁止翻译、改写成别名或猜测成其他文字；用户说了歌手就另填 artist；明确指定网易云音乐或 QQ 音乐时填 source_hint，不要假装能从该平台专用接口取歌。随便唱时不填歌名并设 random=true。只用本机唯一精确匹配，版本不明确就停止；只有主人已开启网站/音乐库的 QQ 点歌回退且本机确实未命中，才查已保存来源。queued 只表示请求已收到并进入原曲查找，不代表已经找到原曲、排入演唱或一定成功；入队后不要重复调用，也不要对用户说“排上了”“已经进队列了”或“唱完会送来”，只说明正在查找并核对原曲版本。",
     schema: {
       type: "object",
       additionalProperties: false,
       properties: {
-        song: { type: "string", maxLength: 120, description: "用户明确点名的歌曲名；随便唱时不填。" },
+        song: { type: "string", maxLength: 120, description: "原样保留用户点到的歌曲名，不得翻译、改写或猜测；只填歌曲名，不拼接歌手、平台或版本说明；随便唱时不填。" },
+        artist: { type: "string", maxLength: 120, description: "用户明确指定的原唱或版本歌手；不知道时不要猜。" },
+        source_hint: { type: "string", enum: ["netease", "qq_music"], description: "只在用户指定网易云音乐或 QQ 音乐时填；插件不支持从这两类站自动取曲，不会换站。" },
         random: { type: "boolean", description: "用户没点名或明确说随便唱时设为 true。" },
         kind: {
           type: "string",
@@ -365,10 +384,10 @@ export function registerQQTools(
           deliveryFormat: request.deliverToQQ ? request.deliveryFormat : "player",
           message:
             !request.deliverToQQ
-              ? "已开始制作，完成后只保存到鲸鱼歌声的成品播放器，不会自动发到 QQ。"
+              ? "已收到点歌请求，正在查找并核对原曲版本。找到合适版本后才会开始制作；完成后只保存到鲸鱼歌声的成品播放器，不会自动发到 QQ。"
               : request.deliveryFormat === "file"
-                ? "已经开始制作。完成后会自动把 MP3 音频文件发回这条 QQ 私聊；不会重复创建同一任务。"
-                : "已经开始制作。完成后会自动把语音条发回这条 QQ 私聊；不会重复创建同一任务。",
+                ? "已收到点歌请求，正在查找并核对原曲版本。找到合适版本后才会开始制作；完成后会把 MP3 音频文件发回这条 QQ 私聊，不会重复创建同一任务。"
+                : "已收到点歌请求，正在查找并核对原曲版本。找到合适版本后才会开始制作；完成后会把语音条发回这条 QQ 私聊，不会重复创建同一任务。",
           statusTool: "whale_song_status",
         };
       } catch (error) {

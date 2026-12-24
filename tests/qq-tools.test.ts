@@ -13,6 +13,7 @@ import {
 import { MemoryConfigAccess, StateRepository } from "../src/core/store.ts";
 import { JobQueue, type CoverWorker } from "../src/jobs/queue.ts";
 import { registerQQTools } from "../src/qq/tools.ts";
+import { explicitMusicSite } from "../src/sources/configured-site.ts";
 
 const logger = {
   log() {},
@@ -72,6 +73,86 @@ async function installBuiltinVoice(repo: StateRepository): Promise<void> {
     });
   });
 }
+
+test("QQ keeps song and singer separate and refuses unconfigured public platforms without queuing", async () => {
+  const repo = new StateRepository(new MemoryConfigAccess());
+  await installBuiltinVoice(repo);
+  const lifetime = new AbortController();
+  const queue = new JobQueue({
+    repo,
+    worker: { async run() { throw new Error("no real audio in this test"); } },
+    logger,
+    lifetime: lifetime.signal,
+  });
+  const { ctx, tools } = toolContext();
+  const dispose = registerQQTools(ctx, {
+    repo, queue,
+    qqHealth: async () => ({ available: true, voiceApi: true, detail: "fixture" }),
+  });
+  try {
+    const definition = tools.get("whale_song_sing")!;
+    const schema = definition.schema as {
+      additionalProperties?: boolean;
+      properties: Record<string, { maxLength?: number; description?: string }>;
+    };
+    assert.equal(schema.additionalProperties, false);
+    assert.ok(schema.properties.artist);
+    assert.ok(schema.properties.source_hint);
+    assert.equal(schema.properties.song.maxLength, 120);
+    assert.equal(schema.properties.artist.maxLength, 120);
+    assert.match(definition.description, /原样保留用户点到的歌名.*禁止翻译、改写成别名/);
+    assert.match(schema.properties.song.description ?? "", /原样保留.*不得翻译、改写或猜测/);
+    assert.match(definition.description, /queued 只表示请求已收到并进入原曲查找/);
+    for (const [args, expected] of [
+      [{ song: "海辺のテスト曲 例の歌手 网易云" }, /不能自动从.*取歌.*不会改用别的版本/],
+      [{ song: "海辺のテスト曲", artist: "例の歌手", source_hint: "netease" }, /不能自动从.*取歌.*不会改用别的版本/],
+      [{ song: "海辺のテスト曲", artist: "例の歌手", source_hint: "qq_music" }, /不能自动从.*取歌.*不会改用别的版本/],
+      [{ song: "海辺のテスト曲", artist: "例の歌手", random: true }, /不能再设为随机/],
+      [{ artist: "例の歌手" }, /指定歌手时也请提供歌名/],
+      [{ song: "海辺のテスト曲", source_hint: "kugou" }, /只能描述网易云音乐或 QQ 音乐/],
+    ] as Array<[Record<string, unknown>, RegExp]>) {
+      const response = await callTool(tools, "whale_song_sing", args, qqSession());
+      assert.equal(response.ok, false);
+      assert.match(response.message, expected);
+    }
+    const contradiction = await callTool(tools, "whale_song_sing", { song: "海辺のテスト曲", random: true }, qqSession());
+    assert.equal(contradiction.ok, false);
+    assert.equal((await repo.read()).jobs.length, 0);
+    const profile={version:1,name:"Owned fixture",documentationUrl:"https://fixture.example.net/docs",auth:"none",
+      search:{method:"GET",path:"/search",queryParam:"q",itemsPointer:"/songs",
+        fields:{id:"/id",title:"/title",artist:"/artist",downloadAllowed:"/allowed"}},
+      download:{method:"GET",path:"/tracks/{id}/audio"}};
+    const primary=explicitMusicSite("https://fixture.example.net/",true,true,false,"json-api",profile,true);
+    const backup=explicitMusicSite("https://second.example.net/",true,true,false);
+    await repo.update(s=>{s.settings.musicSite=primary;s.settings.musicSiteBackup=backup;});
+    const response = await callTool(tools, "whale_song_sing", {
+      song: "《海辺のテスト曲》", artist: "例の歌手", delivery_format: "player",
+    }, qqSession());
+    assert.equal(response.ok, true);
+    const job = (await repo.read()).jobs.find(job => job.id === response.jobId);
+    assert.equal(job?.request.songQuery, "《海辺のテスト曲》");
+    assert.equal(job?.request.songArtist, "例の歌手");
+    assert.equal(job?.request.random, false);
+    assert.equal(job?.request.musicSiteRevision,primary.revision);
+    assert.equal(job?.request.musicSiteBackupRevision,backup.revision);
+    assert.match(response.message, /已收到点歌请求.*正在查找并核对原曲版本.*找到合适版本后才会开始制作/);
+    assert.doesNotMatch(response.message, /已经开始制作|排上了|已经进队列|唱完会送来/);
+
+    await repo.update(s=>{s.settings.musicSite={...primary,qqFallback:false};
+      s.settings.musicSiteBackup={...backup,qqFallback:false};});
+    const withoutConsent = await callTool(tools, "whale_song_sing", {
+      song: "Different Fixture Song", artist: "Fixture Artist", delivery_format: "player",
+    }, qqSession());
+    assert.equal(withoutConsent.ok, true);
+    const withoutConsentJob = (await repo.read()).jobs.find(job=>job.id===withoutConsent.jobId);
+    assert.equal(withoutConsentJob?.request.songQuery,"Different Fixture Song");
+    assert.equal(withoutConsentJob?.request.musicSiteRevision,undefined);
+    assert.equal(withoutConsentJob?.request.musicSiteBackupRevision,undefined);
+  } finally {
+    dispose();
+    lifetime.abort();
+  }
+});
 
 test("partially registered QQ tools are removed when host registration fails", async () => {
   const repo = new StateRepository(new MemoryConfigAccess());

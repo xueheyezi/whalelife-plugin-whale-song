@@ -3,6 +3,7 @@
  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
  */
 import type { ExternalEnginePublicState } from "../external/types.ts";
+import type { JsonApiProfile } from "../sources/json-api.ts";
 import { NATURAL_EFFECTS, type SingingEffects } from "../audio/effects.ts";
 import { join, resolve } from "node:path";
 
@@ -40,7 +41,7 @@ export const BUILTIN_DFY_METADATA = {
   epochCount: 300,
 };
 
-export type SourceSite = "jbsou" | "opensubsonic" | "website";
+export type SourceSite = "jbsou" | "opensubsonic" | "json-api" | "website";
 export type SearchPlatform = "netease" | "qq" | "kugou" | "kuwo";
 export type SongImportSource = "upload" | "local-folder" | SourceSite;
 export type VoiceKind = "source-passthrough" | "builtin-rvc" | "custom-rvc";
@@ -79,15 +80,23 @@ export interface RuntimeSettings {
 }
 
 export interface MusicSiteSettings {
-  readonly schema: "authorized-opensubsonic-v1" | "manual-website-v1";
+  readonly schema: "authorized-opensubsonic-v1" | "authorized-json-api-v1" | "public-website-v1" | "manual-website-v1";
+  readonly apiProfile?: JsonApiProfile;
+  /** Explicit operator/API permission, independent of per-song material rights. */
+  readonly apiAuthorityConfirmed?: true;
   readonly url: string;
+  /** Selected search source for supported public website adapters. */
+  readonly provider?: SearchPlatform;
   readonly qqFallback: boolean;
   readonly studioAutoLyrics?: true;
+  /** Separate consent; a legacy studio-only permission cannot enable QQ lyric fetches. */
+  readonly qqAutoLyrics?: true;
   readonly revision: string;
 }
 
 export type MusicSiteSlot = "primary" | "backup";
-export type RedactedMusicSite = { url: string; enabled: boolean; qqFallback: boolean; credentialReady?: boolean; studioAutoLyrics?: true; mode?: "website" | "library" };
+export type RedactedMusicSite = { url: string; enabled: boolean; qqFallback: boolean; credentialReady?: boolean; studioAutoLyrics?: true; qqAutoLyrics?: true;
+  provider?: SearchPlatform; mode?: "website" | "library" | "json-api"; automatic?: boolean; apiProfile?: JsonApiProfile; apiAuthorityConfirmed?: true };
 
 export interface PluginSettings {
   musicSite?: MusicSiteSettings;
@@ -263,6 +272,8 @@ export interface CoverExecution {
 
 export interface CoverRequest {
   songQuery?: string;
+  /** Explicit artist for a named QQ request; never inferred from a platform hint. */
+  songArtist?: string;
   /** Only a newly opted-in named QQ request can use the current source. */
   musicSiteRevision?: string;
   musicSiteBackupRevision?: string;

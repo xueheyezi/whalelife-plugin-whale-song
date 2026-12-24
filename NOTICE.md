@@ -37,3 +37,15 @@ ModelScope 仓库的固定提交下载并核对大小与 SHA-256，再保存到�
 本文件不构成法律意见，也不表示第三方组件已按 AGPL 重新授权。哪些组件由运行时
 下载或由用户导入，以及各自的许可义务，见 `THIRD_PARTY_NOTICES.md` 和安装器在
 安装前展示的组件清单。
+
+## 大肥鱼角色插画
+
+界面扩展插画由 [@SSSSmallSlimeSmile](https://github.com/SSSSmallSlimeSmile) 制作并
+提供本项目集成。当前界面使用十三张独立 PNG 素材替换原来的图片引用，同时保留
+`web/assets/dafeiyu-chibi-avatar.png`、`web/assets/dafeiyu-chibi-transparent.png`
+与上游许可文件，不改变原素材的署名和权利边界。
+
+新增插画由 OpenAI 图像生成工具参考原包的角色立绘生成。眼镜、教鞭等造型参考了
+卡布奇诺ultra 的[大肥鱼小课堂 DSH](https://www.bilibili.com/video/BV1qbn16kEFh/)，
+未使用视频帧或音频作为包内素材。原版两张图片的使用确认不自动延伸到这些衍生图；
+对外发布前仍需按 `THIRD_PARTY_NOTICES.md` 核对角色来源、署名及使用许可。

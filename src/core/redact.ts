@@ -256,6 +256,7 @@ export function redactedState(
         : {}),
       request: {
         ...(request.songQuery !== undefined ? { songQuery: request.songQuery } : {}),
+        ...(request.songArtist !== undefined ? { songArtist: request.songArtist } : {}),
         ...(request.random !== undefined ? { random: request.random } : {}),
         ...(request.songId !== undefined ? { songId: request.songId } : {}),
         outputKind: request.outputKind,
@@ -306,10 +307,16 @@ export function redactedState(
       naturalEffects: { ...NATURAL_EFFECTS },
       musicSite: { url: exposePaths ? state.settings.musicSite?.url ?? "" : "",
         enabled: exposePaths && Boolean(state.settings.musicSite), qqFallback: exposePaths && Boolean(state.settings.musicSite?.qqFallback),
-        ...(exposePaths && state.settings.musicSite?.studioAutoLyrics ? {studioAutoLyrics:true as const} : {}) },
+        ...(exposePaths && state.settings.musicSite?.studioAutoLyrics ? {studioAutoLyrics:true as const} : {}),
+        ...(exposePaths && state.settings.musicSite?.qqAutoLyrics ? {qqAutoLyrics:true as const} : {}),
+        ...(exposePaths && state.settings.musicSite?.schema === "public-website-v1"
+          ? {provider:state.settings.musicSite.provider ?? "netease" as const} : {}) },
       musicSiteBackup: { url: exposePaths ? state.settings.musicSiteBackup?.url ?? "" : "",
         enabled: exposePaths && Boolean(state.settings.musicSiteBackup), qqFallback: exposePaths && Boolean(state.settings.musicSiteBackup?.qqFallback),
-        ...(exposePaths && state.settings.musicSiteBackup?.studioAutoLyrics ? {studioAutoLyrics:true as const} : {}) },
+        ...(exposePaths && state.settings.musicSiteBackup?.studioAutoLyrics ? {studioAutoLyrics:true as const} : {}),
+        ...(exposePaths && state.settings.musicSiteBackup?.qqAutoLyrics ? {qqAutoLyrics:true as const} : {}),
+        ...(exposePaths && state.settings.musicSiteBackup?.schema === "public-website-v1"
+          ? {provider:state.settings.musicSiteBackup.provider ?? "netease" as const} : {}) },
       instrumental: state.settings.instrumental,
       keepHarmony: state.settings.keepHarmony,
       eqAndDeartifact: state.settings.eqAndDeartifact,

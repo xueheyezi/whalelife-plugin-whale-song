@@ -4,7 +4,8 @@
 授权的原创材料，不改变第三方代码、二进制、模型、宿主插件、音乐服务或用户素材
 的许可。发行包不包含开发者或用户的私人音色、私人训练权重、音乐文件或大型工具
 二进制，也不包含公开“大肥鱼”声音模型的权重与索引。发行包仅随附该模型的许可、
-来源说明和作者 README，以及用于界面身份标识的两份社区鲸鱼娘 Q 版角色图片。
+来源说明和作者 README，以及用于界面身份标识的两份原始社区鲸鱼娘 Q 版角色图片
+和十三张扩展插画。
 
 安装器、组件清单或用户导入流程实际引入第三方组件时，必须同时记录并保留以下
 信息：组件名称、准确版本或提交、原始来源 URL、下载包大小与 SHA-256、许可证、
@@ -28,8 +29,8 @@ Windows x64 的 FFmpeg 9.0.2 essentials build、Python 3.11.9 embeddable runtime
 
 | 文件 | 用途 | 来源与处理 | 文件校验 |
 | --- | --- | --- | --- |
-| `web/assets/dafeiyu-chibi-avatar.png` | 品牌、音色库与侧栏的 Q 版头像 | 基于 `TreapGoGo/deepseek-whale-girl` 社区鲸鱼娘 Q 版角色设定图制作的 320×320 头像裁切；经原型集成目录原样复制到正式 Web 资源目录 | 164,009 字节；SHA-256 `dbb26e77133e809a153e9701656e4dabb16a1f82a2c5dff00a2321e5f1beaafa` |
-| `web/assets/dafeiyu-chibi-transparent.png` | 首次准备与创作室的完整透明角色立绘 | 基于同一角色设定图制作的 550×628 透明立绘；经原型集成目录原样复制到正式 Web 资源目录 | 508,789 字节；SHA-256 `f41b60b7aa4f818b62c9be2fd3185fd5a1c39399c34ad759d97b9c13d72b84b7` |
+| `web/assets/dafeiyu-chibi-avatar.png` | 保留的原始 Q 版头像素材 | 基于 `TreapGoGo/deepseek-whale-girl` 社区鲸鱼娘 Q 版角色设定图制作的 320×320 头像裁切；当前界面已改用 `dfy-*` 扩展插画，原文件继续随包保留 | 164,009 字节；SHA-256 `dbb26e77133e809a153e9701656e4dabb16a1f82a2c5dff00a2321e5f1beaafa` |
+| `web/assets/dafeiyu-chibi-transparent.png` | 保留的原始透明角色立绘 | 基于同一角色设定图制作的 550×628 透明立绘；当前界面已改用 `dfy-*` 扩展插画，原文件继续随包保留 | 508,789 字节；SHA-256 `f41b60b7aa4f818b62c9be2fd3185fd5a1c39399c34ad759d97b9c13d72b84b7` |
 
 `web/assets/UPSTREAM-LICENSE.txt` 原样保留上游仓库随附的 MIT 软件许可文本
 （Copyright (c) 2026 TreapGoGo）。该资产库为
@@ -42,6 +43,31 @@ Windows x64 的 FFmpeg 9.0.2 essentials build、Python 3.11.9 embeddable runtime
 社区开源素材单独记录，项目维护者已于 2026-12-20 确认该两张素材可用于本项目公开
 版本；该确认不将角色图片改标为 MIT 或 AGPL，也不表示 DeepSeek 官方或上游作者
 为鲸鱼歌声背书。
+
+### 大肥鱼扩展插画
+
+十三张扩展插画由 [@SSSSmallSlimeSmile](https://github.com/SSSSmallSlimeSmile) 制作
+并提供本项目集成，采用其合并包中的界面展示尺寸。插画由 OpenAI 图像生成工具参考
+原包 `web/assets/dafeiyu-chibi-transparent.png` 生成；眼镜、教鞭等造型参考了
+卡布奇诺ultra 的[大肥鱼小课堂 DSH](https://www.bilibili.com/video/BV1qbn16kEFh/)，
+未使用视频帧或音频作为包内素材。原版两张图片的使用确认不自动延伸到这些衍生图；
+对外发布前仍需核对角色来源、署名及使用许可。
+
+| 文件 | 当前用途 | 尺寸与来源 | 文件校验 |
+| --- | --- | --- | --- |
+| `web/assets/dfy-wave.png` | 侧栏品牌标识 | 176×176；作者合并包展示尺寸 | 65,087 字节；SHA-256 `2dc2e148961692b649079e7c9086976044ed4b66a02d77fcd2ac4e117b266898` |
+| `web/assets/dfy-hug.png` | 侧栏大图（非播放器页面） | 418×418；作者合并包展示尺寸 | 294,504 字节；SHA-256 `d672874d9d8137f4d4790e433c741972879cf8bfd3b1c3bd88f27b679b186254` |
+| `web/assets/dfy-listen.png` | 侧栏内置音色 | 176×176；作者合并包展示尺寸 | 65,787 字节；SHA-256 `4473f39b2e4f336ff7f2fbfa4cd338452ad7f56f9bc28217d8470400e94f6834` |
+| `web/assets/dfy-heart.png` | 首次准备 · 选择第一副声音 | 176×176；作者合并包展示尺寸 | 67,074 字节；SHA-256 `44502376f6906dc54214e918e1a0721df1361d1ae0ff4502fb4498392ebc5e9a` |
+| `web/assets/dfy-guide.png` | 首次准备 · 引导主图 | 418×418；作者合并包展示尺寸 | 299,729 字节；SHA-256 `36f8193da8ce35ac724e80f1c653cf4fb4c99e0df2c9c54819c770ac9618e755` |
+| `web/assets/dfy-ready.png` | 首次准备 · 内置音色就绪后 | 176×176；作者合并包展示尺寸 | 66,982 字节；SHA-256 `551c9607336ef9454688dfbb493e1feb1485f6eb331357e426f97b4062b4b049` |
+| `web/assets/dfy-vinyl.png` | 首次准备 · 内置音色未就绪时 | 176×176；作者合并包展示尺寸 | 68,685 字节；SHA-256 `07c2f891a002d30483be44769f873af6acb51beee496b69f309793e83b3c5126` |
+| `web/assets/dfy-sing.png` | 音色库 · 大肥鱼卡片 | 418×418；作者合并包展示尺寸 | 312,771 字节；SHA-256 `d174a8d5e4ae4ef95e803a172750dbfeba56470b4cd9dfb1e66da1a0a62ebab1` |
+| `web/assets/dfy-humming.png` | 创作室 · 可选的内置音色 | 176×176；作者合并包展示尺寸 | 69,912 字节；SHA-256 `f08812f69b7e986d424a75ed3e700c8485cc8fd4f47b21ba77bca7e0bcbb873e` |
+| `web/assets/dfy-library.png` | 音色库 · 页首 | 418×418；作者合并包展示尺寸 | 277,976 字节；SHA-256 `8ad360d20cfe1734f11319dc15bd420df1af084680ad68ef60cc381e5190df31` |
+| `web/assets/dfy-conduct.png` | 创作室 · 桌面页首 | 418×418；作者合并包展示尺寸 | 302,360 字节；SHA-256 `835d14d47d24f1a845c55fc3b0a3f8246ede8ac7e8493e08b153957543307c9c` |
+| `web/assets/dfy-icon.png` | 浏览器标签图标 | 96×96；作者合并包展示尺寸 | 18,252 字节；SHA-256 `c3fad8b3ab70628619cd8c7bc03ae311a58edd986ce57a66af0ccb09329c619f` |
+| `web/assets/dfy-trumpet.png` | 成品播放器 · 侧栏及页头 | 418×418；作者合并包展示尺寸 | 323,461 字节；SHA-256 `148026925e0cf4cf4641bf3ba691c40831a6e69f91a6350772a291f9166da399` |
 
 ## 音频、分离与训练工具
 
@@ -68,12 +94,30 @@ Windows x64 的 FFmpeg 9.0.2 essentials build、Python 3.11.9 embeddable runtime
 `weights_only=True` 校验流程中核对结构和维度后才复制到受管目录；哈希和结构校验
 不能证明第三方权重来源可信，用户仍应只导入有权的已训练模型。
 
+## 浏览器运行依赖
+
+发行包只选择 Node.js 实际需要的锁定 npm 文本文件，随插件加载；不会运行上游
+安装脚本，也不包含调试界面、类型声明、source map、浏览器二进制、原生可执行文件
+或 npm 命令行工具。`playwright-core` 只负责调用系统已安装的 Microsoft Edge，
+不下载或分发浏览器、扩展或用户 profile。
+
+| 组件 | 准确版本与用途 | 许可与随包文件 | 原始来源与源码 | 固定 npm 包校验 |
+| --- | --- | --- | --- | --- |
+| `playwright-core` | `1.66.1`；Windows 煎饼搜独立 Edge 搜索 | Apache-2.0；随包保留 `LICENSE`、`NOTICE`、`ThirdPartyNotices.txt` 以及打包文件旁的 `.LICENSE` | 包来源：https://registry.npmjs.org/playwright-core/-/playwright-core-1.66.1.tgz；源码：https://github.com/microsoft/playwright/tree/v1.66.1 | 3,275,857 字节；SHA-256 `278b23535e0c0047aba3e773dc6733320afcc029d045664ee56b6e0d272ec743` |
+| `parse5` | `7.3.0`；在主机内解析普通音乐网站返回的静态 HTML，不执行第三方脚本 | MIT；随包保留 `LICENSE` | 包来源：https://registry.npmjs.org/parse5/-/parse5-7.3.0.tgz；源码：https://github.com/inikulin/parse5 | 86,603 字节；SHA-256 `9316ca7af41da9e85071b62b9605aa0a6aaeb0463f833c29e7a331e7898f0420` |
+| `entities` | `6.0.1`；`parse5` 的锁定传递依赖 | BSD-2-Clause；随包保留 `LICENSE` | 包来源：https://registry.npmjs.org/entities/-/entities-6.0.1.tgz；源码：https://github.com/fb55/entities | 112,438 字节；SHA-256 `a4de957ab0852f6c91eae59a6000ced5a25a04f0b6e1c3062fbad732a6b5479d` |
+
+浏览器搜索只把用户在插件内输入的搜索词发送给用户明确保存的站点。独立 Edge
+profile 不继承主机日常浏览器的登录态、Cookie、扩展或个人资料。站点页面、曲目和
+歌词仍受各自服务条款与内容权利约束，上述软件许可不授予访问、下载或传播音乐的
+权利。
+
 ## 音乐来源与用户内容
 
 | 来源 | 集成方式 | 数据与权利边界 | 来源 |
 | --- | --- | --- | --- |
 | 本地文件、本地文件夹 | 主机读取用户明确选择的受支持音频 | 文件保存在用户选择的原曲目录；用户应确认自己有权处理该录音 | 无外部服务 |
-| 用户自行填写的普通音乐网站 | 地址默认留空；插件只提供打开原站及选择本地音频 / 同名 LRC 的入口 | 插件不向普通网站搜索、下载、解析网页或调用第三方接口；用户在自己的浏览器按原站规则操作 | 无默认或内置网站 |
+| 用户自行填写的普通音乐网站 | 地址默认留空；仅在用户确认有权下载后查询并导入公开音频。支持公开 GET 搜索表单、煎饼搜隔离 Edge 会话及歌曲海普通 MP3 自动流程；不做登录、付费或 DRM 绕过 | 站点改版、拒绝、验证码和授权变化都可能导致失败；插件只接受 HTTPS、同站下载或已知 CDN 音频，并验证文件格式和时长。歌词只取同一播放页明确提供的有效 LRC；站点和曲目权利独立于插件 | 由用户填写；适配器只处理公开页面与接口，不预置任何网站地址 |
 | 用户自行填写的授权音乐库 | 地址和联网开关默认空/关；支持用户授权的 Navidrome / OpenSubsonic 正式接口，不打包第三方音乐服务或曲目 | 开放 API 不代表音乐或歌词许可；服务器拒绝下载就不会下载。只提交用户的音乐库专用 API Key 至其明确选用的 HTTPS 来源；不抓取网页 | [官方接口说明](https://www.navidrome.org/docs/developers/subsonic-api/) |
 
 用户上传或导入的歌曲、长音频、训练样本、自训模型和成品始终归用户或相应权利人
@@ -82,7 +126,8 @@ Windows x64 的 FFmpeg 9.0.2 essentials build、Python 3.11.9 embeddable runtime
 
 ## 开发与测试依赖
 
-`package.json` 的开发工具不随宿主加载为运行时服务；安装包不带浏览器、网页解析器或其他 npm 运行依赖。实际安装或再分发打包产物时，应保留包内许可文件并以锁定版本清单为准：
+`package.json` 的开发工具不随宿主加载为运行时服务；运行依赖见上方「浏览器运行
+依赖」。实际安装或再分发打包产物时，应保留包内许可文件并以锁定版本清单为准：
 
 | 开发依赖 | 许可 | 官方来源 |
 | --- | --- | --- |

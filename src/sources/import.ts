@@ -7,6 +7,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { link, mkdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
+import { matchesNamedFilename, matchesNamedSong } from "./named-song.ts";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import {
@@ -54,6 +55,11 @@ export type AcquireQueryOptions = {
   destinationDir: string;
   localDirectory?: string;
   signal?: AbortSignal;
+  /** Only for a named QQ request. Paths are matched against the scanned, allowed directory. */
+  qqMatch?: {
+    artist?: string;
+    records: readonly { localPath: string; title: string; artist: string; sha256: string }[];
+  };
 };
 
 /**
@@ -112,6 +118,34 @@ export class SongSource {
     options.signal?.throwIfAborted();
     if (options.localDirectory) {
       const localSongs = await this.scanLocal(options.localDirectory);
+      if (options.qqMatch) {
+        const criteria = { title: query, artist: options.qqMatch.artist };
+        const pathKey = (path: string) => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
+        const byPath = new Map(options.qqMatch.records.map(record => [pathKey(record.localPath), record]));
+        const hits = localSongs.flatMap(local => {
+          const record = byPath.get(pathKey(local.hostPath));
+          // Only remove a managed suffix that agrees with saved content identity.
+          const suffix = record && /^[a-f0-9]{64}$/u.test(record.sha256) ? "-" + record.sha256 : undefined;
+          const stem = suffix && local.name.endsWith(suffix) ? local.name.slice(0, -suffix.length) : local.name;
+          if (record ? matchesNamedSong(criteria, record.title, record.artist) ||
+                       (!record.artist && !!criteria.artist && matchesNamedFilename(criteria, stem)) :
+                       matchesNamedFilename(criteria, stem)) return [{ local, record }];
+          return [];
+        });
+        if (hits.length > 1) {
+          throw new SourceError("ambiguous", "本地曲库有多个符合的版本，没有替你选。请说明歌手，或在「创作室」选中具体原曲。");
+        }
+        const hit = hits[0];
+        if (hit && await this.#validLocalAudio(hit.local, options.signal)) {
+          const published = await this.#copyLocal(hit.local, options.destinationDir, {
+            signal: options.signal, title: hit.record?.title ?? (criteria.artist ? criteria.title : undefined),
+            artist: hit.record?.artist || criteria.artist, expectedSha256: hit.record?.sha256,
+          });
+          return { asset: published.asset, matched: "local", reused: published.reused };
+        }
+        const wanted = options.qqMatch.artist ? query + " / " + options.qqMatch.artist : query;
+        throw new SourceError("not_found", "本地曲库未找到「" + wanted + "」的精确匹配；不会使用相似歌名或其他歌手的版本。请在「创作室」导入有权使用的原曲。");
+      }
       const excluded = new Set<string>();
       while (true) {
         const hit = findBestLocalSong(
@@ -187,7 +221,7 @@ export class SongSource {
         extension: audio.extension, mime: audio.mime,
       }, destination, options.signal);
       asset.downloadedFromSite = true;
-      if (result.provider !== "opensubsonic") asset.legacyWebImport = true;
+      if (result.provider !== "opensubsonic" && result.provider !== "json-api") asset.legacyWebImport = true;
       asset.durationSec ??= result.durationSec;
       return asset;
     } finally {
@@ -198,7 +232,7 @@ export class SongSource {
   async #copyLocal(
     local: LocalSong,
     destinationDir: string,
-    options: { signal?: AbortSignal; title?: string; artist?: string },
+    options: { signal?: AbortSignal; title?: string; artist?: string; expectedSha256?: string },
   ): Promise<{ asset: SongAsset; reused: boolean }> {
     ensureSignalOpen(options.signal);
     if (local.bytes > this.#maxLocalBytes) {
@@ -235,6 +269,10 @@ export class SongSource {
       throw new SourceError("storage", "无法复制选择的音频文件。", { cause: error });
     }
     const sha256 = hash.digest("hex");
+    if (options.expectedSha256 && sha256 !== options.expectedSha256) {
+      await unlink(temp).catch(() => {});
+      throw new SourceError("changed", "已保存的原曲文件发生变化；请在「创作室」重新导入并选择正确版本。");
+    }
     let title = (options.title ?? local.name).trim() || local.name;
     while (title.length > 65 && title.endsWith("-" + sha256)) title = title.slice(0, -65);
     const stem = sanitizeFileStem(title, local.name);

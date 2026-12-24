@@ -28,7 +28,10 @@ import {
 } from "../src/core/model.ts";
 import { MemoryConfigAccess, StateRepository } from "../src/core/store.ts";
 import type { JobQueue } from "../src/jobs/queue.ts";
-import type { CoverCoordinator } from "../src/pipeline/coordinator.ts";
+import { CoverCoordinator } from "../src/pipeline/coordinator.ts";
+import { explicitMusicSite } from "../src/sources/configured-site.ts";
+import { JsonApiClient } from "../src/sources/json-api.ts";
+import { SongSource } from "../src/sources/import.ts";
 import type { UploadStore } from "../src/web/uploads.ts";
 import {
   WhaleSongActions,
@@ -1328,6 +1331,99 @@ test("delete-track restores the artifact directory when saving state fails", asy
   assert.deepEqual(await readdir(exportsRoot), [trackId]);
 });
 
+test("generic API action requires separate authority, keeps profiles host-only, and never persists Bearer secrets", async()=>{
+  const h=harness();
+  const accepted:string[]=[];
+  Object.assign(h.coordinator, {
+    setMusicCredential(_revision:string,_url:string,key:string){accepted.push(key);},
+    configuredMusicReady(){return true;},
+    canReuseMusicCredential(){return false;},
+    async searchConfiguredMusicSources(){throw new Error("do not connect during save");},
+  });
+  const actions=actionHarness(h.repo,h);
+  const profile={version:1,name:"Owned application source",documentationUrl:"https://fixture.example.net/docs",
+    auth:"bearer",search:{method:"GET",path:"/api/search",queryParam:"q",itemsPointer:"/songs",
+      fields:{id:"/id",title:"/title",artist:"/artist",downloadAllowed:"/allowed"}},
+    download:{method:"GET",path:"/api/{id}/download"}};
+  const secret="private-fixture-token-012345";
+  const config={mode:"json-api",url:"https://fixture.example.net/",confirmed:true,qqFallback:false,
+    studioLyricsConsent:false,apiProfile:JSON.stringify(profile),apiKey:secret};
+  await assert.rejects(actions.action("save-music-site",config,LOCAL),/确认/);
+  assert.equal(accepted.length,0);
+  await assert.rejects(actions.action("save-music-site",{...config,apiAuthorityConfirmed:true},REMOTE),/主机/);
+  await assert.rejects(actions.action("save-music-site",{...config,apiAuthorityConfirmed:true,apiProfile:"bad JSON"},LOCAL));
+  await actions.action("save-music-site",{...config,apiAuthorityConfirmed:true},LOCAL);
+  assert.equal(accepted[0],secret);
+  const host=(await actions.state(LOCAL)).config.musicSite;
+  assert.equal(host.mode,"json-api");assert.deepEqual(host.apiProfile,profile);assert.equal(host.apiAuthorityConfirmed,true);
+  const remote=(await actions.state(REMOTE)).config.musicSite;
+  assert.equal(remote.url,"");assert.equal(remote.apiProfile,undefined);assert.equal(remote.apiAuthorityConfirmed,undefined);
+  assert.equal(JSON.stringify(await h.repo.read()).includes(secret),false);
+  assert.equal(JSON.stringify(host).includes(secret),false);
+  await assert.rejects(actions.action("save-music-site",{...config,apiAuthorityConfirmed:true,apiKey:undefined,
+    apiProfile:JSON.stringify({...profile,search:{...profile.search,path:"/api/changed"}})},LOCAL),/API Key/);
+  assert.equal(accepted.length,1);
+  const noAuth={...profile,auth:"none"};
+  await assert.rejects(actions.action("save-music-site",{...config,apiAuthorityConfirmed:true,apiProfile:JSON.stringify(noAuth)},LOCAL),/不接受密钥/);
+  await actions.action("save-music-site",{...config,apiAuthorityConfirmed:true,apiProfile:JSON.stringify(noAuth),apiKey:""},LOCAL);
+  assert.equal(accepted[1],"");
+  assert.equal((await h.repo.read()).settings.musicSite?.apiProfile?.auth,"none");
+});
+
+test("generic API Studio search locks the requested artist, downloads one exact result, and binds only its lyrics", async t=>{
+  const root=await mkdtemp(path.join(tmpdir(),"whale-song-json-actions-"));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const audio=Buffer.alloc(4096);audio.write("RIFF");audio.write("WAVE",8);
+  const profile={version:1,name:"Owned fixture",documentationUrl:"https://fixture.example.net/docs",auth:"none",
+    search:{method:"GET",path:"/api/search",queryParam:"q",artistParam:"artist",itemsPointer:"/items",
+      fields:{id:"/id",title:"/title",artist:"/artist",durationSec:"/seconds",downloadAllowed:"/allowed",lyricsAvailable:"/lyrics"}},
+    download:{method:"GET",path:"/api/tracks/{id}/audio"},
+    lyrics:{method:"GET",path:"/api/tracks/{id}/lyrics",format:"lrc"},
+  };
+  const calls:string[]=[];
+  const client=new JsonApiClient({resolve:async()=>[{address:"8.8.8.8",family:4}],transportForTests:async req=>{
+    const url=req.target.url;calls.push(url.pathname);
+    assert.equal(req.headers.Authorization,undefined);
+    if(url.pathname==="/api/search"){
+      assert.equal(url.searchParams.get("q"),"Fixture Song");
+      assert.equal(url.searchParams.get("artist"),"Fixture Artist");
+      return {status:200,headers:{"content-type":"application/json"},body:Buffer.from(JSON.stringify({items:[
+        {id:"cover",title:"Fixture Song",artist:"Other Artist",seconds:42,allowed:true,lyrics:true},
+        {id:"original",title:"Fixture Song",artist:"Fixture Artist",seconds:42,allowed:true,lyrics:true},
+      ]}))};
+    }
+    if(url.pathname==="/api/tracks/original/audio")return {status:200,headers:{"content-type":"audio/wav"},body:audio};
+    if(url.pathname==="/api/tracks/original/lyrics")return {status:200,headers:{"content-type":"text/plain"},
+      body:Buffer.from("[00:00.00]fixture line\n[00:02.00]second line")};
+    throw Error("unexpected path "+url.pathname);
+  }});
+  const repo=new StateRepository(new MemoryConfigAccess());
+  await repo.update(state=>{state.settings.directories.songs=root;});
+  const coordinator=new CoverCoordinator({repo,dataRoot:root,jsonMusicSite:client,source:new SongSource()});
+  const actions=new WhaleSongActions({repo,queue:{} as JobQueue,uploads:{} as UploadStore,coordinator,
+    health:async()=>({components:[],onboardingComplete:true,qq:{available:false,voiceApi:false,fileApi:false,detail:"offline"}})});
+  const call=(action:string,body:Record<string,unknown>,remote=false)=>actions.action(action,body,{remote});
+  await call("save-music-site",{mode:"json-api",url:"https://fixture.example.net/",confirmed:true,qqFallback:false,
+    studioLyricsConsent:true,apiProfile:JSON.stringify(profile),apiAuthorityConfirmed:true,apiKey:""});
+  const search=await call("search-music-site",{query:"Fixture Song",artist:"Fixture Artist"}) as {
+    sourceSlot:string;results:Array<{id:string;artist:string;sourceMode:string;autoLyrics:boolean;durationSec?:number}>;
+  };
+  assert.equal(search.sourceSlot,"primary");
+  assert.equal(search.results.length,1);
+  assert.equal(search.results[0].artist,"Fixture Artist");
+  assert.equal(search.results[0].sourceMode,"json-api");
+  assert.equal(search.results[0].autoLyrics,true);
+  assert.equal(search.results[0].durationSec,42);
+  const imported=await call("import-music-site",{resultId:search.results[0].id,confirmed:true}) as {id:string;lyricStatus?:string};
+  assert.equal(imported.lyricStatus,"saved");
+  const song=(await repo.read()).songs.find(row=>row.id===imported.id);
+  assert.equal(song?.source,"json-api");
+  assert.equal(song?.artist,"Fixture Artist");
+  assert.deepEqual(song?.attachedLyrics?.rows,[{ms:0,text:"fixture line"},{ms:2000,text:"second line"}]);
+  assert.deepEqual(await readFile(song!.localPath!),audio);
+  assert.deepEqual(calls,["/api/search","/api/tracks/original/audio","/api/tracks/original/lyrics"]);
+});
+
 test("site companion requires independent permission; a refused lyric does not lose saved audio",async ()=>{
   const h=harness();
   const calls: string[]=[];
@@ -1410,30 +1506,92 @@ test("backup has separate local consent and cannot reuse primary API Key; cleari
   assert.equal((await h.repo.read()).settings.musicSiteBackup,undefined);
 });
 
-test("ordinary sources are data-only bookmarks; an authorized backup needs an explicit Studio search",async()=>{
+test("legacy manual websites require re-saving while saved public websites search without an API Key",async()=>{
   const h=harness(), actions=actionHarness(h.repo,h);
-  const ordinary={mode:"website",url:"https://music.example.net/",confirmed:true,qqFallback:false};
+  const legacyBase=explicitMusicSite("https://legacy.example.net/",true,false,false,"website");
+  await h.repo.update(state=>{state.settings.musicSite={
+    ...legacyBase,schema:"manual-website-v1",qqFallback:false,
+  };});
   const backup={slot:"backup",mode:"library",url:"https://authorized.example.net/",confirmed:true,qqFallback:false,apiKey:"fixture-backup-key-000019"};
   const calls:string[]=[];
   Object.assign(h.coordinator,{
-    async searchConfiguredMusicSources(){calls.push("unwanted");throw new Error("unexpected");},
+    async searchConfiguredMusicSources(query:string,revision:string,_signal:AbortSignal,
+      selection?:{artist?:string;exact?:true;allowPreview?:boolean}){
+      const site=(await h.repo.read()).settings.musicSite!;
+      assert.equal(revision,site.revision);
+      calls.push(`primary:${query}:${selection?.artist ?? ""}`);
+      return {site,slot:"primary" as const,checked:["primary"] as const,songs:[{
+        id:"website-other",title:"别的曲",artist:"合成歌手",provider:"website" as const,
+        page:1,sourceIndex:0,downloadUrl:"",pageUrl:"https://music.example.net/play/other",durationSec:42,
+      },{
+        id:"website-fixture",title:"测试曲",artist:"合成歌手",provider:"website" as const,
+        page:1,sourceIndex:0,downloadUrl:"",pageUrl:"https://music.example.net/play/1",durationSec:42,
+        mayHaveCompanion:true,
+      }]};
+    },
     async searchConfiguredMusic(query:string,_provider:string,revision:string){
       assert.equal(revision,(await h.repo.read()).settings.musicSiteBackup?.revision);
-      calls.push(query); return [];
+      calls.push(`backup:${query}`); return [];
     },
   });
-  await assert.rejects(actions.action("save-music-site",{...ordinary,qqFallback:true},LOCAL),/手动导入/);
-  await assert.rejects(actions.action("save-music-site",{...ordinary,studioLyricsConsent:true},LOCAL),/手动导入/);
-  await actions.action("save-music-site",ordinary,LOCAL);
-  assert.equal((await actions.state(LOCAL)).config.musicSite.url,ordinary.url);
   await actions.action("save-music-site",backup,LOCAL);
-  await assert.rejects(actions.action("search-music-site",{query:"fixture"},LOCAL),/手动导入/);
+  await assert.rejects(actions.action("search-music-site",{query:"fixture"},LOCAL),/旧版普通网站.*重新保存/);
   assert.deepEqual(calls,[]);
   const answer=await actions.action("search-music-site",{query:"fixture",slot:"backup"},LOCAL);
   assert.deepEqual(answer,{sourceSlot:"backup",results:[]});
-  assert.deepEqual(calls,["fixture"]);
+  assert.deepEqual(calls,["backup:fixture"]);
   await assert.rejects(actions.action("search-music-site",{query:"fixture",slot:"backup"},{remote:true}),/主机/);
+  const ordinary={mode:"website",provider:"qq",url:"https://music.example.net/",confirmed:true,
+    qqFallback:false,studioLyricsConsent:false,qqLyricsConsent:true};
+  await assert.rejects(actions.action("save-music-site",ordinary,LOCAL),/需同时允许 QQ 点歌搜索网站/);
+  await assert.rejects(actions.action("save-music-site",{...ordinary,qqFallback:true,provider:"unknown"},LOCAL),/音源/);
+  await actions.action("save-music-site",{...ordinary,qqFallback:true,studioLyricsConsent:true},LOCAL);
+  const settings=(await h.repo.read()).settings;
+  assert.equal(settings.musicSite?.schema,"public-website-v1");
+  assert.equal(settings.musicSite?.provider,"qq");
+  assert.equal(settings.musicSite?.qqFallback,true);
+  assert.equal(settings.musicSite?.studioAutoLyrics,true);
+  assert.equal(settings.musicSite?.qqAutoLyrics,true);
+  const host=(await actions.state(LOCAL)).config.musicSite;
+  assert.equal(host.mode,"website");
+  assert.equal(host.automatic,true);
+  assert.equal(host.credentialReady,true);
   assert.equal((await actions.state({remote:true})).config.musicSite.url,"");
   assert.equal((await actions.state({remote:true})).config.musicSiteBackup.url,"");
-  await assert.rejects(actions.action("import-music-site",{resultId:"12345678-1234-4567-89ab-0123456789ab",confirmed:true,interactive:true},LOCAL),/手动导入/);
+  const publicSearch=await actions.action("search-music-site",{query:"测试曲",artist:"合成歌手"},LOCAL) as {
+    sourceSlot:string;results:Array<{sourceMode:string;autoLyrics:boolean;artist:string;durationSec?:number}>;
+  };
+  assert.equal(publicSearch.sourceSlot,"primary");
+  assert.equal(publicSearch.results.length,1);
+  assert.equal(publicSearch.results[0]?.sourceMode,"website");
+  assert.equal(publicSearch.results[0]?.autoLyrics,true);
+  assert.equal(publicSearch.results[0]?.artist,"合成歌手");
+  assert.equal(publicSearch.results[0]?.durationSec,42);
+  assert.deepEqual(calls,["backup:fixture","primary:测试曲:合成歌手"]);
+
+  const backupSearch=await actions.action("search-music-site",
+    {query:"测试曲",artist:"合成歌手",slot:"backup"},LOCAL);
+  assert.deepEqual(backupSearch,{sourceSlot:"backup",results:[]});
+  assert.deepEqual(calls,["backup:fixture","primary:测试曲:合成歌手","backup:测试曲"]);
+
+  const aliasCalls:string[]=[];
+  Object.assign(h.coordinator,{
+    async searchConfiguredMusicSources(query:string,_revision:string,_signal:AbortSignal,selection?:{artist?:string}){
+      aliasCalls.push(`alias:${query}:${selection?.artist ?? ""}`);
+      const site=(await h.repo.read()).settings.musicSite!;
+      return {site,slot:"primary" as const,checked:["primary"] as const,songs:[{
+        id:"yorushika-other",title:"惑い",artist:"ヨルシカ",provider:"website" as const,
+        page:1,sourceIndex:0,downloadUrl:"",pageUrl:"https://music.example.net/play/2",durationSec:180,
+      },{
+        id:"yorushika-alias",title:"アポリア",artist:"ヨルシカ",provider:"website" as const,
+        page:1,sourceIndex:0,downloadUrl:"",pageUrl:"https://music.example.net/play/3",durationSec:180,
+      }]};
+    },
+  });
+  const aliasSearch=await actions.action("search-music-site",{query:"困惑",artist:"夜鹿"},LOCAL) as {
+    results:Array<{title:string;artist:string}>;
+  };
+  assert.deepEqual(aliasSearch.results.map(result=>[result.title,result.artist]),[["アポリア","ヨルシカ"]]);
+  assert.deepEqual(calls,["backup:fixture","primary:测试曲:合成歌手","backup:测试曲"]);
+  assert.deepEqual(aliasCalls,["alias:困惑:夜鹿"]);
 });

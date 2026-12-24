@@ -4,8 +4,10 @@
  */
 import { lyricsForOutput, readEmbeddedLyrics, type EmbeddedLyrics } from "../sources/embedded-lyrics.ts";
 import { OpenSubsonicClient } from "../sources/opensubsonic.ts";
-import { musicSiteForRevision } from "../sources/configured-site.ts";
-import { rankRemoteSongs } from "../sources/remote-media.ts";
+import { JsonApiClient } from "../sources/json-api.ts";
+import { WebsiteClient } from "../sources/public-website.ts";
+import { isAutomaticMusicSite, musicSiteForRevision, providerForMusicSite, type AutomaticMusicSite } from "../sources/configured-site.ts";
+import { legacyPlatformHint, matchesNamedSong, namedSongTitle, unsupportedPlatformMessage } from "../sources/named-song.ts";
 import type { MusicProvider, RemoteSong } from "../sources/types.ts";
 import { singingEffects } from "../audio/effects.ts";
 import { createHash } from "node:crypto";
@@ -92,6 +94,9 @@ export type CoverCoordinatorOptions = {
   musicSite?: Pick<OpenSubsonicClient, "search" | "download"> & Partial<Pick<OpenSubsonicClient,
     "downloadIssuedLyrics" | "probeDuration" | "setCredential" | "clearCredential" | "canReuseCredential" | "reuseCredential" | "ready">>;
   backupMusicSite?: CoverCoordinatorOptions["musicSite"];
+  jsonMusicSite?: JsonApiClient;
+  backupJsonMusicSite?: JsonApiClient;
+  website?: WebsiteClient;
   runner?: ProcessRunner;
   random?: () => number;
   external?: ExternalCoverRunner;
@@ -128,6 +133,9 @@ export class CoverCoordinator implements CoverWorker {
   readonly #source: SongSource;
   readonly #musicSite: NonNullable<CoverCoordinatorOptions["musicSite"]>;
   readonly #backupMusicSite: NonNullable<CoverCoordinatorOptions["musicSite"]>;
+  readonly #jsonMusicSite: JsonApiClient;
+  readonly #backupJsonMusicSite: JsonApiClient;
+  readonly #website: WebsiteClient;
   readonly #runner: ProcessRunner;
   readonly #random: () => number;
   readonly #external: ExternalCoverRunner | undefined;
@@ -145,6 +153,9 @@ export class CoverCoordinator implements CoverWorker {
     this.#repo = options.repo;
     this.#musicSite = options.musicSite ?? new OpenSubsonicClient();
     this.#backupMusicSite = options.backupMusicSite ?? new OpenSubsonicClient();
+    this.#jsonMusicSite = options.jsonMusicSite ?? new JsonApiClient();
+    this.#backupJsonMusicSite = options.backupJsonMusicSite ?? new JsonApiClient();
+    this.#website = options.website ?? new WebsiteClient();
     this.#dataRoot = resolve(options.dataRoot);
     this.#pipeline = options.pipeline ?? new CoverPipeline();
     this.#runner = options.runner ?? new ProcessRunner();
@@ -737,74 +748,129 @@ export class CoverCoordinator implements CoverWorker {
   }
 
   #musicClient(slot: MusicSiteSlot) { return slot === "backup" ? this.#backupMusicSite : this.#musicSite; }
+  #jsonClient(slot: MusicSiteSlot) { return slot === "backup" ? this.#backupJsonMusicSite : this.#jsonMusicSite; }
 
-  configuredMusicReady(revision: string, slot: MusicSiteSlot = "primary"): boolean { return this.#musicClient(slot).ready?.(revision) ?? true; }
-  canReuseMusicCredential(revision: string, url: string, slot: MusicSiteSlot = "primary"): boolean {
-    return this.#musicClient(slot).canReuseCredential?.(revision,url) ?? false;
+  configuredMusicReady(revision: string, slot: MusicSiteSlot = "primary", site?: AutomaticMusicSite): boolean {
+    return site?.schema === "public-website-v1"
+      ? site.revision === revision
+      : site?.schema === "authorized-json-api-v1"
+      ? (site.revision===revision && (site.apiProfile.auth === "none" || this.#jsonClient(slot).ready(revision)))
+      : this.#musicClient(slot).ready?.(revision) ?? true;
   }
-  setMusicCredential(revision: string, url: string, key: string, slot: MusicSiteSlot = "primary") {
-    this.#musicClient(slot).setCredential?.(revision,url,key);
+  canReuseMusicCredential(revision: string, url: string, slot: MusicSiteSlot = "primary", site?: AutomaticMusicSite): boolean {
+    if (site?.schema === "public-website-v1") return false;
+    return site?.schema === "authorized-json-api-v1"
+      ? this.#jsonClient(slot).canReuseCredential(revision,url,site.apiProfile)
+      : this.#musicClient(slot).canReuseCredential?.(revision,url) ?? false;
   }
-  reuseMusicCredential(previous: string, revision: string, url: string, slot: MusicSiteSlot = "primary") {
-    this.#musicClient(slot).reuseCredential?.(previous,revision,url);
+  setMusicCredential(revision: string, url: string, key: string, slot: MusicSiteSlot = "primary", site?: AutomaticMusicSite) {
+    if (site?.schema === "public-website-v1") {
+      this.#musicClient(slot).clearCredential?.();
+      this.#jsonClient(slot).clearCredential();
+    } else if (site?.schema === "authorized-json-api-v1") {
+      this.#musicClient(slot).clearCredential?.();
+      this.#jsonClient(slot).setCredential(revision,url,key,site.apiProfile);
+    } else {
+      this.#jsonClient(slot).clearCredential();
+      this.#musicClient(slot).setCredential?.(revision,url,key);
+    }
   }
-  clearMusicCredential(slot: MusicSiteSlot = "primary") { this.#musicClient(slot).clearCredential?.(); }
+  reuseMusicCredential(previous: string, revision: string, url: string, slot: MusicSiteSlot = "primary", site?: AutomaticMusicSite) {
+    if (site?.schema === "public-website-v1") {
+      this.#musicClient(slot).clearCredential?.();
+      this.#jsonClient(slot).clearCredential();
+    } else if (site?.schema === "authorized-json-api-v1") {
+      this.#musicClient(slot).clearCredential?.();
+      this.#jsonClient(slot).reuseCredential(previous,revision,url,site.apiProfile);
+    } else {
+      this.#jsonClient(slot).clearCredential();
+      this.#musicClient(slot).reuseCredential?.(previous,revision,url);
+    }
+  }
+  clearMusicCredential(slot: MusicSiteSlot = "primary") {
+    this.#musicClient(slot).clearCredential?.();
+    this.#jsonClient(slot).clearCredential();
+  }
 
   async downloadConfiguredCompanion(song: RemoteSong, revision: string, signal: AbortSignal): Promise<EmbeddedLyrics | undefined> {
-    const {client}=await this.#configuredSite(revision);
-    const lyrics = await client.downloadIssuedLyrics?.(song,signal,revision);
+    const {client,site}=await this.#configuredSite(revision);
+    if (!configuredSongProviderMatches(site,song.provider)) throw new SourceError("unsupported_site","原曲来源已更改，请重新选择。");
+    const lyrics = site.schema === "public-website-v1"
+      ? await this.#website.companion(site.url,song,signal)
+      : await client!.downloadIssuedLyrics?.(song,signal,revision);
     await this.#configuredSite(revision);
     return lyrics;
   }
 
-  async searchConfiguredMusic(query: string, _provider: MusicProvider, revision: string, signal: AbortSignal) {
-    const {client}=await this.#configuredSite(revision);
-    const result = await client.search(query, { provider:"opensubsonic", signal, revision });
+  async searchConfiguredMusic(query: string, _provider: MusicProvider, revision: string, signal: AbortSignal, artist?: string) {
+    const {client,site}=await this.#configuredSite(revision);
+    const options={provider:providerForMusicSite(site),signal,revision,artist};
+    const result = site.schema === "public-website-v1"
+      ? await this.#website.search(site.url,query,signal,site.provider ?? "netease",artist)
+      : await client!.search(query, options);
     await this.#configuredSite(revision);
     return result;
   }
 
   async searchConfiguredMusicSources(query: string, primaryRevision: string, signal: AbortSignal,
-      selection?: { qq: true; backupRevision: string | undefined }) {
+      selection?: { qq?: true; backupRevision?: string; artist?: string; exact?: true; allowPreview?: boolean }) {
     const first = await this.#configuredSite(primaryRevision);
     if (first.slot !== "primary") throw new SourceError("unsupported_site","请先保存主来源。");
     const backup = first.state.settings.musicSiteBackup;
-    const mayUseBackup = backup?.schema === "authorized-opensubsonic-v1" &&
-      (!selection || (backup.qqFallback && selection.backupRevision === backup.revision)) &&
-      this.configuredMusicReady(backup.revision,"backup");
+    const mayUseBackup = isAutomaticMusicSite(backup) &&
+      (!selection?.qq || (backup.qqFallback && selection.backupRevision === backup.revision)) &&
+      this.configuredMusicReady(backup.revision,"backup",backup);
+    const checked: Array<"primary" | "backup"> = [];
     let songs: RemoteSong[];
+    checked.push("primary");
     try {
-      songs = await this.searchConfiguredMusic(query,"opensubsonic",primaryRevision,signal);
-      if (songs.length || !mayUseBackup) return {site:first.site, slot:first.slot, songs};
+      songs = await this.searchConfiguredMusic(query,providerForMusicSite(first.site),primaryRevision,signal,selection?.artist);
+      const enoughResults = selection?.exact
+        ? songs.some(song => configuredSongProviderMatches(first.site,song.provider) &&
+            matchesExactConfiguredSong(query,selection.artist,song,selection.allowPreview === true))
+        : songs.length > 0;
+      if (enoughResults || !mayUseBackup) return {site:first.site, slot:first.slot, songs, checked};
     } catch (error) {
       if (!mayUseBackup || !(error instanceof SourceError && error.code === "search_unavailable")) throw error;
     }
     signal.throwIfAborted();
     const current = await this.#configuredSite(primaryRevision);
-    if (!backup || current.state.settings.musicSiteBackup?.revision !== backup.revision) {
+    if (!isAutomaticMusicSite(backup) || current.state.settings.musicSiteBackup?.revision !== backup.revision) {
       throw new SourceError("unsupported_site","备选来源已更改，请重新搜索。");
     }
-    songs = await this.searchConfiguredMusic(query,"opensubsonic",backup.revision,signal);
+    checked.push("backup");
+    songs = await this.searchConfiguredMusic(query,providerForMusicSite(backup),backup.revision,signal,selection?.artist);
     await this.#configuredSite(primaryRevision);
-    return {site:backup, slot:"backup" as const, songs};
+    return {site:backup, slot:"backup" as const, songs, checked};
   }
 
   async measureConfiguredSong(song: RemoteSong, revision: string, signal: AbortSignal) {
-    const {client}=await this.#configuredSite(revision);
-    return client.probeDuration?.(song,{signal,revision});
+    const {client,site}=await this.#configuredSite(revision);
+    if (!configuredSongProviderMatches(site,song.provider)) throw new SourceError("unsupported_site","原曲来源已更改，请重新选择。");
+    return site.schema === "public-website-v1"
+      ? this.#website.duration(site.url,song,signal)
+      : client!.probeDuration?.(song,{signal,revision});
   }
 
-  async importConfiguredMusic(song: RemoteSong, revision: string, signal: AbortSignal): Promise<SongAsset> {
-    const {state,client}=await this.#configuredSite(revision);
+  async importConfiguredMusic(
+    song: RemoteSong,
+    revision: string,
+    signal: AbortSignal,
+    options: {lyrics?:boolean} = {},
+  ): Promise<SongAsset> {
+    const {state,client,site}=await this.#configuredSite(revision);
+    if (!configuredSongProviderMatches(site,song.provider)) throw new SourceError("unsupported_site","原曲来源已更改，请重新选择。");
     if (!state.settings.directories.songs) throw new JobError("directories", "请先选择原曲保存目录。");
     const destination = (await ensureWritableDirectory(state.settings.directories.songs)).path;
     await this.#configuredSite(revision);
-    const audio = await client.download(song, { signal, revision, maxBytes:state.settings.maxDownloadBytes });
+    const audio = site.schema === "public-website-v1"
+      ? await this.#website.download(site.url,song,signal,state.settings.maxDownloadBytes,{lyrics:options.lyrics===true})
+      : await client!.download(song, { signal, revision, maxBytes:state.settings.maxDownloadBytes });
     await this.#configuredSite(revision);
     const asset = await this.#source.importDownloadedAudio(song, audio, destination, {
       signal, maxBytes: state.settings.maxDownloadBytes,
     });
-    await this.#recordSong(asset, "opensubsonic");
+    await this.#recordSong(asset, providerForMusicSite(site));
     return asset;
   }
 
@@ -812,8 +878,21 @@ export class CoverCoordinator implements CoverWorker {
     const state = await this.#repo.read();
     const source = musicSiteForRevision(state.settings,revision);
     if (!source) throw new SourceError("unsupported_site", "请先保存网站地址，或在更改地址后重新搜索。");
-    if (source.site.schema !== "authorized-opensubsonic-v1") throw new SourceError("unsupported_site", "普通网站只支持打开原站并手动导入。");
-    return {state,...source,client:this.#musicClient(source.slot)};
+    const site=source.site;
+    if (!isAutomaticMusicSite(site)) throw new SourceError("unsupported_site", "旧版普通网站只支持手动打开原站；请重新保存网站地址以启用搜索下载。");
+    if (site.schema === "public-website-v1") {
+      return {state,slot:source.slot,site,client:undefined};
+    }
+    if (site.schema === "authorized-json-api-v1") {
+      const client=this.#jsonClient(source.slot);
+      // A public, explicitly approved no-auth endpoint needs no persisted secret.
+      // Recreate only its validated session locally when the host restarts.
+      if (site.apiProfile.auth === "none" && !client.ready(revision)) {
+        client.setCredential(revision,site.url,"",site.apiProfile);
+      }
+      return {state,slot:source.slot,site,client};
+    }
+    return {state,slot:source.slot,site,client:this.#musicClient(source.slot)};
   }
 
   async acquireForAction(
@@ -896,26 +975,45 @@ export class CoverCoordinator implements CoverWorker {
           signal,
         });
       }
+      const qqNamed = request.qqTarget?.channel === "qq";
+      const platform = qqNamed ? legacyPlatformHint(request.songQuery) : undefined;
+      if (platform) throw new SourceError("unsupported_site", unsupportedPlatformMessage(platform));
+      const query = qqNamed ? namedSongTitle(request.songQuery) : request.songQuery;
       try {
         return await this.#source.findOrAcquire({
-          query: request.songQuery, destinationDir: destination, localDirectory: destination, signal,
+          query, destinationDir: destination, localDirectory: destination, signal,
+          ...(qqNamed ? { qqMatch: { artist: request.songArtist, records: state.songs } } : {}),
         });
       } catch (error) {
         const site = settings.musicSite;
-        if (!(error instanceof SourceError && error.code === "not_found") || request.qqTarget?.channel !== "qq" ||
-            site?.schema !== "authorized-opensubsonic-v1" || !site.qqFallback || request.musicSiteRevision !== site.revision) throw error;
-        const source = await this.searchConfiguredMusicSources(request.songQuery,site.revision,signal,
-          {qq:true,backupRevision:request.musicSiteBackupRevision});
-        const hits = source.songs;
-        const normalise = (value: string) => value.normalize("NFKC").trim().toLocaleLowerCase();
-        const exactMatches = rankRemoteSongs(request.songQuery, hits).filter(song =>
-          [song.title, `${song.title} ${song.artist}`, `${song.title} - ${song.artist}`,
-            `${song.artist} ${song.title}`, `${song.artist} - ${song.title}`].some(
-            text => normalise(text) === normalise(request.songQuery!)) &&
-          (song.provider === "opensubsonic" || request.outputKind !== "full" || !previewWarning(song.durationSec)));
-        const exact = exactMatches.length===1 ? exactMatches[0] : undefined;
-        if (!exact) throw new SourceError("not_found", "未找到唯一匹配的原曲，请同时提供歌名和歌手，或在创作室选择。");
-        const asset = await this.importConfiguredMusic(exact, source.site.revision, signal);
+        if (!(error instanceof SourceError && error.code === "not_found") || !qqNamed) throw error;
+        const networkReason = !site ? "尚未配置可自动搜索的网站或音乐库。" : !isAutomaticMusicSite(site)
+          ? "当前保存的是旧版普通网站入口；请在主机重新保存该网站，再允许 QQ 点歌使用。"
+          : !site.qqFallback ? "已配置来源，但尚未允许 QQ 点歌使用。"
+          : request.musicSiteRevision !== site.revision ? "网站或音乐库授权已变更，请重新点歌。" : undefined;
+        if (networkReason) throw new SourceError("not_found", error.message + " " + networkReason);
+        if (!isAutomaticMusicSite(site)) throw error;
+        const source = await this.searchConfiguredMusicSources(query,site.revision,signal,
+          {qq:true,backupRevision:request.musicSiteBackupRevision,artist:request.songArtist,
+            exact:true,allowPreview:request.outputKind !== "full"});
+        const exactMatches = source.songs.filter(song => configuredSongProviderMatches(source.site,song.provider));
+        const exact = exactConfiguredMatch(
+          query,
+          request.songArtist,
+          exactMatches,
+          request.outputKind !== "full",
+          source.checked,
+        );
+        const withLyrics = source.site.qqAutoLyrics === true;
+        const asset = await this.importConfiguredMusic(
+          exact,
+          source.site.revision,
+          signal,
+          {lyrics:withLyrics},
+        );
+        if (withLyrics) {
+          await this.#storeConfiguredCompanion(asset,exact,source.site.revision,signal);
+        }
         return { asset, matched: "local", reused: false };
       }
     } catch (error) {
@@ -935,6 +1033,28 @@ export class CoverCoordinator implements CoverWorker {
     const hit = await this.#source.importLocalMatch(query, folder, destination, { signal });
     if (hit) return { asset: hit, matched: "local", reused: false };
     throw new SourceError("not_found", `此本地文件夹未找到「${query}」。请先导入有权使用的音频。`);
+  }
+
+  async #storeConfiguredCompanion(
+    asset: SongAsset,
+    song: RemoteSong,
+    revision: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (!song.mayHaveCompanion) return;
+    let lyrics: EmbeddedLyrics | undefined;
+    try {
+      lyrics = await this.downloadConfiguredCompanion(song,revision,signal);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return; // Audio is already saved; an unavailable LRC never rolls it back.
+    }
+    if (!lyrics || signal.aborted) return;
+    await this.#repo.update((state) => {
+      if (!musicSiteForRevision(state.settings,revision)) return;
+      const stored = state.songs.find((entry) => entry.id === asset.id);
+      if (stored && !stored.attachedLyrics) stored.attachedLyrics = lyrics;
+    });
   }
 
   #upload(state: StateRoot, id: string, purpose: UploadRecord["purpose"]): UploadRecord {
@@ -1490,6 +1610,8 @@ function mapError(error: unknown): JobError {
       unsupported_site: error.message,
       unsafe_url: "歌曲来源没有通过安全地址检查。",
       not_found: error.message,
+      ambiguous: error.message,
+      changed: error.message,
       file_type: "选择的文件不是受支持的音频。",
       file_size: "歌曲文件超过大小上限。",
       path: "选择的本地音频路径无效。",
@@ -1580,6 +1702,72 @@ function assertChild(root: string, target: string): void {
 
 function stripExtension(name: string): string {
   return name.replace(/\.[^.]+$/, "");
+}
+
+function normaliseSongMatch(value: string): string {
+  return value
+    .normalize("NFKC")
+    .toLocaleLowerCase()
+    .replace(/[\p{P}\p{S}\s]+/gu, "");
+}
+
+function configuredSongProviderMatches(site: AutomaticMusicSite, provider: MusicProvider): boolean {
+  if (site.schema === "public-website-v1") {
+    return provider === "website" || provider === site.provider;
+  }
+  return provider === providerForMusicSite(site);
+}
+
+/**
+ * QQ requests are allowed to use a fallback catalogue only when the title and
+ * requested performer identify one concrete track. Duplicate catalogue rows
+ * for that same track are harmless; a different artist, live take, cover or
+ * accompaniment is not guessed for the user.
+ */
+function exactConfiguredMatch(
+  query: string,
+  artist: string | undefined,
+  hits: readonly RemoteSong[],
+  allowPreview: boolean,
+  checked: readonly ("primary" | "backup")[],
+): RemoteSong {
+  const wantedTitle = normaliseSongMatch(query);
+  if (!wantedTitle) {
+    throw new SourceError("not_found", "请说清楚想唱的歌名。");
+  }
+  const matches = hits.filter(song => matchesExactConfiguredSong(query, artist, song, allowPreview));
+  const identities = new Map<string, RemoteSong>();
+  for (const song of matches) {
+    const key = `${normaliseSongMatch(song.title)}\u0000${normaliseSongMatch(song.artist)}`;
+    if (!identities.has(key)) identities.set(key, song);
+  }
+  if (identities.size === 1) return identities.values().next().value!;
+  if (identities.size > 1) {
+    const samples = [...identities.values()]
+      .slice(0, 3)
+      .map((song) => [song.title, song.artist].filter(Boolean).join(" · "))
+      .join("；");
+    throw new SourceError(
+      "not_found",
+      `找到多个符合「${query}」的版本（${samples}）。请补充歌手或版本名，或在「创作室」选择。`,
+    );
+  }
+  const sources = ["本地", ...(checked.includes("primary") ? ["主来源"] : []),
+    ...(checked.includes("backup") ? ["备选来源"] : [])];
+  throw new SourceError(
+    "not_found",
+    `${sources.join("、")}均未找到「${query}${artist ? " / " + artist : ""}」的唯一精确版本；不会改用其他歌手或现场、伴奏、翻唱版本。请在「创作室」选择或导入有权使用的原曲。`,
+  );
+}
+
+function matchesExactConfiguredSong(
+  query: string,
+  artist: string | undefined,
+  song: RemoteSong,
+  allowPreview: boolean,
+): boolean {
+  if (!matchesNamedSong({ title: query, ...(artist ? { artist } : {}) }, song.title, song.artist)) return false;
+  return allowPreview || !previewWarning(song.durationSec);
 }
 
 function extensionFor(path: string): SongAsset["extension"] {

@@ -6,6 +6,27 @@ import { resolve } from "node:path";
 import { WhaleSongWeb } from "../../src/web/server.ts";
 
 const root = resolve(import.meta.dirname, "../..");
+const ART_ASSETS = [
+  { name: "dfy-wave.png", bytes: 65_087, edge: 176, sha256: "2dc2e148961692b649079e7c9086976044ed4b66a02d77fcd2ac4e117b266898" },
+  { name: "dfy-hug.png", bytes: 294_504, edge: 418, sha256: "d672874d9d8137f4d4790e433c741972879cf8bfd3b1c3bd88f27b679b186254" },
+  { name: "dfy-listen.png", bytes: 65_787, edge: 176, sha256: "4473f39b2e4f336ff7f2fbfa4cd338452ad7f56f9bc28217d8470400e94f6834" },
+  { name: "dfy-heart.png", bytes: 67_074, edge: 176, sha256: "44502376f6906dc54214e918e1a0721df1361d1ae0ff4502fb4498392ebc5e9a" },
+  { name: "dfy-guide.png", bytes: 299_729, edge: 418, sha256: "36f8193da8ce35ac724e80f1c653cf4fb4c99e0df2c9c54819c770ac9618e755" },
+  { name: "dfy-ready.png", bytes: 66_982, edge: 176, sha256: "551c9607336ef9454688dfbb493e1feb1485f6eb331357e426f97b4062b4b049" },
+  { name: "dfy-vinyl.png", bytes: 68_685, edge: 176, sha256: "07c2f891a002d30483be44769f873af6acb51beee496b69f309793e83b3c5126" },
+  { name: "dfy-sing.png", bytes: 312_771, edge: 418, sha256: "d174a8d5e4ae4ef95e803a172750dbfeba56470b4cd9dfb1e66da1a0a62ebab1" },
+  { name: "dfy-humming.png", bytes: 69_912, edge: 176, sha256: "f08812f69b7e986d424a75ed3e700c8485cc8fd4f47b21ba77bca7e0bcbb873e" },
+  { name: "dfy-library.png", bytes: 277_976, edge: 418, sha256: "8ad360d20cfe1734f11319dc15bd420df1af084680ad68ef60cc381e5190df31" },
+  { name: "dfy-conduct.png", bytes: 302_360, edge: 418, sha256: "835d14d47d24f1a845c55fc3b0a3f8246ede8ac7e8493e08b153957543307c9c" },
+  { name: "dfy-icon.png", bytes: 18_252, edge: 96, sha256: "c3fad8b3ab70628619cd8c7bc03ae311a58edd986ce57a66af0ccb09329c619f" },
+  { name: "dfy-trumpet.png", bytes: 323_461, edge: 418, sha256: "148026925e0cf4cf4641bf3ba691c40831a6e69f91a6350772a291f9166da399" },
+];
+const artAssets = new Map(await Promise.all(
+  ART_ASSETS.map(async (asset) => [
+    asset.name,
+    { ...asset, data: await readFile(resolve(root, "web/assets", asset.name)) },
+  ]),
+));
 const [
   html,
   css,
@@ -65,6 +86,12 @@ test("first-run preparation keeps environment first and offers a one-click Dafei
   assert.match(js, /data-builtin-voice-state="\$\{builtinReady \? "ready" : "missing"\}"/);
   assert.match(js, /data-install-builtin-voice/);
   assert.match(js, /一键下载并安装/);
+  assert.match(js, /在线音乐库/);
+  assert.match(js, /已保存旧版网站入口/);
+  assert.match(js, /音乐网站已保存，可以在此页搜歌/);
+  assert.match(js, /音频和同步歌词已保存/);
+  assert.match(js, /data-music-use-imported/);
+  assert.doesNotMatch(js, /ui\.selectedSongId = selected\.id;\s*ui\.sourceTab = "file"/);
   assert.match(js, /约 158\.7 MiB 的模型与索引将从作者固定来源下载/);
   assert.match(js, /逐项核对大小与 SHA-256 后才会启用/);
   assert.match(js, /查看作者来源/);
@@ -228,11 +255,12 @@ test("training steps expose the confirmed default, range and presets", () => {
 });
 
 test("cover studio keeps local inputs and adds an explicitly configured source without a baked-in site address", () => {
-  assert.doesNotMatch(js, /search-jbsou|data-import-search|data-site-search-form|https?:\/\/(?:www\.)?jbsou\.cn/i);
+  assert.doesNotMatch(js, /search-jbsou|data-import-search|data-site-search-form|https?:\/\/(?:www\.)?(?:jbsou\.cn|gequhai\.com)/i);
   assert.match(js, /ui\.musicDraft \?\? site\.url \?\? ""/);
   assert.match(js, /site\.credentialReady === true/);
   assert.match(js, /name="apiKey" type="password"/);
-  assert.doesNotMatch(js, /data-site-launch|name="provider" aria-label="搜索音源"/);
+  assert.doesNotMatch(js, /data-site-launch/);
+  assert.match(js, /name="provider"/);
   assert.match(js, /data-pick-song-folder/);
   assert.match(js, /runAction\("import-local-song"/);
   assert.match(js, /data-music-config/);
@@ -240,7 +268,35 @@ test("cover studio keeps local inputs and adds an explicitly configured source w
   assert.match(js, /runAction\("import-music-site"/);
 });
 
-test("ordinary website uses only manual HTTPS link and separately selected authorized backup", async () => {
+test("generic documented API is separate from ordinary websites and keeps explicit authorization", () => {
+  assert.match(js,/data-music-mode="json-api"/);
+  assert.match(js,/data-backup-mode="json-api"/);
+  assert.match(js,/name="apiProfile"/);
+  assert.match(js,/documentationUrl:""/);
+  assert.match(js,/apiAuthorityConfirmed:true/);
+  assert.match(js,/name="apiAuthorized"/);
+  assert.match(js,/name="artist" type="search"/);
+  assert.match(js,/\["library","json-api"\]\.includes/);
+  assert.match(js,/validateMusicApiDraft/);
+});
+test("ordinary websites expose search providers, lyric consent and legacy manual migration", async () => {
+  assert.match(js, /data-music-mode="website"[^>]*><span>普通网站<\/span><span class="mode-qualifier">.*?自动搜索<\/span>/);
+  assert.match(js, /data-backup-mode="website"[^>]*><span>普通网站<\/span><span class="mode-qualifier">.*?自动搜索<\/span>/);
+  assert.match(js, /data-music-mode="library"[^>]*><span>授权音乐库<\/span><span class="mode-qualifier">.*?站内使用<\/span>/);
+  assert.match(js, /name="provider"/);
+  for (const provider of ["netease", "qq", "kugou", "kuwo"]) {
+    assert.match(js, new RegExp(`\\["${provider}", "[^"]+"\\]`));
+  }
+  assert.match(js, /option\("qqLyricsConsent"/);
+  assert.match(js, /允许 QQ 点歌时也保存同步歌词/);
+  assert.match(js, /需先允许 QQ 点歌搜索该网站/);
+  assert.match(js, /QQ 点歌不自动取词/);
+  assert.match(js, /provider,qqLyricsConsent/);
+  assert.match(js, /song\.sourceMode==="website" \? "公开音乐网站" : song\.sourceMode==="json-api" \? "授权网站 API"/);
+  assert.match(js, /下载并设为原曲/);
+  assert.match(js, /音频＋同步歌词 · 下载并选用/);
+  assert.match(js, /site\.automatic !== true/);
+  assert.match(js, /旧版手动入口不会后台访问/);
   assert.match(js,/data-music-open-primary[^>]*target="_blank" rel="noopener noreferrer"/);
   assert.match(js,/data-music-open-backup[^>]*target="_blank" rel="noopener noreferrer"/);
   assert.match(js,/data-search-slot="backup"/);
@@ -589,7 +645,34 @@ test("chibi character assets keep fixed bytes and record their source and projec
   assert.match(readme, /项目维护者已于 2026-12-20 确认/);
 });
 
-test("static server exposes the chibi assets with PNG MIME and same-origin CSP", async () => {
+test("Dafeiyu art set keeps fixed bytes and is wired to the same pages as the artist preview", () => {
+  assert.doesNotMatch(html + css + js, /dafeiyu-chibi-/);
+  for (const asset of ART_ASSETS) {
+    const { data } = artAssets.get(asset.name);
+    assert.deepEqual(data.subarray(0, 8), PNG_SIGNATURE, asset.name);
+    assert.equal(data.byteLength, asset.bytes, asset.name);
+    assert.equal(data.readUInt32BE(16), asset.edge, `${asset.name} width`);
+    assert.equal(data.readUInt32BE(20), asset.edge, `${asset.name} height`);
+    assert.equal(sha256(data), asset.sha256, asset.name);
+    assert.match(thirdPartyNotices, new RegExp(`web/assets/${asset.name.replace(".", "\\.")}`));
+  }
+  for (const name of ["dfy-icon.png", "dfy-wave.png", "dfy-hug.png", "dfy-listen.png", "dfy-trumpet.png"]) {
+    assert.match(html, new RegExp(name.replace(".", "\\.")));
+  }
+  for (const name of ["dfy-humming.png", "dfy-ready.png", "dfy-vinyl.png", "dfy-guide.png", "dfy-heart.png", "dfy-sing.png"]) {
+    assert.match(js, new RegExp(name.replace(".", "\\.")));
+  }
+  assert.match(css, /assets\/dfy-library\.png/);
+  assert.match(css, /assets\/dfy-conduct\.png/);
+  assert.match(js, /const playing = stage === "player"/);
+  assert.match(js, /playing \? "\/plugins\/whale-song\/assets\/dfy-trumpet\.png"/);
+  assert.match(thirdPartyNotices, /SSSSmallSlimeSmile/);
+  assert.match(thirdPartyNotices, /卡布奇诺ultra/);
+  assert.match(readme, /SSSSmallSlimeSmile/);
+  assert.match(readme, /web\/assets\/dfy-\*\.png/);
+});
+
+test("static server exposes the character assets with PNG MIME and same-origin CSP", async () => {
   const controller = new AbortController();
   const routes = new Map();
   const web = new WhaleSongWeb({
@@ -658,6 +741,7 @@ test("static server exposes the chibi assets with PNG MIME and same-origin CSP",
   const expectedAssets = [
     ["dafeiyu-chibi-avatar.png", avatarPng, "image/png"],
     ["dafeiyu-chibi-transparent.png", transparentPng, "image/png"],
+    ...ART_ASSETS.map(({ name }) => [name, artAssets.get(name).data, "image/png"]),
     ["UPSTREAM-LICENSE.txt", Buffer.from(upstreamLicense, "utf8"), "text/plain; charset=utf-8"],
   ];
   for (const [name, expected, contentType] of expectedAssets) {

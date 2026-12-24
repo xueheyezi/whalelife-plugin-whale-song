@@ -4,6 +4,7 @@ import { MemoryConfigAccess, StateRepository } from "../../src/core/store.ts";
 import { CoverCoordinator } from "../../src/pipeline/coordinator.ts";
 import { explicitMusicSite } from "../../src/sources/configured-site.ts";
 import { OpenSubsonicClient } from "../../src/sources/opensubsonic.ts";
+import type { WebsiteClient } from "../../src/sources/public-website.ts";
 import { SourceError } from "../../src/sources/types.ts";
 import type { SafeTransport } from "../../src/sources/pinned-https.ts";
 
@@ -87,12 +88,68 @@ test("authorized source switches only after valid empty or explicit transient re
   assert.deepEqual(attempts(),["primary"]);
 });
 
-test("an ordinary website never starts an authorized or ordinary request",async()=>{
+test("a public website searches through WebsiteClient without starting an authorized library",async()=>{
   const repo=new StateRepository(new MemoryConfigAccess());
   const primary=explicitMusicSite("https://ordinary.example.com/",true,false,false,"website");
   const backup=explicitMusicSite("https://backup.example.com/",true,false);
   await repo.update(s=>{s.settings.musicSite=primary;s.settings.musicSiteBackup=backup;});
-  const fake={async search(){throw new Error("must not search");},async download(){throw new Error("unused");}};
-  const coordinator=new CoverCoordinator({repo,dataRoot:"isolated-fixture-only",musicSite:fake,backupMusicSite:fake});
-  await assert.rejects(coordinator.searchConfiguredMusicSources("Synthetic",primary.revision,signal),/手动导入/);
+  const calls:string[]=[];
+  const website={
+    async search(site:string,query:string,_signal:AbortSignal,provider:string,artist?:string){
+      calls.push(`website:${site}:${query}:${provider}:${artist ?? ""}`);
+      return [{id:"website-fixture",title:"Synthetic",artist:"Fixture",provider:"website" as const,
+        page:1,sourceIndex:0,downloadUrl:"",pageUrl:"https://ordinary.example.com/play/1",durationSec:45}];
+    },
+  } as unknown as WebsiteClient;
+  const fake={async search(){throw new Error("authorized library must not be searched");},async download(){throw new Error("unused");}};
+  const coordinator=new CoverCoordinator({repo,dataRoot:"isolated-fixture-only",website,musicSite:fake,backupMusicSite:fake});
+  const found=await coordinator.searchConfiguredMusicSources("Synthetic",primary.revision,signal,{artist:"Fixture"});
+  assert.equal(found.slot,"primary");
+  assert.equal(found.songs[0]?.provider,"website");
+  assert.deepEqual(calls,["website:https://ordinary.example.com/:Synthetic:netease:Fixture"]);
+});
+
+test("QQ exact matching checks an authorized backup for aliases, unrelated primary hits and preview clips",async()=>{
+  const repo=new StateRepository(new MemoryConfigAccess());
+  const primary=explicitMusicSite("https://primary.example.com/",true,true,false,"website",undefined,undefined,"netease",false);
+  const backup=explicitMusicSite("https://backup.example.com/",true,true,false,"website",undefined,undefined,"netease",false);
+  await repo.update(state=>{state.settings.musicSite=primary;state.settings.musicSiteBackup=backup;});
+  const wrong={id:"wrong",title:"惑い",artist:"ヨルシカ",provider:"website" as const,page:1,sourceIndex:0,
+    downloadUrl:"",pageUrl:"https://primary.example.com/play/1",durationSec:180};
+  const exact={id:"exact",title:"アポリア",artist:"ヨルシカ",provider:"website" as const,page:1,sourceIndex:0,
+    downloadUrl:"",pageUrl:"https://backup.example.com/play/2",durationSec:180};
+  let primaryHits=[wrong], backupHits=[exact];
+  const calls:string[]=[];
+  const website={
+    async search(site:string){
+      calls.push(site);
+      return site.includes("primary") ? primaryHits : backupHits;
+    },
+  } as unknown as WebsiteClient;
+  const coordinator=new CoverCoordinator({repo,dataRoot:"isolated-fixture-only",website});
+  const lookup=()=>coordinator.searchConfiguredMusicSources("困惑",primary.revision,signal,{
+    qq:true,backupRevision:backup.revision,artist:"夜鹿",exact:true,allowPreview:false,
+  });
+
+  const fallback=await lookup();
+  assert.equal(fallback.slot,"backup");
+  assert.equal(fallback.songs[0]?.id,"exact");
+  assert.deepEqual(fallback.checked,["primary","backup"]);
+  assert.deepEqual(calls,["https://primary.example.com/","https://backup.example.com/"]);
+
+  calls.length=0;
+  primaryHits=[exact];
+  const direct=await lookup();
+  assert.equal(direct.slot,"primary");
+  assert.deepEqual(direct.checked,["primary"]);
+  assert.deepEqual(calls,["https://primary.example.com/"]);
+
+  calls.length=0;
+  primaryHits=[{...exact,id:"preview",pageUrl:"https://primary.example.com/play/preview",durationSec:30}];
+  backupHits=[exact];
+  const full=await lookup();
+  assert.equal(full.slot,"backup");
+  assert.equal(full.songs[0]?.durationSec,180);
+  assert.deepEqual(full.checked,["primary","backup"]);
+  assert.deepEqual(calls,["https://primary.example.com/","https://backup.example.com/"]);
 });

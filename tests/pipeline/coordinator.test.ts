@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import {
@@ -34,8 +34,10 @@ import {
 } from "../../src/pipeline/work-root.ts";
 import { SongSource } from "../../src/sources/import.ts";
 import { explicitMusicSite } from "../../src/sources/configured-site.ts";
-import type { RemoteSong } from "../../src/sources/types.ts";
-import type { SongAsset } from "../../src/sources/types.ts";
+import { JsonApiClient } from "../../src/sources/json-api.ts";
+import { JbsouClient, type SafeHttpResponse } from "../../src/sources/jbsou.ts";
+import { WebsiteClient } from "../../src/sources/public-website.ts";
+import { SourceError, type RemoteSong, type SongAsset } from "../../src/sources/types.ts";
 
 async function fixture(
   t: { after(fn: () => unknown): void },
@@ -273,6 +275,521 @@ test("QQ named online fallback is opt-in, exact-match, local-first and revocable
   await h.repo.update(s=>{delete s.settings.musicSite;});
   await assert.rejects(run("revoked",{songQuery:"不同合成曲",musicSiteRevision:enabled.revision}),/本地曲库未找到/);
   assert.equal(calls.length,2);
+});
+
+test("named QQ uses verified catalog artist and refuses an ambiguous local cover without any fallback", async (t) => {
+  const source = new SongSource();
+  let networkCalls = 0;
+  const h = await fixture(t, {
+    source,
+    musicSite: {
+      async search() { networkCalls++; return []; },
+      async download() { throw new Error("unexpected download"); },
+    },
+  });
+  const title = "海辺のテスト曲";
+  const put = async (id: string, trackTitle: string, trackArtist: string) => {
+    const inPath = join(h.data, id + ".wav");
+    await writeFile(inPath, "synthetic audio stand-in for " + id);
+    const asset = await source.importLocalFile(inPath, h.songs, {
+      allowedRoots: [h.data], title: trackTitle, artist: trackArtist,
+    });
+    await h.repo.update(s => s.songs.push({
+      id: asset.id, title: asset.title, artist: asset.artist, source: "local-folder",
+      sha256: asset.sha256, durationSec: null, sizeBytes: asset.bytes, createdAt: asset.acquiredAt, localPath: asset.hostPath,
+    }));
+    return asset;
+  };
+  const cover = await put("cover", title, "例のカバー歌手");
+  const original = await put("original", title, "例の原唱歌手");
+  await writeFile(join(h.songs, "海辺.wav"), "another shorter unrelated title");
+  const enabled = explicitMusicSite("https://library.example.net/",true,true);
+  await h.repo.update(s => { s.settings.musicSite = enabled; });
+  const run = (id: string, query: string, artist?: string, revision?: string) => h.coordinator.run({
+    id, createdAt: "2026-12-18T00:00:00.000Z", updatedAt: "2026-12-18T00:00:00.000Z",
+    status: "resolving", progress: 1, stage: { name: "resolving", label: "finding", progress: 1 },
+    voiceId: "source-passthrough", cancelRequested: false,
+    request: request({ songQuery: query, songArtist: artist, musicSiteRevision: revision,
+      qqTarget: { channel: "qq", account: "fixture", sender: "123456789", peer: "direct:123456789", sessionId: "synthetic-private-qq" } }),
+  }, progress());
+  await assert.rejects(run("platform-suffix", title + " 例の原唱歌手 网易云", undefined, enabled.revision), /不能自动从网易云音乐取歌/);
+  await assert.rejects(run("ambiguous", title, undefined, enabled.revision), /多个符合的版本/);
+  await assert.rejects(run("wrong-artist", title, "并不存在的歌手"), /精确匹配/);
+  await assert.rejects(run("only-substring", "海辺の不同曲"), /精确匹配/);
+  assert.equal(networkCalls, 0);
+  assert.equal(h.calls.pipeline.length, 0);
+  const result = await run("structured", "《" + title + "》", "例の原唱歌手", enabled.revision);
+  assert.equal(result.track.artist, "例の原唱歌手");
+  assert.equal(result.track.songId, original.id);
+  assert.notEqual(result.track.songId, cover.id);
+  assert.equal(networkCalls, 0);
+  const legacy = await run("legacy-pair", title + " 例の原唱歌手");
+  assert.equal(legacy.track.songId, original.id);
+  await writeFile(original.hostPath, "same catalog label, changed local bytes");
+  await assert.rejects(run("changed-audio", title, "例の原唱歌手", enabled.revision), /原曲文件发生变化/);
+  assert.equal(networkCalls, 0);
+});
+
+test("authorized QQ library requires the requested artist and will not pick either of two same-title matches", async (t) => {
+  const title = "遠い海の試験曲";
+  const singer = "架空の原唱";
+  const hits: RemoteSong[] = [
+    {id:"another-singer", title, artist:"架空の翻唱", provider:"opensubsonic", page:1, sourceIndex:0,
+      downloadUrl:"https://fixture.invalid/another", durationSec:120},
+    {id:"specified-singer", title, artist:singer, provider:"opensubsonic", page:1, sourceIndex:1,
+      downloadUrl:"https://fixture.invalid/original", durationSec:120},
+  ];
+  const bytes = Buffer.from("authorized fixture only");
+  const calls: string[] = [];
+  const h = await fixture(t, {
+    source:new SongSource(),
+    musicSite:{
+      async search(query) { calls.push("search:" + query); return hits; },
+      async download(result) {
+        calls.push("download:" + result.id);
+        return {bytes,extension:".wav",mime:"audio/wav",sha256:createHash("sha256").update(bytes).digest("hex"),sourceUrl:result.downloadUrl};
+      },
+    },
+  });
+  const enabled = explicitMusicSite("https://library.example.net/",true,true);
+  await h.repo.update(s => { s.settings.musicSite = enabled; });
+  const run = (id: string, artist?: string) => h.coordinator.run({
+    id, createdAt:"2026-12-18T00:00:00.000Z", updatedAt:"2026-12-18T00:00:00.000Z",
+    status:"resolving", progress:1, stage:{name:"resolving",label:"finding",progress:1},
+    voiceId:"source-passthrough", cancelRequested:false,
+    request: request({songQuery:title, songArtist:artist, musicSiteRevision:enabled.revision,
+      qqTarget:{channel:"qq",account:"fixture",sender:"123456789",peer:"direct:123456789",sessionId:"synthetic-private-qq"}}),
+  }, progress());
+  await assert.rejects(run("two-artists"), /多个符合/);
+  await assert.rejects(run("missing-artist", "不是其一"), /唯一精确版本/);
+  const chosen = await run("specified-artist", singer);
+  assert.equal(chosen.track.artist, singer);
+  assert.deepEqual(calls,["search:"+title,"search:"+title,"search:"+title,"download:specified-singer"]);
+});
+
+test("authorized QQ keeps requested Live and accompaniment versions distinct and recognizes known artist aliases", async (t) => {
+  const title="版違いの合成曲";
+  const artist="Yorushika";
+  const hits:RemoteSong[]=[
+    {id:"other",title,artist:"Other Synthetic Artist",provider:"opensubsonic",page:1,sourceIndex:0,
+      downloadUrl:"https://fixture.invalid/other",durationSec:100},
+    {id:"live",title:title+" Live",artist,provider:"opensubsonic",page:1,sourceIndex:1,
+      downloadUrl:"https://fixture.invalid/live",durationSec:100},
+    {id:"instrumental",title:title+" 伴奏",artist,provider:"opensubsonic",page:1,sourceIndex:2,
+      downloadUrl:"https://fixture.invalid/instrumental",durationSec:100},
+    {id:"studio",title,artist,provider:"opensubsonic",page:1,sourceIndex:3,
+      downloadUrl:"https://fixture.invalid/studio",durationSec:100},
+  ];
+  const calls:string[]=[];
+  const h=await fixture(t,{source:new SongSource(),musicSite:{
+    async search(){calls.push("search");return hits;},
+    async download(result){
+      calls.push("download:"+result.id);
+      const bytes=Buffer.from("authorized version fixture:"+result.id);
+      return {bytes,extension:".wav",mime:"audio/wav",sha256:createHash("sha256").update(bytes).digest("hex"),
+        sourceUrl:result.downloadUrl};
+    },
+  }});
+  const site=explicitMusicSite("https://library.example.net/",true,true);
+  await h.repo.update(state=>{state.settings.musicSite=site;});
+  const run=(id:string,query:string,singer:string)=>h.coordinator.run({
+    id,createdAt:"2026-12-18T00:00:00.000Z",updatedAt:"2026-12-18T00:00:00.000Z",
+    status:"resolving",progress:1,stage:{name:"resolving",label:"finding",progress:1},
+    voiceId:"source-passthrough",cancelRequested:false,request:request({
+      songQuery:query,songArtist:singer,musicSiteRevision:site.revision,
+      qqTarget:{channel:"qq",account:"fixture",sender:"123456789",peer:"direct:123456789",sessionId:"synthetic-private-qq"},
+    }),
+  },progress());
+  const studio=await run("studio-alias",title,"夜鹿");
+  assert.equal(studio.track.artist,artist);
+  assert.deepEqual(calls,["search","download:studio"]);
+  calls.length=0;
+  const live=await run("live-alias",title+" Live","ヨルシカ");
+  assert.equal(live.track.title,title+" Live");
+  assert.equal(live.track.artist,artist);
+  assert.deepEqual(calls,["search","download:live"]);
+  calls.length=0;
+  const instrumental=await run("instrumental",title+" 伴奏","Yorushika");
+  assert.equal(instrumental.track.title,title+" 伴奏");
+  assert.deepEqual(calls,["search","download:instrumental"]);
+});
+
+test("QQ public website ignores other artists and unnamed versions while deduplicating the same version", async (t) => {
+  const title="公開サイトの試験曲";
+  const artist="架空の原唱";
+  const hits:RemoteSong[]=[
+    {id:"other-artist",title,artist:"架空の翻唱",provider:"qq",page:1,sourceIndex:0,
+      downloadUrl:"",pageUrl:"https://music.example.net/play/other",durationSec:100},
+    {id:"studio",title,artist,provider:"qq",page:1,sourceIndex:1,
+      downloadUrl:"",pageUrl:"https://music.example.net/play/studio",durationSec:100,mayHaveCompanion:true},
+    {id:"studio-duplicate",title,artist,provider:"qq",page:1,sourceIndex:2,
+      downloadUrl:"",pageUrl:"https://music.example.net/play/studio-duplicate",durationSec:100,mayHaveCompanion:true},
+    {id:"live",title:title+" Live",artist,provider:"qq",page:1,sourceIndex:3,
+      downloadUrl:"",pageUrl:"https://music.example.net/play/live",durationSec:100,mayHaveCompanion:true},
+    {id:"cover",title:title+" 翻唱版",artist,provider:"qq",page:1,sourceIndex:4,
+      downloadUrl:"",pageUrl:"https://music.example.net/play/cover",durationSec:100},
+    {id:"instrumental",title:title+" 伴奏",artist,provider:"qq",page:1,sourceIndex:5,
+      downloadUrl:"",pageUrl:"https://music.example.net/play/instrumental",durationSec:100},
+  ];
+  const calls={
+    search:[] as Array<{query:string;provider:string;artist:string}>,
+    download:[] as Array<{id:string;lyrics:boolean}>,
+    lyrics:0,
+  };
+  const website={
+    async search(_site:string,query:string,_signal:AbortSignal,provider:string,requestedArtist?:string){
+      calls.search.push({query,provider,artist:requestedArtist ?? ""});
+      return hits;
+    },
+    async download(_site:string,song:RemoteSong,_signal:AbortSignal,_limit:number,options?:{lyrics:boolean}){
+      calls.download.push({id:song.id,lyrics:options?.lyrics===true});
+      const bytes=Buffer.from("public website audio:"+song.id);
+      return {bytes,extension:".wav",mime:"audio/wav",sha256:createHash("sha256").update(bytes).digest("hex"),
+        sourceUrl:"https://music.example.net/"};
+    },
+    async companion(_site:string,_song:RemoteSong){
+      calls.lyrics++;
+      return {timed:true,rows:[{ms:0,text:"never requested"}]};
+    },
+    async duration(){return 100;},
+  } as unknown as WebsiteClient;
+  const h=await fixture(t,{source:new SongSource(),website});
+  const site=explicitMusicSite("https://music.example.net/",true,true,true,"website",
+    undefined,undefined,"qq",false);
+  await h.repo.update(state=>{state.settings.musicSite=site;});
+  const run=(id:string,query:string,singer?:string)=>h.coordinator.run({
+    id,createdAt:"2026-12-18T00:00:00.000Z",updatedAt:"2026-12-18T00:00:00.000Z",
+    status:"resolving",progress:1,stage:{name:"resolving",label:"finding",progress:1},
+    voiceId:"source-passthrough",cancelRequested:false,request:request({
+      songQuery:query,songArtist:singer,musicSiteRevision:site.revision,
+      qqTarget:{channel:"qq",account:"fixture",sender:"123456789",peer:"direct:123456789",sessionId:"synthetic-private-qq"},
+    }),
+  },progress());
+  await assert.rejects(run("wrong-artist",title,"存在しない歌手"),/唯一精确版本/);
+  await assert.rejects(run("ambiguous-title-only",title),/多个符合/);
+  assert.deepEqual(calls.download,[]);
+  const studio=await run("exact-studio",title,artist);
+  assert.equal(studio.track.title,title);
+  assert.equal(studio.track.artist,artist);
+  assert.deepEqual(calls.download,[{id:"studio",lyrics:false}]);
+  assert.equal((await h.repo.read()).songs.find(row=>row.id===studio.track.songId)?.attachedLyrics,undefined);
+  const live=await run("requested-live",title+" Live",artist);
+  assert.equal(live.track.title,title+" Live");
+  assert.deepEqual(calls.download.at(-1),{id:"live",lyrics:false});
+  const instrumental=await run("requested-instrumental",title+" 伴奏",artist);
+  assert.equal(instrumental.track.title,title+" 伴奏");
+  assert.deepEqual(calls.download.at(-1),{id:"instrumental",lyrics:false});
+  assert.equal(calls.lyrics,0);
+  assert.deepEqual(calls.search.slice(-3),[
+    {query:title,provider:"qq",artist},
+    {query:title+" Live",provider:"qq",artist},
+    {query:title+" 伴奏",provider:"qq",artist},
+  ]);
+});
+
+test("QQ public website takes lyrics only with independent QQ consent and keeps audio when lyrics fail", async (t) => {
+  const titleNoConsent="歌词未授权の合成曲";
+  const titleConsent="歌词已授权の合成曲";
+  const titleLyricFault="歌词取得失败の合成曲";
+  const artist="架空の原唱";
+  const makeHit=(id:string,title:string):RemoteSong=>({id,title,artist,provider:"website",page:1,sourceIndex:0,
+    downloadUrl:"",pageUrl:`https://music.example.net/play/${id}`,durationSec:100,mayHaveCompanion:true});
+  const hits=new Map<string,RemoteSong>([
+    [titleNoConsent,makeHit("no-consent",titleNoConsent)],
+    [titleConsent,makeHit("with-consent",titleConsent)],
+    [titleLyricFault,makeHit("lyric-fault",titleLyricFault)],
+  ]);
+  const calls={
+    download:[] as Array<{id:string;lyrics:boolean}>,
+    lyrics:[] as string[],
+  };
+  const website={
+    async search(_site:string,query:string){return hits.has(query)?[hits.get(query)!]:[];},
+    async download(_site:string,song:RemoteSong,_signal:AbortSignal,_limit:number,options?:{lyrics:boolean}){
+      calls.download.push({id:song.id,lyrics:options?.lyrics===true});
+      const bytes=Buffer.from("public website retained audio:"+song.id);
+      return {bytes,extension:".wav",mime:"audio/wav",sha256:createHash("sha256").update(bytes).digest("hex"),
+        sourceUrl:"https://music.example.net/"};
+    },
+    async companion(_site:string,song:RemoteSong){
+      calls.lyrics.push(song.id);
+      if(song.id==="lyric-fault")throw new Error("synthetic lyric refusal");
+      return {timed:true,rows:[{ms:0,text:"公开网站同步歌词"},{ms:1500,text:"第二行"}]};
+    },
+    async duration(){return 100;},
+  } as unknown as WebsiteClient;
+  const h=await fixture(t,{source:new SongSource(),website});
+  const studioOnly=explicitMusicSite("https://music.example.net/",true,true,true,"website",
+    undefined,undefined,"netease",false);
+  await h.repo.update(state=>{state.settings.musicSite=studioOnly;});
+  const run=(id:string,title:string,revision:string)=>h.coordinator.run({
+    id,createdAt:"2026-12-18T00:00:00.000Z",updatedAt:"2026-12-18T00:00:00.000Z",
+    status:"resolving",progress:1,stage:{name:"resolving",label:"finding",progress:1},
+    voiceId:"source-passthrough",cancelRequested:false,request:request({
+      songQuery:title,songArtist:artist,musicSiteRevision:revision,
+      qqTarget:{channel:"qq",account:"fixture",sender:"123456789",peer:"direct:123456789",sessionId:"synthetic-private-qq"},
+    }),
+  },progress());
+  const noConsent=await run("qq-no-consent",titleNoConsent,studioOnly.revision);
+  assert.deepEqual(calls.download,[{id:"no-consent",lyrics:false}]);
+  assert.equal(calls.lyrics.length,0);
+  assert.equal((await h.repo.read()).songs.find(row=>row.id===noConsent.track.songId)?.attachedLyrics,undefined);
+  const qqConsent=explicitMusicSite("https://music.example.net/",true,true,false,"website",
+    undefined,undefined,"netease",true);
+  await h.repo.update(state=>{state.settings.musicSite=qqConsent;});
+  const consented=await run("qq-consent",titleConsent,qqConsent.revision);
+  assert.deepEqual(calls.download.at(-1),{id:"with-consent",lyrics:true});
+  assert.deepEqual((await h.repo.read()).songs.find(row=>row.id===consented.track.songId)?.attachedLyrics?.rows,
+    [{ms:0,text:"公开网站同步歌词"},{ms:1500,text:"第二行"}]);
+  const fault=await run("qq-lyric-fault",titleLyricFault,qqConsent.revision);
+  const saved=(await h.repo.read()).songs.find(row=>row.id===fault.track.songId);
+  assert.ok(saved?.localPath);
+  assert.equal(saved.attachedLyrics,undefined);
+  assert.equal(await readFile(saved.localPath,"utf8"),"public website retained audio:lyric-fault");
+  assert.deepEqual(calls.lyrics,["with-consent","lyric-fault"]);
+});
+
+test("real JbsouClient through WebsiteClient resolves the selected QQ provider and binds issued lyrics before cover generation", async (t) => {
+  const title="煎饼搜完整链路回归曲";
+  const artist="指定原唱歌手";
+  const targetId="target-101";
+  const audio=Buffer.alloc(4096);
+  audio.write("RIFF");
+  audio.write("WAVE",8);
+  const audioUrl=`https://www.jbsou.cn/api.php?get=url&id=${targetId}&type=qq`;
+  const lyricUrl=`https://www.jbsou.cn/api.php?get=lrc&id=${targetId}&type=qq`;
+  const searchForms:string[]=[];
+  const downloaded:string[]=[];
+  const lyrics:string[]=[];
+  const jbsou=new JbsouClient({
+    resolve:async()=>[{address:"8.8.8.8",family:4}],
+    transportForTests:async (request):Promise<SafeHttpResponse>=>{
+      const url=request.target.url;
+      if(url.origin!=="https://www.jbsou.cn")throw new Error("unexpected origin "+url.origin);
+      if(url.pathname==="/" && request.method==="GET") {
+        return {
+          status:200,
+          headers:{"set-cookie":"mk_visit=fixture-guest; Path=/; HttpOnly; Secure"},
+          body:Buffer.from("<html>煎饼搜</html>"),
+        };
+      }
+      if(url.pathname==="/" && request.method==="POST") {
+        assert.equal(request.headers.Cookie,"mk_visit=fixture-guest");
+        const form=new URLSearchParams(request.body ?? "");
+        searchForms.push(form.toString());
+        assert.equal(form.get("input"),title);
+        assert.equal(form.get("filter"),"name");
+        assert.equal(form.get("type"),"qq");
+        assert.equal(form.get("page"),"1");
+        return {
+          status:200,
+          headers:{"content-type":"application/json"},
+          body:Buffer.from(JSON.stringify({code:200,data:[
+            {songid:"wrong-artist",name:title,artist:"另一位歌手",durationSec:180,
+              url:"https://www.jbsou.cn/api.php?get=url&id=wrong-artist&type=qq"},
+            {songid:targetId,name:title,artist,durationSec:180,url:audioUrl,lrc:lyricUrl},
+            {songid:"live-version",name:title+" Live",artist,durationSec:180,
+              url:"https://www.jbsou.cn/api.php?get=url&id=live-version&type=qq"},
+          ]})),
+        };
+      }
+      if(url.pathname==="/api.php" && url.searchParams.get("get")==="url") {
+        downloaded.push(url.searchParams.get("id") ?? "");
+        assert.equal(url.searchParams.get("id"),targetId);
+        assert.equal(url.searchParams.get("type"),"qq");
+        assert.equal(request.headers.Cookie,"mk_visit=fixture-guest");
+        return {
+          status:200,
+          headers:{"content-type":"audio/wav","content-length":String(audio.length)},
+          body:audio,
+        };
+      }
+      if(url.pathname==="/api.php" && url.searchParams.get("get")==="lrc") {
+        lyrics.push(url.searchParams.get("id") ?? "");
+        assert.equal(url.searchParams.get("id"),targetId);
+        assert.equal(url.searchParams.get("type"),"qq");
+        return {
+          status:200,
+          headers:{"content-type":"text/plain; charset=utf-8"},
+          body:Buffer.from("[00:00.00]煎饼搜歌词开始\n[00:03.00]第二行"),
+        };
+      }
+      throw new Error("unexpected request "+request.method+" "+url.href);
+    },
+  });
+  const website=new WebsiteClient(
+    async()=>[{address:"8.8.8.8",family:4}],
+    async()=>{throw new Error("generic website transport must not be used for Jbsou");},
+    jbsou,
+  );
+  const h=await fixture(t,{source:new SongSource(),website});
+  const site=explicitMusicSite("https://www.jbsou.cn/",true,true,false,"website",
+    undefined,undefined,"qq",true);
+  await h.repo.update(state=>{state.settings.musicSite=site;});
+  const result=await h.coordinator.run({
+    id:"qq-jbsou-real-client",
+    createdAt:"2026-12-18T00:00:00.000Z",
+    updatedAt:"2026-12-18T00:00:00.000Z",
+    status:"resolving",
+    progress:1,
+    stage:{name:"resolving",label:"finding",progress:1},
+    voiceId:"source-passthrough",
+    cancelRequested:false,
+    request:request({
+      songQuery:title,
+      songArtist:artist,
+      musicSiteRevision:site.revision,
+      qqTarget:{channel:"qq",account:"fixture",sender:"123456789",
+        peer:"direct:123456789",sessionId:"synthetic-private-qq"},
+    }),
+  },progress());
+  assert.equal(result.track.title,title);
+  assert.equal(result.track.artist,artist);
+  assert.deepEqual(searchForms,[new URLSearchParams({
+    input:title,filter:"name",type:"qq",page:"1",
+  }).toString()]);
+  assert.deepEqual(downloaded,[targetId]);
+  assert.deepEqual(lyrics,[targetId]);
+  const saved=(await h.repo.read()).songs.find(song=>song.id===result.track.songId);
+  assert.deepEqual(saved?.attachedLyrics?.rows,[
+    {ms:0,text:"煎饼搜歌词开始"},
+    {ms:3000,text:"第二行"},
+  ]);
+  assert.deepEqual(await readFile(saved!.localPath!),audio);
+  assert.equal(h.calls.pipeline.length,1);
+});
+
+test("QQ full output rejects a 30 second website candidate even when no singer was supplied", async (t) => {
+  let downloads=0;
+  const hit:RemoteSong={
+    id:"thirty-second-preview",
+    title:"只有三十秒的候选",
+    artist:"",
+    provider:"website",
+    page:1,
+    sourceIndex:0,
+    downloadUrl:"",
+    pageUrl:"https://music.example.net/play/preview",
+    durationSec:30,
+  };
+  const website={
+    async search(){return [hit];},
+    async download(){downloads+=1;throw new Error("preview must not be downloaded");},
+    async companion(){return undefined;},
+    async duration(){return 30;},
+  } as unknown as WebsiteClient;
+  const h=await fixture(t,{source:new SongSource(),website});
+  const site=explicitMusicSite("https://music.example.net/",true,true,true,"website",
+    undefined,undefined,"qq",false);
+  await h.repo.update(state=>{state.settings.musicSite=site;});
+  await assert.rejects(h.coordinator.run({
+    id:"qq-full-rejects-preview",
+    createdAt:"2026-12-18T00:00:00.000Z",
+    updatedAt:"2026-12-18T00:00:00.000Z",
+    status:"resolving",
+    progress:1,
+    stage:{name:"resolving",label:"finding",progress:1},
+    voiceId:"source-passthrough",
+    cancelRequested:false,
+    request:request({
+      songQuery:hit.title,
+      outputKind:"full",
+      musicSiteRevision:site.revision,
+      qqTarget:{channel:"qq",account:"fixture",sender:"123456789",
+        peer:"direct:123456789",sessionId:"synthetic-private-qq"},
+    }),
+  },progress()),/唯一精确版本/);
+  assert.equal(downloads,0);
+  assert.equal(h.calls.pipeline.length,0);
+});
+
+test("QQ resolves controlled title aliases across an authorized backup and reports only checked sources", async (t) => {
+  const primary=explicitMusicSite("https://primary.example.com/",true,true,false,"website",undefined,undefined,"netease",false);
+  const backup=explicitMusicSite("https://backup.example.com/",true,true,false,"website",undefined,undefined,"netease",false);
+  const wrong:RemoteSong={
+    id:"wrong",title:"惑い",artist:"ヨルシカ",provider:"website",page:1,sourceIndex:0,
+    downloadUrl:"",pageUrl:"https://primary.example.com/play/1",durationSec:180,
+  };
+  const exact:RemoteSong={
+    id:"exact",title:"アポリア",artist:"ヨルシカ",provider:"website",page:1,sourceIndex:0,
+    downloadUrl:"",pageUrl:"https://backup.example.com/play/2",durationSec:180,
+  };
+  const bytes=Buffer.from("synthetic alias audio");
+  const calls:string[]=[];
+  const website={
+    async search(site:string){
+      calls.push(`search:${new URL(site).hostname}`);
+      return site.includes("primary") ? [wrong] : [exact];
+    },
+    async download(site:string,song:RemoteSong){
+      calls.push(`download:${new URL(site).hostname}:${song.id}`);
+      return {bytes,extension:".wav",mime:"audio/wav",sha256:createHash("sha256").update(bytes).digest("hex"),
+        sourceUrl:song.pageUrl};
+    },
+    async companion(){return undefined;},
+    async duration(_site:string,song:RemoteSong){return song.durationSec;},
+  } as unknown as WebsiteClient;
+  const source=new SongSource();
+  source.findOrAcquire=async():Promise<never>=>{throw new SourceError("not_found","本地曲库未找到。");};
+  const h=await fixture(t,{source,website});
+  await h.repo.update(state=>{state.settings.musicSite=primary;state.settings.musicSiteBackup=backup;});
+  const run=(id:string,query:string,artist:string)=>h.coordinator.run({
+    id,createdAt:"2026-12-18T00:00:00.000Z",updatedAt:"2026-12-18T00:00:00.000Z",
+    status:"resolving",progress:1,stage:{name:"resolving",label:"finding",progress:1},
+    voiceId:"source-passthrough",cancelRequested:false,
+    request:request({
+      songQuery:query,songArtist:artist,outputKind:"full",
+      musicSiteRevision:primary.revision,musicSiteBackupRevision:backup.revision,
+      qqTarget:{channel:"qq",account:"fixture",sender:"123456789",
+        peer:"direct:123456789",sessionId:"synthetic-private-qq"},
+    }),
+  },progress());
+
+  const result=await run("chinese-alias","困惑","夜鹿");
+  assert.equal(result.track.title,"アポリア");
+  assert.equal(result.track.artist,"ヨルシカ");
+  assert.deepEqual(calls,["search:primary.example.com","search:backup.example.com","download:backup.example.com:exact"]);
+  await assert.rejects(run("both-unrelated","不存在的歌","不存在的歌手"),
+    /本地、主来源、备选来源均未找到.*唯一精确版本/);
+  assert.equal(calls.filter(call=>call.startsWith("download:")).length,1);
+});
+
+test("QQ named generic API resolves only the exact artist and ambiguity never downloads", async (t) => {
+  const title="Synthetic Japanese Fixture";
+  const artist="Original Synthetic Artist";
+  const profile={version:1,name:"Owned fixture",documentationUrl:"https://fixture.example.net/docs",auth:"none",
+    search:{method:"GET",path:"/search",queryParam:"q",itemsPointer:"/songs",
+      fields:{id:"/id",title:"/title",artist:"/artist",durationSec:"/duration",downloadAllowed:"/allowed"}},
+    download:{method:"GET",path:"/tracks/{id}/audio"},
+  };
+  const calls:string[]=[];
+  const audio=Buffer.alloc(64);audio.write("RIFF");audio.write("WAVE",8);
+  const api=new JsonApiClient({resolve:async()=>[{address:"8.8.8.8",family:4}],transportForTests:async req=>{
+    const p=req.target.url.pathname;calls.push(p);
+    if(p==="/search")return {status:200,headers:{"content-type":"application/json"},body:Buffer.from(JSON.stringify({songs:[
+      {id:"cover",title,artist:"Other Synthetic Cover",duration:40,allowed:true},
+      {id:"original",title,artist,duration:40,allowed:true},
+    ]}))};
+    assert.equal(p,"/tracks/original/audio");
+    return {status:200,headers:{"content-type":"audio/wav"},body:audio};
+  }});
+  const h=await fixture(t,{source:new SongSource(),jsonMusicSite:api});
+  const site=explicitMusicSite("https://fixture.example.net/",true,true,false,"json-api",profile,true);
+  await h.repo.update(s=>{s.settings.musicSite=site;});
+  const run=(id:string,singer?:string)=>h.coordinator.run({
+    id,createdAt:"2026-12-18T00:00:00.000Z",updatedAt:"2026-12-18T00:00:00.000Z",
+    status:"resolving",progress:1,stage:{name:"resolving",label:"finding",progress:1},
+    voiceId:"source-passthrough",cancelRequested:false,request:request({
+      songQuery:title,songArtist:singer,musicSiteRevision:site.revision,
+      qqTarget:{channel:"qq",account:"fixture",sender:"123456789",peer:"direct:123456789",sessionId:"synthetic-private-qq"},
+    }),
+  },progress());
+  await assert.rejects(run("ambiguous"),/多个符合/);
+  await assert.rejects(run("wrong","Nonexistent Artist"),/唯一精确版本/);
+  const chosen=await run("right",artist);
+  assert.equal(chosen.track.artist,artist);
+  assert.equal((await h.repo.read()).songs.find(s=>s.id===chosen.track.songId)?.source,"json-api");
+  assert.deepEqual(calls,["/search","/search","/search","/tracks/original/audio"]);
 });
 
 test("file delivery uses the normal stereo mix and persists verified MP3 metadata", async (t) => {

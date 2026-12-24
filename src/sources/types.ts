@@ -5,7 +5,7 @@
 
 export type AudioExtension = ".aac" | ".flac" | ".m4a" | ".mp3" | ".ogg" | ".opus" | ".wav";
 
-export type MusicProvider = "netease" | "qq" | "kugou" | "kuwo" | "opensubsonic" | "website";
+export type MusicProvider = "netease" | "qq" | "kugou" | "kuwo" | "opensubsonic" | "json-api" | "website";
 
 export type RemoteSong = {
   provider: MusicProvider; id: string; title: string; artist: string;
@@ -55,6 +55,8 @@ export type SourceErrorCode =
   | "network"
   | "search_unavailable"
   | "not_found"
+  | "ambiguous"
+  | "changed"
   | "file_type"
   | "file_size"
   | "path"

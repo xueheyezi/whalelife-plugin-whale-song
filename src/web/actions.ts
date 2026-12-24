@@ -6,7 +6,9 @@ import { randomUUID } from "node:crypto";
 import { readOriginalLrc, sameLrcName } from "../sources/attached-lyrics.ts";
 import type { EmbeddedLyrics } from "../sources/embedded-lyrics.ts";
 import { readMusicApiKey } from "../sources/opensubsonic.ts";
-import { explicitMusicSite, musicSiteForRevision } from "../sources/configured-site.ts";
+import { readJsonApiKey } from "../sources/json-api.ts";
+import { matchesNamedSong } from "../sources/named-song.ts";
+import { explicitMusicSite, isAutomaticMusicSite, musicSiteForRevision, providerForMusicSite } from "../sources/configured-site.ts";
 import type { RemoteSong } from "../sources/types.ts";
 import { singingEffects } from "../audio/effects.ts";
 import {
@@ -308,9 +310,15 @@ export class WhaleSongActions implements WebActions {
       const field = slot === "primary" ? "musicSite" : "musicSiteBackup";
       const site = state.settings[field];
       if (!site) continue;
-      const web = site.schema === "manual-website-v1";
-      rendered.config[field].mode = web ? "website" : "library";
-      rendered.config[field].credentialReady = web || (this.#coordinator.configuredMusicReady?.(site.revision,slot) ?? false);
+      const web = site.schema === "manual-website-v1" || site.schema === "public-website-v1";
+      const auto = isAutomaticMusicSite(site);
+      rendered.config[field].mode = web ? "website" : site.schema === "authorized-json-api-v1" ? "json-api" : "library";
+      rendered.config[field].automatic = auto;
+      rendered.config[field].credentialReady = web || (auto && (this.#coordinator.configuredMusicReady?.(site.revision,slot,site) ?? false));
+      if (auto && site.schema === "authorized-json-api-v1") {
+        rendered.config[field].apiProfile = structuredClone(site.apiProfile);
+        rendered.config[field].apiAuthorityConfirmed = true;
+      }
     }
     if (this.#training) {
       rendered.jobs = [...rendered.jobs, ...(await this.#training.listJobs())] as typeof rendered.jobs;
@@ -439,16 +447,33 @@ export class WhaleSongActions implements WebActions {
     try {
       const settings=(await this.#repo.read()).settings;
       const previous=settings[field];
-      const setting = clear ? undefined : explicitMusicSite(payload.url,payload.confirmed,payload.qqFallback,payload.studioLyricsConsent,payload.mode);
+      const setting = clear ? undefined : explicitMusicSite(
+        payload.url,
+        payload.confirmed,
+        payload.qqFallback,
+        payload.studioLyricsConsent,
+        payload.mode,
+        payload.apiProfile,
+        payload.apiAuthorityConfirmed,
+        payload.provider,
+        payload.qqLyricsConsent,
+      );
       if (setting && slot === "backup" && !settings.musicSite) throw new Error("先保存主来源，再配置备选网址。");
       if (setting && settings[otherField]?.url === setting.url) throw new Error("主来源与备选来源需使用不同的服务地址。");
-      const website = setting?.schema === "manual-website-v1";
-      if (website && payload.apiKey) throw new Error("普通网站不接受密钥，请切换到音乐库模式。");
+      const automatic=isAutomaticMusicSite(setting);
+      const publicWebsite=setting?.schema === "public-website-v1";
+      const credentialed=automatic && !publicWebsite;
+      const generic=automatic && setting.schema === "authorized-json-api-v1";
+      const noAuth=generic && setting.apiProfile.auth === "none";
       const rawKey=payload.apiKey;
-      const hasKey=setting && typeof rawKey==="string" && Boolean(rawKey.trim());
-      const apiKey=hasKey ? readMusicApiKey(rawKey) : undefined;
-      if (setting && !website && !apiKey && (!previous || !this.#coordinator.canReuseMusicCredential?.(previous.revision,setting.url,slot))) {
-        throw new Error("请输入此音乐库单独生成的 API Key；切换地址或宿主重启后必须重新输入。");
+      if (rawKey!==undefined && typeof rawKey!=="string") throw new Error("密钥必须是文字。");
+      const hasKey=!!setting && typeof rawKey==="string" && Boolean(rawKey.trim());
+      if (hasKey && (!credentialed || noAuth)) throw new Error("此来源不接受密钥。请检查来源模式和接口认证方式。");
+      const apiKey=hasKey ? (generic ? readJsonApiKey(rawKey) : readMusicApiKey(rawKey)) : undefined;
+      if (setting && credentialed && !noAuth && !apiKey &&
+        (previous?.schema !== setting.schema ||
+          !this.#coordinator.canReuseMusicCredential?.(previous.revision,setting.url,slot,setting))) {
+        throw new Error("请输入此来源单独生成的 API Key/Bearer Token；切换地址、接口配置或宿主重启后必须重新输入。");
       }
       await this.#repo.update(state => {
         if (setting) state.settings[field] = setting;
@@ -457,12 +482,13 @@ export class WhaleSongActions implements WebActions {
           if (slot === "primary") delete state.settings.musicSiteBackup;
         }
       });
-      if (!setting || website) this.#coordinator.clearMusicCredential?.(slot);
-      else if (apiKey) this.#coordinator.setMusicCredential?.(setting.revision,setting.url,apiKey,slot);
-      else if (previous) this.#coordinator.reuseMusicCredential?.(previous.revision,setting.revision,setting.url,slot);
+      if (!setting || !credentialed) this.#coordinator.clearMusicCredential?.(slot);
+      else if (noAuth) this.#coordinator.setMusicCredential?.(setting.revision,setting.url,"",slot,setting);
+      else if (apiKey) this.#coordinator.setMusicCredential?.(setting.revision,setting.url,apiKey,slot,setting);
+      else if (previous) this.#coordinator.reuseMusicCredential?.(previous.revision,setting.revision,setting.url,slot,setting);
       if (slot === "primary" && !setting) this.#coordinator.clearMusicCredential?.("backup");
       this.#musicResults.clear();
-      return { enabled: Boolean(setting) };
+      return { enabled: Boolean(setting), ...(generic ? {validated:true} : {}) };
     } finally { this.#musicBusy = false; }
   }
 
@@ -472,26 +498,31 @@ export class WhaleSongActions implements WebActions {
     if (!primary) throw new Error("尚未启用网站搜索；请在主机页面手动填写并保存。");
     const selectBackup = payload.slot === "backup";
     if (payload.slot !== undefined && !selectBackup && payload.slot !== "primary") throw new HttpError(400,"音乐来源槽位无效。");
-    if ((selectBackup && (primary.schema !== "manual-website-v1" || backup?.schema !== "authorized-opensubsonic-v1")) ||
-        (!selectBackup && primary.schema === "manual-website-v1")) {
-      throw new HttpError(400,"普通网站只支持打开原站并手动导入；可明确选择已授权的备选音乐库。");
+    if ((selectBackup && !isAutomaticMusicSite(backup)) ||
+        (!selectBackup && !isAutomaticMusicSite(primary))) {
+      throw new HttpError(400,"旧版普通网站入口只支持打开原站；请重新保存该地址以启用自动搜索，或选择已配置的备选来源。");
     }
     const query = typeof payload.query === "string" ? payload.query.trim() : "";
     if (!query || Array.from(query).length > 120 || /[\x00-\x1f\x7f]/.test(query)) throw new Error("歌曲搜索参数无效。");
+    if (payload.artist !== undefined && (typeof payload.artist !== "string" || Array.from(payload.artist).length > 120 || /[\x00-\x1f\x7f]/.test(payload.artist))) throw new Error("歌手搜索参数无效。");
+    const artist=typeof payload.artist === "string" ? payload.artist.trim() || undefined : undefined;
     if (this.#musicBusy || this.#measuring) throw new HttpError(409, "正在处理前一个网站请求。");
     this.#musicBusy = true;
     this.#musicResults.clear();
     try {
       const signal = AbortSignal.any([AbortSignal.timeout(50_000), ...(context.signal ? [context.signal] : [])]);
-      const {songs,site,slot} = selectBackup && backup
-        ? {songs:await this.#coordinator.searchConfiguredMusic(query,"opensubsonic",backup.revision,signal),site:backup,slot:"backup" as const}
-        : await this.#coordinator.searchConfiguredMusicSources(query,primary.revision,signal);
+      const {songs,site,slot} = selectBackup && isAutomaticMusicSite(backup)
+        ? {songs:await this.#coordinator.searchConfiguredMusic(query,providerForMusicSite(backup),backup.revision,signal,artist),site:backup,slot:"backup" as const}
+        : await this.#coordinator.searchConfiguredMusicSources(query,primary.revision,signal,{artist});
       const source = new URL(site.url);
-      return { sourceSlot:slot, results: songs.slice(0, 30).map(song => {
+      const selected = artist ? songs.filter(song => matchesNamedSong({title:query,artist},song.title,song.artist)) : songs;
+      return { sourceSlot:slot, results: selected.slice(0, 30).map(song => {
         const id = randomUUID();
         this.#musicResults.set(id, { revision: site.revision, expires: Date.now() + 5 * 60_000, song });
         return { id, title: song.title.slice(0, 160), artist: song.artist.slice(0, 100),
-          sourceSlot:slot, sourceLabel:source.hostname, sourceMode:"library", autoLyrics:site.studioAutoLyrics === true,
+          sourceSlot:slot, sourceLabel:source.hostname,
+          sourceMode:site.schema==="authorized-json-api-v1"?"json-api":site.schema==="public-website-v1"?"website":"library",
+          autoLyrics:site.studioAutoLyrics === true,
           durationSec: song.durationSec, quality: song.quality, mayHaveCompanion: Boolean(song.mayHaveCompanion) };
       }) };
     } finally { this.#musicBusy = false; }
@@ -527,8 +558,7 @@ export class WhaleSongActions implements WebActions {
     const id = identifier(payload.resultId, "搜索结果");
     const entry = this.#musicResults.get(id);
     const setting = musicSiteForRevision((await this.#repo.read()).settings,entry?.revision)?.site;
-    if (payload.interactive === true) throw new HttpError(400,"普通网站请在原站下载后手动导入。");
-    if (payload.confirmed !== true || !entry || setting?.schema !== "authorized-opensubsonic-v1" || entry.expires <= Date.now()) {
+    if (payload.confirmed !== true || !entry || !isAutomaticMusicSite(setting) || entry.expires <= Date.now()) {
       throw new Error("请重新搜索，选择结果并确认你有权下载和使用。");
     }
     if (this.#musicBusy || this.#measuring) throw new HttpError(409, "正在处理前一个网站请求。");
@@ -538,9 +568,15 @@ export class WhaleSongActions implements WebActions {
     this.#musicResults.delete(id);
     try {
       const signal = AbortSignal.any([AbortSignal.timeout(90_000), ...(context.signal ? [context.signal] : [])]);
-      const song = await this.#coordinator.importConfiguredMusic(entry.song, entry.revision, signal);
+      const wantsLyrics = setting?.studioAutoLyrics === true || payload.lyricsConfirmed === true;
+      const song = await this.#coordinator.importConfiguredMusic(
+        entry.song,
+        entry.revision,
+        signal,
+        {lyrics:wantsLyrics},
+      );
       let lyricStatus: "saved" | "unavailable" | "kept" | undefined;
-      if (!context.remote && (setting?.studioAutoLyrics === true || payload.lyricsConfirmed === true)) {
+      if (wantsLyrics) {
         lyricStatus = "unavailable";
         try {
           const known = (await this.#repo.read()).songs.find(row=>row.id===song.id);
@@ -645,6 +681,9 @@ export class WhaleSongActions implements WebActions {
       const song = state.songs.find(row=>row.id===songId);
       if (!song || (revision && !musicSiteForRevision(state.settings,revision)) ||
         (!replace && song.attachedLyrics)) return false;
+      const generic = revision && musicSiteForRevision(state.settings,revision)?.site.schema === "authorized-json-api-v1";
+      if (generic && lyrics && (!lyrics.timed || (typeof song.durationSec==="number" &&
+        lyrics.rows.some(row=>row.text && row.ms!==null && row.ms>(song.durationSec!+3)*1000)))) return false;
       if (lyrics) song.attachedLyrics = lyrics;
       else delete song.attachedLyrics;
       return true;

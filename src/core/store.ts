@@ -576,13 +576,11 @@ export class StateRepository {
       const rawVersion = rawRecord?.version;
       const migrateSettings = isObject(rawRecord?.settings) &&
         (rawRecord.settings.effects === undefined || rawRecord.settings.instrumental === undefined ||
-          (Object.hasOwn(rawRecord.settings, "musicSite") && ((!sanitiseSavedMusicSite(rawRecord.settings.musicSite)) ||
-            (isObject(rawRecord.settings.musicSite) && rawRecord.settings.musicSite.schema === "public-website-v1"))) ||
+          (Object.hasOwn(rawRecord.settings, "musicSite") && !sanitiseSavedMusicSite(rawRecord.settings.musicSite)) ||
           (Object.hasOwn(rawRecord.settings, "musicSiteBackup") && (() => {
             const backup = sanitiseSavedMusicSite(rawRecord.settings.musicSiteBackup);
             const primary = sanitiseSavedMusicSite(rawRecord.settings.musicSite);
-            return !backup || !primary || backup.url === primary.url || backup.revision === primary.revision ||
-              (isObject(rawRecord.settings.musicSiteBackup) && rawRecord.settings.musicSiteBackup.schema === "public-website-v1");
+            return !backup || !primary || backup.url === primary.url || backup.revision === primary.revision;
           })()) ||
           ["siteUrl", "siteUrlConfigured", "randomSearchTerms"].some((key) => Object.hasOwn(rawRecord.settings as object, key)));
       const empty =
