@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { access, readFile, readdir } from "node:fs/promises";
+import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { collectRuntimeDependencyFiles } from "../scripts/runtime-dependencies.ts";
@@ -37,16 +38,15 @@ test("public website integration ships only its pinned runtime files and notices
 
   // Plugin runtime source never launches a browser or passes proxy-bypass switches.
   // Only network-policy.ts invokes PowerShell to read OS proxy settings.
-  const stack = ["../src", "../index.ts"];
+  const stack = [join(root, "src"), join(root, "index.ts")];
   while (stack.length) {
     const current = stack.pop()!;
-    const url = new URL(current.endsWith(".ts") ? current : current + "/", import.meta.url);
-    const stat = await (await import("node:fs/promises")).stat(url);
+    const stat = await (await import("node:fs/promises")).stat(current);
     if (stat.isDirectory()) {
-      for (const child of await readdir(url)) stack.push(`${current}/${child}`);
+      for (const child of await readdir(current)) stack.push(join(current, child));
       continue;
     }
-    const text = await readFile(url, "utf8");
+    const text = await readFile(current, "utf8");
     assert.equal(text.includes("--no-proxy-server"), false, current);
     assert.equal(text.toLowerCase().includes("playwright"), false, current);
   }
