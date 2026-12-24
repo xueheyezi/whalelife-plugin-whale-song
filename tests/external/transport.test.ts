@@ -11,31 +11,9 @@ import { ExternalEngineError } from "../../src/external/errors.ts";
 import { ExternalHttpTransport, type MultipartPart } from "../../src/external/transport.ts";
 import type { ExternalEngineConfig } from "../../src/external/types.ts";
 
-// These tests deliberately use loopback HTTP servers. A Windows CI runner can
-// inherit a proxy policy, so declare the same explicit loopback exception that
-// a host needs before allowing cleartext local-engine traffic. Proxy refusal
-// itself is covered by tests/runtime/asset-network.test.ts.
-const originalNoProxy = {
-  lower: process.env.no_proxy,
-  upper: process.env.NO_PROXY,
-};
-test.before(() => {
-  const entries = new Set(
-    [originalNoProxy.lower, originalNoProxy.upper]
-      .flatMap((value) => value?.split(/[,\s]+/) ?? [])
-      .filter(Boolean),
-  );
-  entries.add("localhost");
-  entries.add("127.0.0.1");
-  process.env.no_proxy = [...entries].join(",");
-  process.env.NO_PROXY = process.env.no_proxy;
-});
-test.after(() => {
-  if (originalNoProxy.lower === undefined) delete process.env.no_proxy;
-  else process.env.no_proxy = originalNoProxy.lower;
-  if (originalNoProxy.upper === undefined) delete process.env.NO_PROXY;
-  else process.env.NO_PROXY = originalNoProxy.upper;
-});
+// These tests deliberately use loopback HTTP servers and explicitly select a
+// direct route. Proxy refusal itself is covered by tests/runtime/asset-network.test.ts.
+const directLoopback = { proxyResolver: async () => undefined };
 
 async function body(req: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
@@ -104,7 +82,7 @@ test("safe transport sends bearer auth, never follows redirects, and rechecks DN
     url: origin,
     token: "secret-token",
   };
-  const transport = new ExternalHttpTransport();
+  const transport = new ExternalHttpTransport(directLoopback);
   const health = await transport.getJson(config, "/v1/health");
   assert.equal(calls.length, 1);
   assert.equal(calls[0]?.authorization, "Bearer secret-token");
@@ -131,6 +109,7 @@ test("safe transport sends bearer auth, never follows redirects, and rechecks DN
     addressResolver: async () => second
       ? [{ address: "127.0.0.1", family: 4 }, { address: "2606:4700:4700::1111", family: 6 }]
       : [{ address: "127.0.0.1", family: 4 }],
+    ...directLoopback,
   });
   const local = { ...config, url: `http://localhost:${new URL(origin).port}` };
   await changingDns.getJson(local, "/v1/health");
@@ -197,7 +176,7 @@ test("multipart cover submission streams named parts and releases uncertainty on
     url: origin,
     token: "upload-token",
   };
-  const transport = new ExternalHttpTransport();
+  const transport = new ExternalHttpTransport(directLoopback);
   const parts: MultipartPart[] = [
     {
       kind: "field",
@@ -314,7 +293,7 @@ test("downloads clean partial files on size failure and abort without leaking ke
     url: origin,
     token: "download-secret",
   };
-  const transport = new ExternalHttpTransport();
+  const transport = new ExternalHttpTransport(directLoopback);
   await assert.rejects(
     transport.download(config, "/large", destination, {
       maxBytes: 10,

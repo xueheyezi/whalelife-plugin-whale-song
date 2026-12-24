@@ -54,6 +54,11 @@ export interface DownloadResponse {
   notFound?: boolean;
 }
 
+type NetworkProxyResolver = (
+  url: URL,
+  signal?: AbortSignal,
+) => Promise<URL | undefined>;
+
 export interface ExternalEngineTransport {
   getJson(
     config: ExternalEngineConfig,
@@ -221,9 +226,14 @@ function assertNotRedirect(response: IncomingMessage, submission: boolean): void
 
 export class ExternalHttpTransport implements ExternalEngineTransport {
   readonly #resolver: AddressLookup | undefined;
+  readonly #proxyResolver: NetworkProxyResolver;
 
-  constructor(options: { addressResolver?: AddressLookup } = {}) {
+  constructor(options: {
+    addressResolver?: AddressLookup;
+    proxyResolver?: NetworkProxyResolver;
+  } = {}) {
     this.#resolver = options.addressResolver;
+    this.#proxyResolver = options.proxyResolver ?? resolveNetworkProxy;
   }
 
   async getJson(
@@ -620,7 +630,7 @@ export class ExternalHttpTransport implements ExternalEngineTransport {
         // A local HTTP engine can use a direct route only if that route is
         // selected by the host's actual proxy policy. Refusing a proxy here
         // protects audio and Bearer tokens from leaving the local link in cleartext.
-        if (await resolveNetworkProxy(target, policySignal)) throw new ExternalEngineError("proxy_incompatible");
+        if (await this.#proxyResolver(target, policySignal)) throw new ExternalEngineError("proxy_incompatible");
         agent = new http.Agent({ keepAlive: false });
       } else {
         agent = await networkAgent(target, policySignal);
