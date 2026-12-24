@@ -8,7 +8,7 @@ import type { EmbeddedLyrics } from "../sources/embedded-lyrics.ts";
 import { readMusicApiKey } from "../sources/opensubsonic.ts";
 import { readJsonApiKey } from "../sources/json-api.ts";
 import { matchesNamedSong } from "../sources/named-song.ts";
-import { explicitMusicSite, isAutomaticMusicSite, isManualOnlyMusicHost, musicSiteForRevision, providerForMusicSite } from "../sources/configured-site.ts";
+import { explicitMusicSite, isAutomaticMusicSite, musicSiteForRevision, providerForMusicSite } from "../sources/configured-site.ts";
 import { assertSafeHttpsUrl } from "../sources/pinned-https.ts";
 import type { RemoteSong } from "../sources/types.ts";
 import { singingEffects } from "../audio/effects.ts";
@@ -502,12 +502,7 @@ export class WhaleSongActions implements WebActions {
     if (payload.slot !== undefined && !selectBackup && payload.slot !== "primary") throw new HttpError(400,"音乐来源槽位无效。");
     if ((selectBackup && !isAutomaticMusicSite(backup)) ||
         (!selectBackup && !isAutomaticMusicSite(primary))) {
-      const target = selectBackup ? backup : primary;
-      const siteUrl = target ? new URL(target.url) : undefined;
-      const manualOnlyHost = siteUrl ? isManualOnlyMusicHost(siteUrl) : false;
-      throw new HttpError(400, manualOnlyHost
-        ? "该网站为手动原站模式：请点击「打开原站」在浏览器中自行下载，再选择「导入音频和歌词」，插件不会在后台访问该网站。"
-        : "旧版普通网站入口只支持打开原站；请重新保存该地址以启用自动搜索，或选择已配置的备选来源。");
+      throw new HttpError(400,"旧版普通网站入口只支持打开原站；请重新保存该地址以启用自动搜索，或选择已配置的备选来源。");
     }
     const query = typeof payload.query === "string" ? payload.query.trim() : "";
     if (!query || Array.from(query).length > 120 || /[\x00-\x1f\x7f]/.test(query)) throw new Error("歌曲搜索参数无效。");

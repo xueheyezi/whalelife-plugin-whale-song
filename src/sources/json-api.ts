@@ -287,7 +287,7 @@ export class JsonApiClient {
       combined.throwIfAborted();
       const result=await this.#transport({target,method:endpoint.method,body,purpose,signal:combined,
         timeoutMs:purpose==="download"?55_000:12_000,maxBytes,
-        headers:{"User-Agent":"WhaleSong/0.4.28",
+        headers:{"User-Agent":"WhaleSong/0.4.30",
           Accept:purpose==="download"?"audio/*,application/octet-stream":purpose==="lyrics"?"text/plain,application/json,*/*":"application/json",
           ...(session.key?{Authorization:"Bearer "+session.key}:{}),
           ...(body!==undefined?{"Content-Type":endpoint.bodyEncoding==="json"?"application/json":"application/x-www-form-urlencoded","Content-Length":String(Buffer.byteLength(body))}:{})}});

@@ -711,7 +711,7 @@ try {
   await cdp.value(`document.querySelector('[data-music-clear]').click()`);
   await cdp.wait(`document.querySelector('#musicSiteUrl')?.value === '' && !document.querySelector('#musicSiteQuery')`,4000);
   state.songs=state.songs.filter(song=>song.id!=="test-website-import");
-  // Legacy manual websites remain read-only entry links without misleading re-save prompts.
+  // Legacy manual websites can still open their original site or be re-saved for search.
   state.config.musicSite={
     url:"https://legacy.example.org/",enabled:true,mode:"website",automatic:false,schema:"manual-website-v1",
     credentialReady:true,qqFallback:false,
@@ -724,8 +724,8 @@ try {
   assert.equal(await cdp.value(`document.querySelector('[data-music-open-primary]').href`),"https://legacy.example.org/");
   assert.equal(await cdp.value(`document.querySelector('[data-music-open-primary]').rel`),"noopener noreferrer");
   assert.equal(await cdp.value(`Boolean(document.querySelector('[data-music-search]'))`),false);
-  assert.match(await cdp.value(`document.querySelector('.music-workflow').textContent`), /手动入口，不会在后台自动访问/);
-  assert.match(await cdp.value(`document.querySelector('[data-music-config] [type="submit"]').textContent`), /保存网站地址/);
+  assert.match(await cdp.value(`document.querySelector('.music-workflow').textContent`), /当前是旧版手动网站入口/);
+  assert.match(await cdp.value(`document.querySelector('[data-music-config] [type="submit"]').textContent`), /重新保存并启用搜索/);
   // Backup websites keep an independent provider and QQ lyric consent.
   const actionsBeforeLegacyBackup=actions.length;
   await cdp.value(`(() => {
@@ -759,7 +759,7 @@ try {
   assert.equal(await cdp.value(`document.querySelector('[data-music-search] button').textContent.includes('搜索备选网站')`),true);
   await cdp.value(`document.querySelector('[data-music-backup-clear]').click()`);
   await cdp.wait(`!document.querySelector('[data-music-backup-clear]')`,4000);
-  // Configure a generic, no-key API backup while the legacy manual primary remains read-only.
+  // Configure a generic, no-key API backup while the legacy manual primary awaits re-saving.
   // The browser only calls the fixture host, never these illustrative URLs.
   await cdp.value(`(() => {
     document.querySelector('.station-backup').open=true;

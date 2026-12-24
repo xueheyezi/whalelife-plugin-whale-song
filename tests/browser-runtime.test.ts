@@ -12,7 +12,7 @@ test("public website integration ships only its pinned runtime files and notices
   assert.ok(entries.includes("public-website.ts"));
   assert.ok(entries.includes("jbsou.ts"));
   assert.equal(entries.includes("site-browser.ts"), false);
-  assert.equal(entries.includes("gequhai.ts"), false);
+  assert.ok(entries.includes("gequhai.ts"));
   await assert.rejects(access(new URL("../src/sources/interactive-download.ts", import.meta.url)));
 
   const metadata = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));

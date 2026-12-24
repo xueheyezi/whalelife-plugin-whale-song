@@ -73,6 +73,7 @@ test("pinned installer streams Range through selected real CONNECT proxy, no red
   const originHits: Array<{path:string;host:string|undefined;range:string|undefined}> = [];
   let pendingBody:(()=>void)|undefined;
   const origin=createHttpsServer({key:await readFile(keyPath),cert},(req,res)=>{
+    assert.match(req.headers["user-agent"] ?? "", /^WhaleSong\//);
     originHits.push({path:req.url??"",host:req.headers.host,range:req.headers.range});
     if(req.url==="/redirect") {res.writeHead(302,{Location:"/never"});res.end();return;}
     res.writeHead(206,{"Content-Length":"3","Content-Range":"bytes 2-4/5","Content-Type":"application/octet-stream"});

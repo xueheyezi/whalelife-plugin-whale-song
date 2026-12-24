@@ -14,7 +14,14 @@ export const namedSongTitle = (value: string): string => {
 };
 
 const yorushikaArtists = ["ヨルシカ", "yorushika", "夜鹿"] as const;
-const yorushikaTitles = ["困惑", "アポリア", "aporia"] as const;
+const yorushikaTitles = [
+  { canonical: "アポリア", aliases: ["困惑", "アポリア", "aporia"], standaloneAliases: [] },
+  {
+    canonical: "ただ君に晴れ",
+    aliases: ["仅予你的晴天", "只给予你的晴天", "ただ君に晴れ"],
+    standaloneAliases: ["仅予你的晴天", "只给予你的晴天"],
+  },
+] as const;
 
 const includesLabel = (values: readonly string[], value: string): boolean =>
   values.some((entry) => label(entry) === value);
@@ -24,14 +31,14 @@ function artistAliases(value: string): readonly string[] {
   return includesLabel(yorushikaArtists, normalized) ? yorushikaArtists : normalized ? [normalized] : [];
 }
 
+function titleGroup(value: string): (typeof yorushikaTitles)[number] | undefined {
+  return yorushikaTitles.find((group) => includesLabel(group.aliases, value));
+}
+
 function titleAliases(title: string, artist?: string): readonly string[] {
   const normalized = label(title);
-  if (
-    includesLabel(yorushikaArtists, label(artist ?? "")) &&
-    includesLabel(yorushikaTitles, normalized)
-  ) {
-    return yorushikaTitles;
-  }
+  const group = titleGroup(normalized);
+  if (group && includesLabel(yorushikaArtists, label(artist ?? ""))) return group.aliases;
   return normalized ? [normalized] : [];
 }
 
@@ -48,7 +55,27 @@ function titlesMatch(
   const trustedGroup =
     includesLabel(yorushikaArtists, label(queryArtist ?? "")) ||
     includesLabel(yorushikaArtists, label(artist ?? ""));
-  return trustedGroup && includesLabel(yorushikaTitles, left) && includesLabel(yorushikaTitles, right);
+  const leftGroup = titleGroup(left);
+  return Boolean(trustedGroup && leftGroup && titleGroup(right) === leftGroup);
+}
+
+/** Expand only the reviewed artist/title aliases so lookup does not burn site quota on duplicate misses. */
+export function canonicalNamedSearch(query: NamedSong): NamedSong {
+  const title = namedSongTitle(query.title);
+  const artist = query.artist?.trim();
+  const group = titleGroup(label(title));
+  if (!artist) {
+    return {
+      title: group && includesLabel(group.standaloneAliases, label(title)) ? group.canonical : title,
+    };
+  }
+  if (!includesLabel(yorushikaArtists, label(artist))) {
+    return { title, artist };
+  }
+  return {
+    title: group?.canonical ?? title,
+    artist: "ヨルシカ",
+  };
 }
 
 function combinedLabels(title: string, artist: string): string[] {

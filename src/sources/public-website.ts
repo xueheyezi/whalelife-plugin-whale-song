@@ -4,7 +4,9 @@ import { parse, type DefaultTreeAdapterMap } from "parse5";
 import { MAX_ORIGINAL_LRC_BYTES, readOriginalLrc } from "./attached-lyrics.ts";
 import type { EmbeddedLyrics } from "./embedded-lyrics.ts";
 import { websiteUrl } from "./configured-site.ts";
+import { GequhaiCooldown, fetchGequhai, isGequhaiSite } from "./gequhai.ts";
 import { JBSOU_ORIGIN, JbsouClient, issuedJbsouLyricUrl } from "./jbsou.ts";
+import { canonicalNamedSearch } from "./named-song.ts";
 import { detectAudio, rankRemoteSongs } from "./remote-media.ts";
 import { assertSafeHttpsUrl, createPinnedHttpsTransport, resolvePublicTarget, systemDns,
   type DnsResolver, type HttpPurpose, type SafeTransport } from "./pinned-https.ts";
@@ -48,6 +50,9 @@ function link(home:URL,href:string) {
   } catch { /* Ignore non-web links, inline actions and links to other sites. */ }
 }
 function searchAddress(home:URL,html:string,query:string) {
+  if(isGequhaiSite(home)) {
+    const url=new URL("/search",home); url.searchParams.set("s",query); return url;
+  }
   const nodes=elements(parse(html));
   for(const form of nodes.filter(n=>n.tagName==="form").slice(0,30)) {
     if ((attr(form,"method")||"get").toLowerCase()!=="get") continue;
@@ -90,12 +95,15 @@ function parseResults(base:URL,html:string) {
   for(const a of elements(parse(html)).filter(e=>e.tagName==="a").slice(0,1000)) {
     const url=link(base,attr(a,"href"));
     if(!url || seen.has(url.href)) continue;
-    const direct=isDownload(a,url);
-    if(!direct && !/\/(play|music|mp3|song|track|audio|listen|detail)(\/[^/]+|\.php$|\.html?$)/i.test(url.pathname)) continue;
+    const gequhai=isGequhaiSite(base);
+    const direct=!gequhai && isDownload(a,url);
+    if(gequhai ? !/^\/play\/\d+\/?$/.test(url.pathname)
+      : !direct && !/\/(play|music|mp3|song|track|audio|listen|detail)(\/[^/]+|\.php$|\.html?$)/i.test(url.pathname)) continue;
     let row:Element|undefined;
     for(let parent=a.parentNode,d=0;parent && d<5 && "tagName" in parent;parent=parent.parentNode,d++) {
       if(["li","tr","article"].includes(parent.tagName) || /(?:^|\s)(song|track|music|result)(-item|-row)?(?:$|\s)/.test(attr(parent,"class"))){row=parent;break;}
     }
+    if(gequhai && row?.tagName!=="tr") continue;
     const children=row ? elements(row) : [];
     const cells=children.filter(n=>n.tagName==="td");
     const titleNode=children.find(n=>/(?:^|\s)(song-|track-)?title(\s|$)/.test(attr(n,"class")));
@@ -138,6 +146,7 @@ export class WebsiteClient {
   readonly #issued=new WeakMap<RemoteSong,{site:string;home:URL}>();
   readonly #lyrics=new WeakMap<RemoteSong,EmbeddedLyrics>();
   readonly #jbsou:JbsouClient;
+  readonly #gequhaiCooldown=new GequhaiCooldown();
   constructor(
     resolve:DnsResolver=systemDns,
     transport:SafeTransport=createPinnedHttpsTransport(),
@@ -151,7 +160,9 @@ export class WebsiteClient {
     purpose:HttpPurpose,
     maxBytes:number,
     signal:AbortSignal,
+    cookies?:Map<string,string>,
   ) {
+    let cookieGateRetried=false;
     for(let i=0;i<4;i++) {
       signal.throwIfAborted();
       const wwwRedirect=purpose==="bootstrap" && (url.hostname==="www."+base.hostname || "www."+url.hostname===base.hostname);
@@ -159,9 +170,24 @@ export class WebsiteClient {
       const target=await resolvePublicTarget(url,this.#resolve,signal);
       const res=await this.#transport({target,method:"GET",headers:{
         Accept:purpose==="download"?"audio/*,application/octet-stream":"text/html,text/plain,*/*",
-        "User-Agent":"WhaleSong/0.4.28 (+https://github.com/xueheyezi/whalelife-plugin-whale-song)",
+        "User-Agent":"WhaleSong/0.4.30 (+https://github.com/xueheyezi/whalelife-plugin-whale-song)",
+        ...(cookies?.size ? {Cookie:[...cookies.values()].join("; ")} : {}),
       },
         signal,timeoutMs:purpose==="download"?60000:15000,maxBytes,purpose});
+      if(cookies){
+        const setCookies=res.headers["set-cookie"];
+        for(const line of (Array.isArray(setCookies) ? setCookies : setCookies ? [setCookies] : []).slice(0,20)){
+          const pair=line.split(";",1)[0]?.trim() ?? "";
+          if(/^[A-Za-z0-9_.-]{1,80}=[!#-:<-~]{0,1024}$/.test(pair)) cookies.set(pair.slice(0,pair.indexOf("=")),pair);
+        }
+      }
+      // 歌曲海 issues an anonymous visitor cookie with its first 403 and
+      // serves the same public page with that cookie on the immediate retry.
+      if(!cookieGateRetried && purpose==="bootstrap" && isGequhaiSite(base) &&
+          res.status===403 && Boolean(cookies?.size)){
+        cookieGateRetried=true;
+        continue;
+      }
       if([301,302,303,307,308].includes(res.status) && typeof res.headers.location==="string") {
         url=assertSafeHttpsUrl(new URL(res.headers.location,url));continue;
       }
@@ -169,6 +195,7 @@ export class WebsiteClient {
         // Only an explicit temporary gateway failure may switch to an authorized backup.
         // 401/403/407/429 and every other status are terminal: no cookie retry, no backup switch.
         const searchGate=purpose!=="download" && [502,503,504].includes(res.status);
+        if(isGequhaiSite(base)) this.#gequhaiCooldown.noteResponse(res.status,res.headers);
         throw new SourceError(
           searchGate ? "search_unavailable" : "invalid_response",
           `网站返回 HTTP ${res.status}，请在原站检查访问权限；不会自动重试或换站。`,
@@ -188,9 +215,14 @@ export class WebsiteClient {
     artist?:string,
   ) {
     let home=websiteUrl(site);
-    const requestedArtist=artist?.trim();
-    const rankedQuery=requestedArtist ? `${query} ${requestedArtist}` : query;
-    const parts=searchQueryParts(rankedQuery);
+    if(isGequhaiSite(home)) this.#gequhaiCooldown.assertAvailable(signal);
+    const named=canonicalNamedSearch({title:query, ...(artist?.trim() ? {artist:artist.trim()} : {})});
+    const searchQuery=named.title;
+    const rankedQuery=named.artist ? `${searchQuery} ${named.artist}` : searchQuery;
+    const initial=searchQuery.normalize("NFKC").trim().toLowerCase();
+    const parts=searchQueryParts(rankedQuery)
+      .filter(part=>part.normalize("NFKC").trim().toLowerCase()!==initial);
+    const cookies=isGequhaiSite(home) ? new Map<string,string>() : undefined;
     if(home.origin===JBSOU_ORIGIN) {
       const jbsouSearch=async(keyword:string)=>{
         try { return await this.#jbsou.search(keyword,{signal,provider}); }
@@ -202,7 +234,7 @@ export class WebsiteClient {
           throw error;
         }
       };
-      let rows=await jbsouSearch(query);
+      let rows=await jbsouSearch(searchQuery);
       if(parts.length && !rows.some(row=>searchResultCovers(row,parts))) {
         for(const part of parts) appendUniqueResults(rows,await jbsouSearch(part));
       }
@@ -213,15 +245,15 @@ export class WebsiteClient {
       }
       return rows;
     }
-    const landing=await this.#get(home,home,"bootstrap",1_500_000,signal);
+    const landing=await this.#get(home,home,"bootstrap",1_500_000,signal,cookies);
     home=landing.url;
     const html=new TextDecoder().decode(landing.body);
     const search=async (keyword:string) => {
       const address=searchAddress(home,html,keyword);
-      const res=await this.#get(home,address,"search",2_000_000,signal);
+      const res=await this.#get(home,address,"search",2_000_000,signal,cookies);
       return parseResults(res.url,new TextDecoder().decode(res.body));
     };
-    let rows=await search(query);
+    let rows=await search(searchQuery);
     // Some sites index only titles. Retry a combined artist/title query in
     // parts when the first page contains no candidate covering every token.
     if(parts.length && !rows.some(row=>searchResultCovers(row,parts))) {
@@ -239,6 +271,21 @@ export class WebsiteClient {
     const issued=this.#issued.get(song);
     if(issued?.site!==site) throw error("请重新搜索并选择歌曲。");
     const base=issued.home;
+    if(isGequhaiSite(base) && song.pageUrl){
+      this.#gequhaiCooldown.assertAvailable(signal);
+      this.#lyrics.delete(song);
+      const result=await fetchGequhai(
+        song.pageUrl,this.#resolve,this.#transport,signal,limit,this.#gequhaiCooldown,
+      );
+      if(options?.lyrics){
+        try {
+          const node=elements(parse(result.page)).find(n=>attr(n,"id")==="content-lrc2");
+          const lrc=node && readOriginalLrc(text(node).trim());
+          if(lrc) this.#lyrics.set(song,lrc);
+        } catch { /* A missing or malformed LRC must never discard a valid audio file. */ }
+      }
+      return result.audio;
+    }
     if(base.origin===JBSOU_ORIGIN) return this.#jbsou.download(song,{signal,maxBytes:limit});
     let url=link(base,song.downloadUrl);
     if(!url && song.pageUrl) {
@@ -261,6 +308,7 @@ export class WebsiteClient {
     if(issued?.site!==site) return;
     const home=issued.home;
     if(home.origin===JBSOU_ORIGIN) return this.#jbsou.downloadIssuedLyrics(song,signal);
+    if(isGequhaiSite(home)) return this.#lyrics.get(song);
     const url=link(home,song.lyricUrl ?? "");
     if(!url) return;
     const res=await this.#get(home,url,"lyrics",MAX_ORIGINAL_LRC_BYTES,signal);

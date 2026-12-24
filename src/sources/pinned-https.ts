@@ -4,7 +4,7 @@
  */
 
 import { request as httpsRequest } from "node:https";
-import { networkAgent } from "./network-policy.ts";
+import { networkAgentForProxy, resolveNetworkProxy } from "./network-policy.ts";
 import { lookup } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
 import { SourceError, abortError } from "./types.ts";
@@ -171,9 +171,46 @@ export const systemDns: DnsResolver = async (host, signal) => {
   return answers;
 };
 
+const RETRYABLE_TRANSPORT_CODES = new Set([
+  "ECONNRESET",
+  "EPIPE",
+  "ETIMEDOUT",
+  "ESOCKETTIMEDOUT",
+]);
+
+function transportErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== "object" || !("code" in error)) return;
+  const code = error.code;
+  return typeof code === "string" && /^[A-Z0-9_]{1,64}$/.test(code) ? code : undefined;
+}
+
+function isRetryableTransportError(error: unknown): boolean {
+  const code = transportErrorCode(error);
+  return Boolean(code && RETRYABLE_TRANSPORT_CODES.has(code));
+}
+
+function retryDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortError(signal));
+      return;
+    }
+    const finish = () => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    };
+    const abort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      reject(abortError(signal));
+    };
+    const timer = setTimeout(finish, ms);
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
 export function createPinnedHttpsTransport(trustedLoopback?: string): SafeTransport {
   return async (input) => {
-    if (input.signal?.aborted) throw abortError(input.signal);
     const { target } = input;
     const explicitlyTrusted = trustedOpenSubsonicLoopback(trustedLoopback ?? "") === target.url.origin &&
       target.url.hostname === "127.0.0.1" && target.address === "127.0.0.1" && target.family === 4;
@@ -181,80 +218,103 @@ export function createPinnedHttpsTransport(trustedLoopback?: string): SafeTransp
         (!explicitlyTrusted && (Boolean(target.url.port) || !isPublicIpAddress(target.address)))) {
       throw new SourceError("unsafe_url", "连接目标没有通过公网地址校验。");
     }
-    const agent=await networkAgent(target.url,input.signal);
     input.signal?.throwIfAborted();
-    return await new Promise<SafeHttpResponse>((resolvePromise, reject) => {
-      let settled = false;
-      const finish = (error: unknown, response?: SafeHttpResponse) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        input.signal?.removeEventListener("abort", onAbort);
-        if (error) reject(error);
-        else resolvePromise(response!);
-      };
-      const req = httpsRequest(
-        {
-          protocol: "https:", agent,
-          // With a proxy, Node's proxyEnv issues CONNECT <hostname>:443 and never
-          // calls lookup. Without a proxy, this pinned lookup prevents a second
-          // DNS query while keeping SNI and certificate checks on the domain.
-          hostname: target.url.hostname,
-          family: target.family,
-          lookup: (_hostname, _options, callback) => callback(null, target.address, target.family),
-          port: explicitlyTrusted ? Number(target.url.port) : 443,
-          path: `${target.url.pathname}${target.url.search}`,
-          method: input.method,
-          headers: {
-            ...input.headers,
-            Host: target.url.host,
-            "Accept-Encoding": "identity",
-            Connection: "close",
-          },
-        },
-        (res) => {
-          if (res.statusCode !== 200) {
-            const early={status:res.statusCode ?? 0,headers:headerValues(res.headers),body:new Uint8Array()};
-            finish(null,early);
-            res.destroy();
-            return;
-          }
-          const chunks: Buffer[] = [];
-          let bytes = 0;
-          res.on("data", (chunk: Buffer) => {
-            bytes += chunk.byteLength;
-            if (bytes > input.maxBytes) {
-              res.destroy(new SourceError("file_size", "网站响应超过允许的大小。"));
-              return;
-            }
-            chunks.push(chunk);
-          });
-          res.on("error", (error) => finish(error));
-          res.on("end", () =>
-            finish(null, {
-              status: res.statusCode ?? 0,
-              headers: headerValues(res.headers),
-              body: Buffer.concat(chunks),
-            }),
+    const proxy = await resolveNetworkProxy(target.url, input.signal);
+    const deadline = Date.now() + input.timeoutMs;
+    const retryAllowed = input.method === "GET" &&
+      ["bootstrap", "search", "lyrics"].includes(input.purpose);
+    let attempted = false;
+    for (;;) {
+      if (input.signal?.aborted) throw abortError(input.signal);
+      try {
+        const agent = networkAgentForProxy(target.url, proxy);
+        return await new Promise<SafeHttpResponse>((resolvePromise, reject) => {
+          let settled = false;
+          const finish = (error: unknown, response?: SafeHttpResponse) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            input.signal?.removeEventListener("abort", onAbort);
+            if (error) reject(error);
+            else resolvePromise(response!);
+          };
+          const req = httpsRequest(
+            {
+              protocol: "https:", agent,
+              // With a proxy, Node's proxyEnv issues CONNECT <hostname>:443 and never
+              // calls lookup. Without a proxy, this pinned lookup prevents a second
+              // DNS query while keeping SNI and certificate checks on the domain.
+              hostname: target.url.hostname,
+              family: target.family,
+              lookup: (_hostname, _options, callback) => callback(null, target.address, target.family),
+              port: explicitlyTrusted ? Number(target.url.port) : 443,
+              path: `${target.url.pathname}${target.url.search}`,
+              method: input.method,
+              headers: {
+                ...input.headers,
+                Host: target.url.host,
+                "Accept-Encoding": "identity",
+                Connection: "close",
+              },
+            },
+            (res) => {
+              if (res.statusCode !== 200) {
+                const early={status:res.statusCode ?? 0,headers:headerValues(res.headers),body:new Uint8Array()};
+                finish(null,early);
+                res.destroy();
+                return;
+              }
+              const chunks: Buffer[] = [];
+              let bytes = 0;
+              res.on("data", (chunk: Buffer) => {
+                bytes += chunk.byteLength;
+                if (bytes > input.maxBytes) {
+                  res.destroy(new SourceError("file_size", "网站响应超过允许的大小。"));
+                  return;
+                }
+                chunks.push(chunk);
+              });
+              res.on("error", (error) => finish(error));
+              res.on("end", () =>
+                finish(null, {
+                  status: res.statusCode ?? 0,
+                  headers: headerValues(res.headers),
+                  body: Buffer.concat(chunks),
+                }),
+              );
+            },
           );
-        },
-      );
-      const onAbort = () => {
-        req.destroy(abortError(input.signal));
-      };
-      const timer = setTimeout(() => {
-        req.destroy(new SourceError("network", "网站请求超时。", { retryable: true }));
-      }, input.timeoutMs);
-      input.signal?.addEventListener("abort", onAbort, { once: true });
-      req.once("close",()=>agent.destroy());
-      req.on("error", (error) => {
-        if (input.signal?.aborted) finish(abortError(input.signal));
-        else if (error instanceof SourceError) finish(error);
-        else finish(new SourceError("network", "连接网站失败。", { retryable: true, cause: error }));
-      });
-      if (input.body !== undefined) req.write(input.body);
-      req.end();
-    });
+          const onAbort = () => {
+            req.destroy(abortError(input.signal));
+          };
+          const timer = setTimeout(() => {
+            req.destroy(new SourceError("network", "网站请求超时。", { retryable: true }));
+          }, Math.max(1, deadline - Date.now()));
+          input.signal?.addEventListener("abort", onAbort, { once: true });
+          req.once("close",()=>agent.destroy());
+          req.on("error", (error) => finish(error));
+          if (input.body !== undefined) req.write(input.body);
+          req.end();
+        });
+      } catch (error) {
+        if (input.signal?.aborted) throw abortError(input.signal);
+        if (error instanceof SourceError) throw error;
+        const code = transportErrorCode(error) ?? "unknown";
+        const remaining = deadline - Date.now();
+        if (!attempted && retryAllowed && remaining > 300 && isRetryableTransportError(error)) {
+          attempted = true;
+          console.warn(`[网络] 网站连接中断（${code}），正在经同一代理重试一次。`);
+          await retryDelay(300, input.signal);
+          continue;
+        }
+        if (remaining <= 0) throw new SourceError("network", "网站请求超时。", { retryable: true, cause: error });
+        console.warn(`[网络] 网站连接失败（${code}）。`);
+        const message = attempted && code === "ECONNRESET"
+          ? "网站连接被重置（ECONNRESET），重试一次后仍然断开。请稍后再试。"
+          : "连接网站失败。";
+        throw new SourceError("network", message, { retryable: true, cause: error });
+      }
+    }
   };
 }
 

@@ -127,6 +127,11 @@ export async function resolveNetworkProxy(url:URL,signal?:AbortSignal,
  */
 export async function networkAgent(url:URL,signal?:AbortSignal) {
   const proxy=await resolveNetworkProxy(url,signal);
+  return networkAgentForProxy(url,proxy);
+}
+
+/** Build a fresh connection for a proxy route that was already resolved and policy-checked. */
+export function networkAgentForProxy(url:URL,proxy:URL|undefined) {
   const Agent=url.protocol==="https:"?HttpsAgent:HttpAgent;
   if(!proxy) return new Agent({keepAlive:false});
   const [major,minor]=process.versions.node.split(".").map(Number);

@@ -4,7 +4,7 @@
 
 id: whale-song
 name: 鲸鱼歌声
-version: 0.4.28
+version: 0.4.30
 description: 从本机曲库创作翻唱、分离主唱与和声并播放带歌词的成品；可选用户配置的公开音乐网站、授权音乐库与 QQ 精确点歌。
 repository: https://github.com/xueheyezi/whalelife-plugin-whale-song
 apiVersion: "1.0.0"

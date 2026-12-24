@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import test from "node:test";
+import { createPinnedHttpsTransport } from "../../src/sources/pinned-https.ts";
 import {proxyBypass,resolveNetworkProxy} from "../../src/sources/network-policy.ts";
 import { JbsouClient } from "../../src/sources/jbsou.ts";
 import { WebsiteClient } from "../../src/sources/public-website.ts";
@@ -95,11 +96,18 @@ test("real JbsouClient and WebsiteClient route every TCP connection through CONN
   });
   const originPort = await listen(origin);
   let deny = false;
+  let resetAttempts = 0;
   const connectTargets: string[] = [];
   const proxy = createHttpServer((_req, res) => { res.writeHead(405); res.end(); });
   proxy.on("connect", (req, socket, head) => {
     connectTargets.push(req.url ?? "");
-    if (deny || req.url !== "www.jbsou.cn:443") {
+    if (resetAttempts > 0) {
+      resetAttempts -= 1;
+      socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    if (deny || !["www.jbsou.cn:443", "wrong.example.net:443"].includes(req.url ?? "")) {
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       return;
     }
@@ -151,6 +159,58 @@ test("real JbsouClient and WebsiteClient route every TCP connection through CONN
     await assert.rejects(web.search("https://www.jbsou.cn/", "代理拒绝测试", AbortSignal.timeout(10000)));
     assert.equal(originHits, beforeOrigin, "origin must receive zero requests while proxy denies");
     assert.ok(connectTargets.length > beforeTunnels, "requests must still attempt the configured proxy");
+    assert.equal(nonLoopbackConnects.length, 0, `direct connection attempted to ${nonLoopbackConnects.join(",")}`);
+
+    // One reset on an idempotent page lookup retries once through the same
+    // resolved proxy, then completes the search without opening a direct socket.
+    deny = false;
+    resetAttempts = 1;
+    const beforeRetry = connectTargets.length;
+    const retried = await new JbsouClient({ resolve: publicIpResolve }).search("仅予你的晴天", {
+      provider: "kuwo",
+    });
+    assert.equal(retried[0]?.title, "测试曲");
+    assert.equal(connectTargets.length - beforeRetry, 3);
+
+    // A persistent reset is bounded to one retry and never changes route.
+    resetAttempts = 5;
+    const beforePersistent = connectTargets.length;
+    await assert.rejects(
+      new JbsouClient({ resolve: publicIpResolve }).search("持续重置测试"),
+      { code: "network" },
+    );
+    assert.equal(connectTargets.length - beforePersistent, 2);
+    assert.equal(nonLoopbackConnects.length, 0);
+
+    // POST, downloads, and TLS failures never enter the retry path.
+    for (const scenario of [
+      { method: "POST", purpose: "search", url: "https://www.jbsou.cn/" },
+      { method: "GET", purpose: "download", url: "https://www.jbsou.cn/" },
+      { method: "GET", purpose: "search", url: "https://wrong.example.net/" },
+    ] as const) {
+      resetAttempts = scenario.url.startsWith("https://wrong.") ? 0 : 1;
+      const beforeScenario: number = connectTargets.length;
+      await assert.rejects(
+        createPinnedHttpsTransport()({
+          target: {
+            url: new URL(scenario.url),
+            address: "93.184.216.34",
+            family: 4,
+          },
+          method: scenario.method,
+          headers: {},
+          timeoutMs: 5000,
+          maxBytes: 1024,
+          purpose: scenario.purpose,
+        }),
+        { code: "network" },
+      );
+      assert.equal(
+        connectTargets.length - beforeScenario,
+        1,
+        `${scenario.method} ${scenario.purpose} ${scenario.url} must not retry`,
+      );
+    }
     assert.equal(nonLoopbackConnects.length, 0, `direct connection attempted to ${nonLoopbackConnects.join(",")}`);
   });
 });

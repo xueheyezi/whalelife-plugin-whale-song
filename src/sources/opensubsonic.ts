@@ -41,7 +41,7 @@ export function readMusicApiKey(value: unknown): string {
 type Credential = { revision: string; base: string; apiKey: string; lyricExtension?: boolean };
 type Entry = Record<string,unknown>;
 const clientId = "WhaleSong";
-const clientAgent = "WhaleSong/0.4.28";
+const clientAgent = "WhaleSong/0.4.30";
 const apiVersion = "1.16.1";
 const JSON_MAX = 512 * 1024;
 const LYRIC_MAX = 320 * 1024;

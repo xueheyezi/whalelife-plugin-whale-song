@@ -20,17 +20,6 @@ export function websiteUrl(input: string): URL {
   return url;
 }
 
-/** Hosts whose automatic access terms are unverified and which stay manual-only. */
-export function isManualOnlyMusicHost(value: string | URL): boolean {
-  try {
-    const url = value instanceof URL ? value : new URL(value);
-    const host = url.hostname.toLowerCase().replace(/\.$/, "");
-    return host === "gequhai.com" || host.endsWith(".gequhai.com");
-  } catch {
-    return false;
-  }
-}
-
 export function explicitMusicSite(
   url: unknown, confirmed: unknown, qqFallback: unknown, studioLyricsConsent: unknown = false,
   mode: unknown = "library", apiProfile?: unknown, apiAuthorityConfirmed?: unknown,
@@ -57,11 +46,6 @@ export function explicitMusicSite(
     if (confirmed !== true || typeof url !== "string" || typeof qqFallback !== "boolean" ||
         typeof studioLyricsConsent !== "boolean" || typeof qqLyricsConsent !== "boolean") throw new Error("请确认使用权限后再保存网站。");
     const siteUrl = websiteUrl(url);
-    if (isManualOnlyMusicHost(siteUrl)) {
-      // Manual-only sites never enable background search, QQ fallback or lyric fetching,
-      // even when an older caller submits automatic flags.
-      return {schema:"manual-website-v1", url:siteUrl.href, qqFallback:false, revision:randomUUID()};
-    }
     if (qqLyricsConsent && !qqFallback) throw new Error("允许 QQ 点歌保存歌词前，需同时允许 QQ 点歌搜索网站。");
     return {schema:"public-website-v1", url:siteUrl.href, qqFallback, provider:searchPlatform(provider),
       revision:randomUUID(), ...(studioLyricsConsent ? {studioAutoLyrics:true as const} : {}),
@@ -121,11 +105,6 @@ export function sanitiseSavedMusicSite(raw: unknown): MusicSiteSettings | undefi
     }
     if (schema === "public-website-v1") {
       const siteUrl = websiteUrl(url);
-      if (isManualOnlyMusicHost(siteUrl)) {
-        // Downgrade previously saved automatic configs for manual-only hosts without
-        // inheriting QQ fallback, provider or lyric permissions.
-        return {schema:"manual-website-v1",url:siteUrl.href,revision,qqFallback:false};
-      }
       if (qqAutoLyrics === true && !qqFallback) return;
       return {schema,url:siteUrl.href,revision,qqFallback,provider:searchPlatform(provider),
         ...(studioAutoLyrics === true ? {studioAutoLyrics:true as const} : {}),

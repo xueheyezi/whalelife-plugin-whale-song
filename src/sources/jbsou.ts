@@ -45,6 +45,11 @@ const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_REDIRECTS = 5;
+const MAX_CHALLENGE_BYTES = 8 * 1024;
+const MAX_CHALLENGE_AGE_SECONDS = 15 * 60;
+const JBSOU_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+  "Chrome/143.0.0.0 Safari/537.36 WhaleSong/0.4.30";
 // Redirects remain public HTTPS and are restricted to the provider's known media families.
 const MEDIA_DOMAINS = ["music.126.net", "music.163.com", "y.qq.com", "qqmusic.qq.com",
   "music.tc.qq.com", "kuwo.cn", "kugou.com"];
@@ -105,6 +110,27 @@ function parseSetCookies(headers: Record<string, string | string[]>): string[] {
 function safeAnonymousCookie(value: string): string | null {
   const first = value.split(";", 1)[0]?.trim();
   return first && /^mk_visit=[\x21-\x3a\x3c-\x7e]+$/.test(first) ? first : null;
+}
+
+function scriptAnonymousCookie(
+  bytes: Uint8Array,
+): { cookie: string; issuedAt: number } | "invalid" | undefined {
+  if (bytes.byteLength === 0) return;
+  const text = Buffer.from(bytes).toString("utf8");
+  if (!text.includes("document.cookie") || !text.includes("mk_visit=")) return;
+  if (bytes.byteLength > MAX_CHALLENGE_BYTES) return "invalid";
+  if (!/location\.replace\(\s*["']\/["']\s*\)/u.test(text)) return "invalid";
+  const match =
+    /document\.cookie\s*=\s*["']mk_visit=(\d{10})-([0-9a-f]{20});path=\/;max-age=43200;SameSite=Lax["']/u.exec(
+      text,
+    );
+  if (!match) return "invalid";
+  return { cookie: `mk_visit=${match[1]}-${match[2]}`, issuedAt: Number(match[1]) };
+}
+
+function freshScriptCookie(issuedAt: number): boolean {
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  return Number.isSafeInteger(issuedAt) && Math.abs(nowSeconds - issuedAt) <= MAX_CHALLENGE_AGE_SECONDS;
 }
 
 const providerCodes: Partial<Record<MusicProvider,string>> = {netease:"wy",qq:"qq",kugou:"kg",kuwo:"kw"};
@@ -182,7 +208,7 @@ export class JbsouClient {
           target,
           method: kind.method,
           headers: {
-            "User-Agent": "WhaleSong/0.4.28 (+https://github.com/xueheyezi/whalelife-plugin-whale-song)",
+            "User-Agent": JBSOU_USER_AGENT,
             Accept: "application/json, text/html, audio/*;q=0.9, */*;q=0.1",
             ...headers,
           },
@@ -246,15 +272,32 @@ export class JbsouClient {
         retryable: false,
       });
     }
-    this.#guestUntil = Date.now() + 5 * 60_000;
     for (const candidate of parseSetCookies(response.headers)) {
       const cookie = safeAnonymousCookie(candidate);
       if (cookie) {
         this.#anonymousCookie = cookie;
+        this.#guestUntil = Date.now() + 5 * 60_000;
         return;
       }
     }
-    // A public endpoint may not need a cookie. Never derive one from page scripts.
+    const challenge = scriptAnonymousCookie(response.body);
+    if (challenge === "invalid") {
+      throw new SourceError("invalid_response", "煎饼搜匿名访客握手格式无效，未发送搜索请求。", {
+        retryable: false,
+      });
+    }
+    if (challenge) {
+      if (!freshScriptCookie(challenge.issuedAt)) {
+        throw new SourceError("invalid_response", "煎饼搜匿名访客凭据已过期，未发送搜索请求。", {
+          retryable: false,
+        });
+      }
+      this.#anonymousCookie = challenge.cookie;
+      this.#guestUntil = Date.now() + 5 * 60_000;
+      return;
+    }
+    // A public endpoint may not need a cookie, but never execute page scripts.
+    this.#guestUntil = Date.now() + 5 * 60_000;
   }
 
   async search(
@@ -404,7 +447,7 @@ export class JbsouClient {
       deadline.throwIfAborted();
       const response = await this.#transport({
         target, method:"GET", headers:{Accept:"text/plain, application/octet-stream, text/x-lrc",
-          "User-Agent":"WhaleSong/0.4.28 (+https://github.com/xueheyezi/whalelife-plugin-whale-song)"},
+          "User-Agent":JBSOU_USER_AGENT},
         signal:deadline, timeoutMs:7000, maxBytes:MAX_ORIGINAL_LRC_BYTES, purpose:"lyrics",
       });
       // A denial, expired link, HTML wrapper, or any redirect is terminal. No cookies or retries.

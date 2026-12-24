@@ -44,7 +44,13 @@ export function createPinnedAssetFetch(
           lookup: (_hostname, _options, callback) => callback(null, target.address, target.family),
           port: url.port ? Number(url.port) : 443,
           path: url.pathname + url.search, method: "GET", agent, signal,
-          headers: { Host: url.host, Connection: "close", "Accept-Encoding": "identity", ...(range ? { Range: range } : {}) },
+          headers: {
+            Host: url.host,
+            Connection: "close",
+            "User-Agent": "WhaleSong/0.4.30 (+https://github.com/xueheyezi/whalelife-plugin-whale-song)",
+            "Accept-Encoding": "identity",
+            ...(range ? { Range: range } : {}),
+          },
         }, (incoming) => {
           clearHeaderTimer();
           try {
