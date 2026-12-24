@@ -195,7 +195,6 @@ function assertPublishablePath(path, allowDirectory = false) {
     }
   }
   const name = parts.at(-1) ?? "";
-  if (isRuntimeDependencyFile(path)) return;
   if (FORBIDDEN_FILE_NAMES.some((pattern) => pattern.test(name))) {
     throw new Error(`发行源码包含禁止文件：${path}`);
   }

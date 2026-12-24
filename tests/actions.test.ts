@@ -1568,6 +1568,8 @@ test("legacy manual websites require re-saving while saved public websites searc
   assert.equal(publicSearch.results[0]?.artist,"合成歌手");
   assert.equal(publicSearch.results[0]?.durationSec,42);
   assert.deepEqual(calls,["backup:fixture","primary:测试曲:合成歌手"]);
+  assert.equal("pageUrl" in publicSearch.results[0]!,true);
+  assert.equal((publicSearch.results[0] as {pageUrl?:string}).pageUrl,"https://music.example.net/play/1");
 
   const backupSearch=await actions.action("search-music-site",
     {query:"测试曲",artist:"合成歌手",slot:"backup"},LOCAL);

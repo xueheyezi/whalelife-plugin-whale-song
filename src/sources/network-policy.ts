@@ -131,5 +131,7 @@ export async function networkAgent(url:URL,signal?:AbortSignal) {
   if(!proxy) return new Agent({keepAlive:false});
   const [major,minor]=process.versions.node.split(".").map(Number);
   if(major<24 || (major===24&&minor<5)) throw fail(); // Do not silently ignore an unsupported option.
-  return new Agent({keepAlive:false,proxyEnv:{HTTP_PROXY:proxy.href,HTTPS_PROXY:proxy.href}});
+  // Pass only the resolved proxy in this per-request agent so ambient NO_PROXY or
+  // process proxy changes cannot alter routing behind our back.
+  return new Agent({keepAlive:false,proxyEnv:{HTTP_PROXY:proxy.href,HTTPS_PROXY:proxy.href,NO_PROXY:"",no_proxy:""}});
 }

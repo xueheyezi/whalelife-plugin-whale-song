@@ -8,7 +8,8 @@ import type { EmbeddedLyrics } from "../sources/embedded-lyrics.ts";
 import { readMusicApiKey } from "../sources/opensubsonic.ts";
 import { readJsonApiKey } from "../sources/json-api.ts";
 import { matchesNamedSong } from "../sources/named-song.ts";
-import { explicitMusicSite, isAutomaticMusicSite, musicSiteForRevision, providerForMusicSite } from "../sources/configured-site.ts";
+import { explicitMusicSite, isAutomaticMusicSite, isManualOnlyMusicHost, musicSiteForRevision, providerForMusicSite } from "../sources/configured-site.ts";
+import { assertSafeHttpsUrl } from "../sources/pinned-https.ts";
 import type { RemoteSong } from "../sources/types.ts";
 import { singingEffects } from "../audio/effects.ts";
 import {
@@ -314,6 +315,7 @@ export class WhaleSongActions implements WebActions {
       const auto = isAutomaticMusicSite(site);
       rendered.config[field].mode = web ? "website" : site.schema === "authorized-json-api-v1" ? "json-api" : "library";
       rendered.config[field].automatic = auto;
+      rendered.config[field].schema = site.schema;
       rendered.config[field].credentialReady = web || (auto && (this.#coordinator.configuredMusicReady?.(site.revision,slot,site) ?? false));
       if (auto && site.schema === "authorized-json-api-v1") {
         rendered.config[field].apiProfile = structuredClone(site.apiProfile);
@@ -500,7 +502,12 @@ export class WhaleSongActions implements WebActions {
     if (payload.slot !== undefined && !selectBackup && payload.slot !== "primary") throw new HttpError(400,"音乐来源槽位无效。");
     if ((selectBackup && !isAutomaticMusicSite(backup)) ||
         (!selectBackup && !isAutomaticMusicSite(primary))) {
-      throw new HttpError(400,"旧版普通网站入口只支持打开原站；请重新保存该地址以启用自动搜索，或选择已配置的备选来源。");
+      const target = selectBackup ? backup : primary;
+      const siteUrl = target ? new URL(target.url) : undefined;
+      const manualOnlyHost = siteUrl ? isManualOnlyMusicHost(siteUrl) : false;
+      throw new HttpError(400, manualOnlyHost
+        ? "该网站为手动原站模式：请点击「打开原站」在浏览器中自行下载，再选择「导入音频和歌词」，插件不会在后台访问该网站。"
+        : "旧版普通网站入口只支持打开原站；请重新保存该地址以启用自动搜索，或选择已配置的备选来源。");
     }
     const query = typeof payload.query === "string" ? payload.query.trim() : "";
     if (!query || Array.from(query).length > 120 || /[\x00-\x1f\x7f]/.test(query)) throw new Error("歌曲搜索参数无效。");
@@ -516,14 +523,24 @@ export class WhaleSongActions implements WebActions {
         : await this.#coordinator.searchConfiguredMusicSources(query,primary.revision,signal,{artist});
       const source = new URL(site.url);
       const selected = artist ? songs.filter(song => matchesNamedSong({title:query,artist},song.title,song.artist)) : songs;
+      const safePageUrl = (song: RemoteSong): string | undefined => {
+        if (!song.pageUrl || song.provider !== "website") return undefined;
+        try {
+          const page = assertSafeHttpsUrl(song.pageUrl);
+          if (page.origin !== source.origin || page.pathname === "/") return undefined;
+          return page.href;
+        } catch { return undefined; }
+      };
       return { sourceSlot:slot, results: selected.slice(0, 30).map(song => {
         const id = randomUUID();
         this.#musicResults.set(id, { revision: site.revision, expires: Date.now() + 5 * 60_000, song });
+        const pageUrl = safePageUrl(song);
         return { id, title: song.title.slice(0, 160), artist: song.artist.slice(0, 100),
           sourceSlot:slot, sourceLabel:source.hostname,
           sourceMode:site.schema==="authorized-json-api-v1"?"json-api":site.schema==="public-website-v1"?"website":"library",
           autoLyrics:site.studioAutoLyrics === true,
-          durationSec: song.durationSec, quality: song.quality, mayHaveCompanion: Boolean(song.mayHaveCompanion) };
+          durationSec: song.durationSec, quality: song.quality, mayHaveCompanion: Boolean(song.mayHaveCompanion),
+          ...(pageUrl ? {pageUrl} : {}) };
       }) };
     } finally { this.#musicBusy = false; }
   }

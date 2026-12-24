@@ -5,15 +5,21 @@
 
 import { MAX_ORIGINAL_LRC_BYTES, readOriginalLrc } from "./attached-lyrics.ts";
 import type { EmbeddedLyrics } from "./embedded-lyrics.ts";
-import { request as httpsRequest } from "node:https";
 import { lookup } from "node:dns/promises";
 import { createHash } from "node:crypto";
-import { BlockList, isIP } from "node:net";
-import { searchSitePage } from "./site-browser.ts";
+import {
+  assertSafeHttpsUrl,
+  createPinnedHttpsTransport,
+  resolvePublicTarget,
+  type DnsResolver,
+  type HttpPurpose,
+  type SafeHttpResponse,
+  type SafeTransport,
+} from "./pinned-https.ts";
+import { detectAudio } from "./remote-media.ts";
 import {
   SourceError,
   abortError,
-  type AudioExtension,
   type DownloadedAudio,
   type MusicProvider,
   type RemoteSong,
@@ -21,6 +27,19 @@ import {
 
 export const JBSOU_ORIGIN = "https://www.jbsou.cn";
 export const JBSOU_HOSTS = new Set(["jbsou.cn", "www.jbsou.cn"]);
+export {
+  assertSafeHttpsUrl,
+  createPinnedHttpsTransport,
+  isPublicIpAddress,
+  resolvePublicTarget,
+  type DnsAnswer,
+  type DnsResolver,
+  type HttpPurpose,
+  type ResolvedTarget,
+  type SafeHttpRequest,
+  type SafeHttpResponse,
+  type SafeTransport,
+} from "./pinned-https.ts";
 
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024;
@@ -30,37 +49,7 @@ const MAX_REDIRECTS = 5;
 const MEDIA_DOMAINS = ["music.126.net", "music.163.com", "y.qq.com", "qqmusic.qq.com",
   "music.tc.qq.com", "kuwo.cn", "kugou.com"];
 
-export type DnsAnswer = { address: string; family: number };
-export type DnsResolver = (hostname: string, signal?: AbortSignal) => Promise<readonly DnsAnswer[]>;
-
-export type HttpPurpose = "bootstrap" | "search" | "download" | "lyrics";
-export type ResolvedTarget = {
-  url: URL;
-  address: string;
-  family: 4 | 6;
-};
-
-export type SafeHttpRequest = {
-  target: ResolvedTarget;
-  method: "GET" | "POST";
-  headers: Record<string, string>;
-  body?: string;
-  signal?: AbortSignal;
-  timeoutMs: number;
-  maxBytes: number;
-  purpose: HttpPurpose;
-};
-
-export type SafeHttpResponse = {
-  status: number;
-  headers: Record<string, string | string[]>;
-  body: Uint8Array;
-};
-
-export type SafeTransport = (request: SafeHttpRequest) => Promise<SafeHttpResponse>;
-
 export type JbsouClientOptions = {
-  browserSearch?: typeof searchSitePage;
   transport?: SafeTransport;
   resolve?: DnsResolver;
   timeoutMs?: number;
@@ -68,92 +57,10 @@ export type JbsouClientOptions = {
   maxDownloadBytes?: number;
   /**
    * Test seam. Production callers should leave this undefined so the default
-   * pinning transport connects to the exact address checked by the resolver.
+   * proxy-aware transport connects to the exact address checked by the resolver.
    */
   transportForTests?: SafeTransport;
 };
-
-const blocked = new BlockList();
-for (const [network, prefix] of [
-  ["0.0.0.0", 8],
-  ["10.0.0.0", 8],
-  ["100.64.0.0", 10],
-  ["127.0.0.0", 8],
-  ["169.254.0.0", 16],
-  ["172.16.0.0", 12],
-  ["192.0.0.0", 24],
-  ["192.0.2.0", 24],
-  ["192.88.99.0", 24],
-  ["192.168.0.0", 16],
-  ["198.18.0.0", 15],
-  ["198.51.100.0", 24],
-  ["203.0.113.0", 24],
-  ["224.0.0.0", 4],
-  ["240.0.0.0", 4],
-] as const) {
-  blocked.addSubnet(network, prefix, "ipv4");
-}
-for (const [network, prefix] of [
-  ["::", 128],
-  ["::1", 128],
-  ["64:ff9b::", 96],
-  ["100::", 64],
-  ["2001:2::", 48],
-  ["2001:db8::", 32],
-  ["2001:10::", 28],
-  ["fc00::", 7],
-  ["fe80::", 10],
-  ["fec0::", 10],
-  ["ff00::", 8],
-] as const) {
-  blocked.addSubnet(network, prefix, "ipv6");
-}
-
-function normaliseMappedIpv4(address: string): string | null {
-  const zoneFree = address.split("%")[0].toLowerCase();
-  const dotted = zoneFree.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-  if (dotted) return dotted[1];
-  const halves = zoneFree.split("::");
-  if (halves.length !== 2) return null;
-  const left = halves[0] ? halves[0].split(":") : [];
-  const right = halves[1] ? halves[1].split(":") : [];
-  const missing = 8 - left.length - right.length;
-  if (missing < 0) return null;
-  const groups = [...left, ...Array(missing).fill("0"), ...right].map((part) =>
-    /^[0-9a-f]{1,4}$/.test(part) ? Number.parseInt(part, 16) : -1,
-  );
-  if (groups.length !== 8 || groups.some((part) => part < 0)) return null;
-  if (!groups.slice(0, 5).every((part) => part === 0) || groups[5] !== 0xffff) return null;
-  const hi = groups[6];
-  const lo = groups[7];
-  return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
-}
-
-/** Rejects loopback, private, link-local, documentation, multicast and unspecified addresses. */
-export function isPublicIpAddress(address: string): boolean {
-  const mapped = normaliseMappedIpv4(address);
-  const candidate = mapped ?? address.split("%")[0];
-  const version = isIP(candidate);
-  if (version === 4) return !blocked.check(candidate, "ipv4");
-  if (version === 6) return !blocked.check(candidate, "ipv6");
-  return false;
-}
-
-export function assertSafeHttpsUrl(value: string | URL): URL {
-  let url: URL;
-  try {
-    url = value instanceof URL ? new URL(value.href) : new URL(value);
-  } catch {
-    throw new SourceError("unsafe_url", "网站地址格式不正确。");
-  }
-  if (url.protocol !== "https:") {
-    throw new SourceError("unsafe_url", "只允许访问 HTTPS 网站。");
-  }
-  if (url.username || url.password || url.hash || (url.port && url.port !== "443")) {
-    throw new SourceError("unsafe_url", "下载地址不能包含账号、密码、片段或自定义端口。");
-  }
-  return url;
-}
 
 /** Only checks adapter compatibility. It never opens a connection. */
 export function isSupportedMusicSite(value: string): boolean {
@@ -177,116 +84,6 @@ export function resolveSupportedSiteUrl(value: string): { adapter: "jbsou"; url:
   }
   if (url.pathname !== "/" || url.search) throw new SourceError("unsupported_site", "请填写已适配网站的 HTTPS 首页地址，不要带查询参数。");
   return { adapter: "jbsou", url: new URL(`${JBSOU_ORIGIN}/`) };
-}
-
-export async function resolvePublicTarget(
-  value: string | URL,
-  resolve: DnsResolver,
-  signal?: AbortSignal,
-): Promise<ResolvedTarget> {
-  const url = assertSafeHttpsUrl(value);
-  let answers: readonly DnsAnswer[];
-  try {
-    answers = await resolve(url.hostname, signal);
-  } catch (error) {
-    if (signal?.aborted) throw abortError(signal);
-    if (error instanceof SourceError) throw error;
-    throw new SourceError("network", `无法解析网站地址 ${url.hostname}。`, {
-      retryable: true,
-      cause: error,
-    });
-  }
-  if (!answers.length || answers.some((answer) => !answer || (answer.family !== 4 && answer.family !== 6) || !isPublicIpAddress(answer.address))) {
-    throw new SourceError("unsafe_url", "目标网站解析到了本机、私有网络或保留地址，已阻止访问。");
-  }
-  const first = answers[0];
-  return { url, address: first.address, family: first.family as 4 | 6 };
-}
-
-function headerValues(
-  headers: Record<string, string | string[] | undefined>,
-): Record<string, string | string[]> {
-  const out: Record<string, string | string[]> = {};
-  for (const [key, value] of Object.entries(headers)) {
-    if (value !== undefined) out[key.toLowerCase()] = value;
-  }
-  return out;
-}
-
-/**
- * Default transport. It connects to the already-validated IP and uses the
- * original hostname only for SNI/Host, eliminating a second DNS lookup.
- */
-export function createPinnedHttpsTransport(): SafeTransport {
-  return async (input) => {
-    if (input.signal?.aborted) throw abortError(input.signal);
-    const { target } = input;
-    if (target.url.protocol !== "https:" || !isPublicIpAddress(target.address)) {
-      throw new SourceError("unsafe_url", "连接目标没有通过公网地址校验。");
-    }
-    return await new Promise<SafeHttpResponse>((resolvePromise, reject) => {
-      let settled = false;
-      const finish = (error: unknown, response?: SafeHttpResponse) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        input.signal?.removeEventListener("abort", onAbort);
-        if (error) reject(error);
-        else resolvePromise(response!);
-      };
-      const req = httpsRequest(
-        {
-          protocol: "https:",
-          hostname: target.address,
-          family: target.family,
-          port: 443,
-          servername: target.url.hostname,
-          path: `${target.url.pathname}${target.url.search}`,
-          method: input.method,
-          headers: {
-            ...input.headers,
-            Host: target.url.host,
-            "Accept-Encoding": "identity",
-            Connection: "close",
-          },
-        },
-        (res) => {
-          const chunks: Buffer[] = [];
-          let bytes = 0;
-          res.on("data", (chunk: Buffer) => {
-            bytes += chunk.byteLength;
-            if (bytes > input.maxBytes) {
-              res.destroy(new SourceError("file_size", "网站响应超过允许的大小。"));
-              return;
-            }
-            chunks.push(chunk);
-          });
-          res.on("error", (error) => finish(error));
-          res.on("end", () =>
-            finish(null, {
-              status: res.statusCode ?? 0,
-              headers: headerValues(res.headers),
-              body: Buffer.concat(chunks),
-            }),
-          );
-        },
-      );
-      const onAbort = () => {
-        req.destroy(abortError(input.signal));
-      };
-      const timer = setTimeout(() => {
-        req.destroy(new SourceError("network", "网站请求超时。", { retryable: true }));
-      }, input.timeoutMs);
-      input.signal?.addEventListener("abort", onAbort, { once: true });
-      req.on("error", (error) => {
-        if (input.signal?.aborted) finish(abortError(input.signal));
-        else if (error instanceof SourceError) finish(error);
-        else finish(new SourceError("network", "连接网站失败。", { retryable: true, cause: error }));
-      });
-      if (input.body !== undefined) req.write(input.body);
-      req.end();
-    });
-  };
 }
 
 function redirectLocation(headers: Record<string, string | string[]>): string | undefined {
@@ -338,8 +135,6 @@ export function issuedJbsouLyricUrl(song: RemoteSong): URL | undefined {
 
 export class JbsouClient {
   readonly #transport: SafeTransport;
-  readonly #browserSearch?: typeof searchSitePage;
-  readonly #pageResults = new WeakSet<RemoteSong>();
   readonly #resolve: DnsResolver;
   readonly #timeoutMs: number;
   readonly #maxSearchBytes: number;
@@ -348,8 +143,6 @@ export class JbsouClient {
   #guestUntil = 0;
 
   constructor(options: JbsouClientOptions = {}) {
-    this.#browserSearch = options.browserSearch ??
-      (process.platform === "win32" && !options.transportForTests && !options.transport ? searchSitePage : undefined);
     this.#resolve = options.resolve ?? ((name) => lookup(name, { all: true, verbatim: true }));
     this.#transport = options.transportForTests ?? options.transport ?? createPinnedHttpsTransport();
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -389,7 +182,7 @@ export class JbsouClient {
           target,
           method: kind.method,
           headers: {
-            "User-Agent": "WhaleSong/0.4.27 (+https://github.com/xueheyezi/whalelife-plugin-whale-song)",
+            "User-Agent": "WhaleSong/0.4.28 (+https://github.com/xueheyezi/whalelife-plugin-whale-song)",
             Accept: "application/json, text/html, audio/*;q=0.9, */*;q=0.1",
             ...headers,
           },
@@ -449,8 +242,8 @@ export class JbsouClient {
       signal,
     });
     if (response.status < 200 || response.status >= 300 || finalUrl.origin !== JBSOU_ORIGIN) {
-      throw new SourceError("invalid_response", `煎饼搜首页返回 HTTP ${response.status}。`, {
-        retryable: response.status >= 500,
+      throw new SourceError("invalid_response", `煎饼搜首页返回 HTTP ${response.status}，不会重试或换站。`, {
+        retryable: false,
       });
     }
     this.#guestUntil = Date.now() + 5 * 60_000;
@@ -462,7 +255,6 @@ export class JbsouClient {
       }
     }
     // A public endpoint may not need a cookie. Never derive one from page scripts.
-
   }
 
   async search(
@@ -478,13 +270,6 @@ export class JbsouClient {
     const page = options.page ?? 1;
     if (!Number.isInteger(page) || page < 1 || page > 100) {
       throw new SourceError("invalid_response", "搜索页码必须在 1 到 100 之间。");
-    }
-    if (this.#browserSearch && page === 1) {
-      const target = await resolvePublicTarget(JBSOU_ORIGIN, this.#resolve, options.signal);
-      const body = await this.#browserSearch({
-        origin:JBSOU_ORIGIN,address:target.address,keyword,provider,maxBytes:this.#maxSearchBytes,signal:options.signal,
-      });
-      return this.#parseSearch(body,provider,page,true);
     }
     await this.#ensureCookie(options.signal);
     const form = new URLSearchParams({
@@ -508,14 +293,17 @@ export class JbsouClient {
       signal: options.signal,
     });
     if (response.status < 200 || response.status >= 300 || finalUrl.origin !== JBSOU_ORIGIN) {
-      throw new SourceError("invalid_response", `煎饼搜搜索返回 HTTP ${response.status}。`, {
-        retryable: response.status >= 500,
+      // 401/403/429 and all other non-2xx responses are terminal: no cookie retry, no backup switch.
+      this.#anonymousCookie = "";
+      this.#guestUntil = 0;
+      throw new SourceError("invalid_response", `煎饼搜搜索返回 HTTP ${response.status}，不会重试或换站。`, {
+        retryable: false,
       });
     }
-    return this.#parseSearch(response.body,provider,page,false);
+    return this.#parseSearch(response.body,provider,page);
   }
 
-  #parseSearch(bytes: Uint8Array,provider: MusicProvider,page: number,fromPage: boolean): RemoteSong[] {
+  #parseSearch(bytes: Uint8Array,provider: MusicProvider,page: number): RemoteSong[] {
     let parsed: unknown;
     try {
       parsed = JSON.parse(Buffer.from(bytes).toString("utf8"));
@@ -550,7 +338,7 @@ export class JbsouClient {
         continue;
       }
       if (!JBSOU_HOSTS.has(downloadUrl.hostname.toLowerCase())) continue;
-      const song: RemoteSong = {
+      songs.push({
         provider,
         id:
           typeof item.songid === "string"
@@ -567,12 +355,7 @@ export class JbsouClient {
         ...(typeof item.lrc === "string" ? { lyricUrl: item.lrc } : {}),
         page,
         sourceIndex,
-      };
-      if (fromPage) {
-        if (!isAudioLink(downloadUrl,provider,song.id)) continue;
-        this.#pageResults.add(song);
-      }
-      songs.push(song);
+      });
     }
     if (!songs.length) throw new SourceError("not_found", "煎饼搜没有找到这首歌。");
     return songs;
@@ -582,7 +365,7 @@ export class JbsouClient {
     const timeout = AbortSignal.timeout(9000);
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
     const { response } = await this.#audioRequest(song, signal, true);
-    if (response.status >= 500 || response.status === 408) {
+    if (response.status === 408 || response.status >= 500) {
       throw new SourceError("network", "音频头暂时不可用。", { retryable: true });
     }
     const range = /^bytes 0-(\d+)\/(\d+)$/i.exec(responseHeader(response.headers, "content-range") ?? "");
@@ -598,14 +381,12 @@ export class JbsouClient {
     if (!JBSOU_HOSTS.has(initial.hostname.toLowerCase())) {
       throw new SourceError("unsafe_url", "歌曲下载必须从已适配的煎饼搜域名开始。");
     }
-    const fromPage = this.#pageResults.has(song);
-    if (fromPage && !isAudioLink(initial,song.provider,song.id)) throw new SourceError("unsafe_url","歌曲链接与搜索结果不一致。");
-    if (!fromPage) await this.#ensureCookie(signal);
+    await this.#ensureCookie(signal);
     return this.#request(initial, {
       method: "GET",
       headers: {
         Referer: `${JBSOU_ORIGIN}/`,
-        ...(!fromPage && this.#anonymousCookie ? { Cookie: this.#anonymousCookie } : {}),
+        ...(this.#anonymousCookie ? { Cookie: this.#anonymousCookie } : {}),
         ...(probe ? { Range: "bytes=0-16383" } : {}),
       },
       maxBytes: probe ? 16384 : Math.min(limit,this.#maxDownloadBytes),
@@ -623,7 +404,7 @@ export class JbsouClient {
       deadline.throwIfAborted();
       const response = await this.#transport({
         target, method:"GET", headers:{Accept:"text/plain, application/octet-stream, text/x-lrc",
-          "User-Agent":"WhaleSong/0.4.27 (+https://github.com/xueheyezi/whalelife-plugin-whale-song)"},
+          "User-Agent":"WhaleSong/0.4.28 (+https://github.com/xueheyezi/whalelife-plugin-whale-song)"},
         signal:deadline, timeoutMs:7000, maxBytes:MAX_ORIGINAL_LRC_BYTES, purpose:"lyrics",
       });
       // A denial, expired link, HTML wrapper, or any redirect is terminal. No cookies or retries.
@@ -640,9 +421,10 @@ export class JbsouClient {
   async download(song: RemoteSong, options: { signal?: AbortSignal; maxBytes?: number } = {}): Promise<DownloadedAudio> {
     const { response, finalUrl } = await this.#audioRequest(song, options.signal,false,options.maxBytes);
     if (response.status !== 200) {
-      throw new SourceError("network", `歌曲下载返回 HTTP ${response.status}。`, {
-        retryable: response.status >= 500 || response.status === 429,
-      });
+      throw new SourceError(response.status >= 500 && response.status !== 429 ? "network" : "invalid_response",
+        `歌曲下载返回 HTTP ${response.status}，不会重试或换站。`, {
+          retryable: response.status >= 500 && response.status !== 429,
+        });
     }
     const declared = Number(responseHeader(response.headers, "content-length") ?? 0);
     if (Number.isFinite(declared) && declared > this.#maxDownloadBytes) {
@@ -665,14 +447,6 @@ export class JbsouClient {
   }
 }
 
-function normaliseSearchText(value: string): string {
-  return value
-    .normalize("NFKC")
-    .toLocaleLowerCase()
-    .replace(/[\p{P}\p{S}\s]+/gu, "");
-}
-
-// Bounded stream estimate for search results only. FFprobe measures saved audio.
 function headerDuration(data: Buffer, total: number): number | undefined {
   if (data.length < 26) return;
   if (data.toString("ascii", 0, 4) === "fLaC" && (data[4] & 127) === 0) {
@@ -729,69 +503,4 @@ function optionalQuality(value: unknown): string | undefined {
   return quality && quality.length <= 32 && !/[\u0000-\u001f\u007f]/.test(quality)
     ? quality
     : undefined;
-}
-
-const liveVariants = /(?:\blive\b|演唱会|现场|翻唱|cover)/iu;
-const accompanimentVariants = /(?:伴奏|instrumental|remix|dj版|纯音乐|铃声|试听|片段)/iu;
-
-export function scoreRemoteSong(query: string, song: RemoteSong): number {
-  const q = normaliseSearchText(query);
-  const title = normaliseSearchText(song.title);
-  const artist = normaliseSearchText(song.artist);
-  if (!q || !title) return 0;
-  let score = 0;
-  if (title === q) score += 100;
-  else if (title.includes(q)) score += 65;
-  else if (q.includes(title) && Array.from(title).length >= 2) score += 45;
-  if (q.includes(title) && artist && q.includes(artist)) score += 25;
-  for (const token of query
-    .normalize("NFKC")
-    .toLocaleLowerCase()
-    .split(/\s+/u)
-    .filter((part) => part.length >= 2)) {
-    if (title.includes(token)) score += 8;
-    if (artist.includes(token)) score += 4;
-  }
-  if (liveVariants.test(song.title) && !liveVariants.test(query)) score -= 55;
-  if (accompanimentVariants.test(song.title) && !accompanimentVariants.test(query)) score -= 70;
-  return score;
-}
-
-export function rankRemoteSongs(query: string, songs: readonly RemoteSong[]): RemoteSong[] {
-  return songs
-    .map((song, order) => ({ song, order, score: scoreRemoteSong(query, song) }))
-    .sort((left, right) => right.score - left.score || left.order - right.order)
-    .map((item) => item.song);
-}
-
-export function detectAudio(
-  bytes: Uint8Array,
-  pathOrName = "",
-  contentType = "",
-): { extension: AudioExtension; mime: string } | null {
-  const b = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (b.length >= 12 && b.subarray(0, 4).toString("latin1") === "RIFF" && b.subarray(8, 12).toString("latin1") === "WAVE") {
-    return { extension: ".wav", mime: "audio/wav" };
-  }
-  if (b.length >= 4 && b.subarray(0, 4).toString("latin1") === "fLaC") {
-    return { extension: ".flac", mime: "audio/flac" };
-  }
-  if (b.length >= 4 && b.subarray(0, 4).toString("latin1") === "OggS") {
-    return { extension: ".ogg", mime: "audio/ogg" };
-  }
-  if (b.length >= 12 && b.subarray(4, 8).toString("latin1") === "ftyp") {
-    return { extension: ".m4a", mime: "audio/mp4" };
-  }
-  if (
-    (b.length >= 3 && b.subarray(0, 3).toString("latin1") === "ID3") ||
-    (b.length >= 2 && b[0] === 0xff && (b[1] & 0xe0) === 0xe0 && (b[1] & 0x06) !== 0)
-  ) {
-    return { extension: ".mp3", mime: "audio/mpeg" };
-  }
-  const extension = pathOrName.toLowerCase().match(/\.(aac|flac|m4a|mp3|ogg|opus|wav)$/)?.[0];
-  const declared = contentType.split(";", 1)[0].trim().toLowerCase();
-  // Extension or a generic audio MIME never overrides the required magic check.
-  void extension;
-  void declared;
-  return null;
 }

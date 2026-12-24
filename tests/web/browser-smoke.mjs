@@ -649,7 +649,7 @@ try {
   assert.equal(await cdp.value(`document.querySelector('#musicSiteBackupUrl').value`),"");
   assert.equal(await cdp.value(`document.querySelector('[data-music-mode="library"]').getAttribute('aria-pressed')`),"true");
   assert.equal(await cdp.value(`document.querySelector('#musicSiteKey').value`),"");
-  assert.equal(await cdp.value(`Boolean(document.querySelector('[data-music-open-primary], [data-music-open-backup]'))`),false);
+  assert.equal(await cdp.value(`document.querySelector('[data-music-open-primary]')`),null);
   await cdp.value(`(() => {
     document.querySelector('[data-music-mode="website"]').click();
     const f = document.querySelector('[data-music-config]');
@@ -681,7 +681,7 @@ try {
   assert.equal(state.config.musicSite.studioAutoLyrics,true);
   assert.equal(await cdp.value(`document.querySelector('#musicSiteProvider').value`),"kugou");
   assert.equal(await cdp.value(`document.querySelector('[data-music-config]').closest('details').open`),false);
-  assert.equal(await cdp.value(`Boolean(document.querySelector('[data-music-open-primary], [data-music-open-backup]'))`),false);
+  assert.equal(await cdp.value(`document.querySelector('[data-music-open-primary]')?.href`),"https://music.example.org/");
   assert.equal(await cdp.value(`Boolean(document.querySelector('[data-switch-to-library]'))`),false);
   assert.match(await cdp.value(`document.querySelector('.music-workflow').textContent`), /支持普通音乐网站、授权音乐库和其他网站 API/);
   assert.equal(await cdp.value(`!!document.querySelector('[data-pick-song]')`),true);
@@ -711,9 +711,9 @@ try {
   await cdp.value(`document.querySelector('[data-music-clear]').click()`);
   await cdp.wait(`document.querySelector('#musicSiteUrl')?.value === '' && !document.querySelector('#musicSiteQuery')`,4000);
   state.songs=state.songs.filter(song=>song.id!=="test-website-import");
-  // Legacy manual websites remain read-only entry links and can be migrated by saving again.
+  // Legacy manual websites remain read-only entry links without misleading re-save prompts.
   state.config.musicSite={
-    url:"https://legacy.example.org/",enabled:true,mode:"website",automatic:false,
+    url:"https://legacy.example.org/",enabled:true,mode:"website",automatic:false,schema:"manual-website-v1",
     credentialReady:true,qqFallback:false,
   };
   await cdp.send("Page.navigate",{url:`${baseUrl}/plugins/whale-song/?stage=create`});
@@ -724,8 +724,8 @@ try {
   assert.equal(await cdp.value(`document.querySelector('[data-music-open-primary]').href`),"https://legacy.example.org/");
   assert.equal(await cdp.value(`document.querySelector('[data-music-open-primary]').rel`),"noopener noreferrer");
   assert.equal(await cdp.value(`Boolean(document.querySelector('[data-music-search]'))`),false);
-  assert.match(await cdp.value(`document.querySelector('.music-workflow').textContent`), /旧版手动网站入口/);
-  assert.match(await cdp.value(`document.querySelector('[data-music-config] [type="submit"]').textContent`), /重新保存并启用搜索/);
+  assert.match(await cdp.value(`document.querySelector('.music-workflow').textContent`), /手动入口，不会在后台自动访问/);
+  assert.match(await cdp.value(`document.querySelector('[data-music-config] [type="submit"]').textContent`), /保存网站地址/);
   // Backup websites keep an independent provider and QQ lyric consent.
   const actionsBeforeLegacyBackup=actions.length;
   await cdp.value(`(() => {

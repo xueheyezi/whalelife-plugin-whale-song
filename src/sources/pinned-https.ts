@@ -196,10 +196,13 @@ export function createPinnedHttpsTransport(trustedLoopback?: string): SafeTransp
       const req = httpsRequest(
         {
           protocol: "https:", agent,
-          hostname: target.address,
+          // With a proxy, Node's proxyEnv issues CONNECT <hostname>:443 and never
+          // calls lookup. Without a proxy, this pinned lookup prevents a second
+          // DNS query while keeping SNI and certificate checks on the domain.
+          hostname: target.url.hostname,
           family: target.family,
+          lookup: (_hostname, _options, callback) => callback(null, target.address, target.family),
           port: explicitlyTrusted ? Number(target.url.port) : 443,
-          ...(explicitlyTrusted ? {} : { servername: target.url.hostname }),
           path: `${target.url.pathname}${target.url.search}`,
           method: input.method,
           headers: {

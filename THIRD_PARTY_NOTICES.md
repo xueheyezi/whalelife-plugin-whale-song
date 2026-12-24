@@ -98,26 +98,24 @@ Windows x64 的 FFmpeg 9.0.2 essentials build、Python 3.11.9 embeddable runtime
 
 发行包只选择 Node.js 实际需要的锁定 npm 文本文件，随插件加载；不会运行上游
 安装脚本，也不包含调试界面、类型声明、source map、浏览器二进制、原生可执行文件
-或 npm 命令行工具。`playwright-core` 只负责调用系统已安装的 Microsoft Edge，
-不下载或分发浏览器、扩展或用户 profile。
+或 npm 命令行工具。插件运行代码不启动浏览器，也不依赖浏览器自动化库。
 
 | 组件 | 准确版本与用途 | 许可与随包文件 | 原始来源与源码 | 固定 npm 包校验 |
 | --- | --- | --- | --- | --- |
-| `playwright-core` | `1.66.1`；Windows 煎饼搜独立 Edge 搜索 | Apache-2.0；随包保留 `LICENSE`、`NOTICE`、`ThirdPartyNotices.txt` 以及打包文件旁的 `.LICENSE` | 包来源：https://registry.npmjs.org/playwright-core/-/playwright-core-1.66.1.tgz；源码：https://github.com/microsoft/playwright/tree/v1.66.1 | 3,275,857 字节；SHA-256 `278b23535e0c0047aba3e773dc6733320afcc029d045664ee56b6e0d272ec743` |
 | `parse5` | `7.3.0`；在主机内解析普通音乐网站返回的静态 HTML，不执行第三方脚本 | MIT；随包保留 `LICENSE` | 包来源：https://registry.npmjs.org/parse5/-/parse5-7.3.0.tgz；源码：https://github.com/inikulin/parse5 | 86,603 字节；SHA-256 `9316ca7af41da9e85071b62b9605aa0a6aaeb0463f833c29e7a331e7898f0420` |
 | `entities` | `6.0.1`；`parse5` 的锁定传递依赖 | BSD-2-Clause；随包保留 `LICENSE` | 包来源：https://registry.npmjs.org/entities/-/entities-6.0.1.tgz；源码：https://github.com/fb55/entities | 112,438 字节；SHA-256 `a4de957ab0852f6c91eae59a6000ced5a25a04f0b6e1c3062fbad732a6b5479d` |
 
-浏览器搜索只把用户在插件内输入的搜索词发送给用户明确保存的站点。独立 Edge
-profile 不继承主机日常浏览器的登录态、Cookie、扩展或个人资料。站点页面、曲目和
-歌词仍受各自服务条款与内容权利约束，上述软件许可不授予访问、下载或传播音乐的
-权利。
+普通网站搜索只把用户在插件内主动输入的搜索词发送给用户明确保存并确认的站点。
+「打开原站」链接只在你点击时由你自己的默认浏览器打开，插件不启动、控制或配置该
+浏览器。站点页面、曲目和歌词仍受各自服务条款与内容权利约束，上述软件许可不授予
+访问、下载或传播音乐的权利。
 
 ## 音乐来源与用户内容
 
 | 来源 | 集成方式 | 数据与权利边界 | 来源 |
 | --- | --- | --- | --- |
 | 本地文件、本地文件夹 | 主机读取用户明确选择的受支持音频 | 文件保存在用户选择的原曲目录；用户应确认自己有权处理该录音 | 无外部服务 |
-| 用户自行填写的普通音乐网站 | 地址默认留空；仅在用户确认有权下载后查询并导入公开音频。支持公开 GET 搜索表单、煎饼搜隔离 Edge 会话及歌曲海普通 MP3 自动流程；不做登录、付费或 DRM 绕过 | 站点改版、拒绝、验证码和授权变化都可能导致失败；插件只接受 HTTPS、同站下载或已知 CDN 音频，并验证文件格式和时长。歌词只取同一播放页明确提供的有效 LRC；站点和曲目权利独立于插件 | 由用户填写；适配器只处理公开页面与接口，不预置任何网站地址 |
+| 用户自行填写的普通音乐网站 | 地址默认留空；仅用户主动搜索或单独允许 QQ 回退时查询，点击确认下载后才下载音频。支持纯 HTTPS 煎饼搜（媒体 CDN 限 `music.126.net`、`music.163.com`、`y.qq.com`、`qqmusic.qq.com`、`music.tc.qq.com`、`kuwo.cn`、`kugou.com`）与公开 GET 搜索表单的通用站；歌曲海仅作手动原站，不在后台访问或连接酷我 CDN。不做登录、付费、Cookie 挑战或 DRM 绕过，401/403/429 不重试不换站 | 站点改版、拒绝、验证码和授权变化都可能导致失败；插件验证 HTTPS、文件格式和大小。歌词只取同一页面或同一结果明确提供的有效 LRC；站点和曲目权利独立于插件 | 由用户填写；适配器不预置任何网站地址 |
 | 用户自行填写的授权音乐库 | 地址和联网开关默认空/关；支持用户授权的 Navidrome / OpenSubsonic 正式接口，不打包第三方音乐服务或曲目 | 开放 API 不代表音乐或歌词许可；服务器拒绝下载就不会下载。只提交用户的音乐库专用 API Key 至其明确选用的 HTTPS 来源；不抓取网页 | [官方接口说明](https://www.navidrome.org/docs/developers/subsonic-api/) |
 
 用户上传或导入的歌曲、长音频、训练样本、自训模型和成品始终归用户或相应权利人

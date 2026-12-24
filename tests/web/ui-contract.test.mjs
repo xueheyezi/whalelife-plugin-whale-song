@@ -87,7 +87,7 @@ test("first-run preparation keeps environment first and offers a one-click Dafei
   assert.match(js, /data-install-builtin-voice/);
   assert.match(js, /一键下载并安装/);
   assert.match(js, /在线音乐库/);
-  assert.match(js, /已保存旧版网站入口/);
+  assert.match(js, /已保存手动原站/);
   assert.match(js, /音乐网站已保存，可以在此页搜歌/);
   assert.match(js, /音频和同步歌词已保存/);
   assert.match(js, /data-music-use-imported/);
@@ -296,7 +296,7 @@ test("ordinary websites expose search providers, lyric consent and legacy manual
   assert.match(js, /下载并设为原曲/);
   assert.match(js, /音频＋同步歌词 · 下载并选用/);
   assert.match(js, /site\.automatic !== true/);
-  assert.match(js, /旧版手动入口不会后台访问/);
+  assert.match(js, /手动原站只在你点击链接时由浏览器打开/);
   assert.match(js,/data-music-open-primary[^>]*target="_blank" rel="noopener noreferrer"/);
   assert.match(js,/data-music-open-backup[^>]*target="_blank" rel="noopener noreferrer"/);
   assert.match(js,/data-search-slot="backup"/);

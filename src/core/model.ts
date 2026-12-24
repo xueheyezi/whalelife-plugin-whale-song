@@ -96,7 +96,7 @@ export interface MusicSiteSettings {
 
 export type MusicSiteSlot = "primary" | "backup";
 export type RedactedMusicSite = { url: string; enabled: boolean; qqFallback: boolean; credentialReady?: boolean; studioAutoLyrics?: true; qqAutoLyrics?: true;
-  provider?: SearchPlatform; mode?: "website" | "library" | "json-api"; automatic?: boolean; apiProfile?: JsonApiProfile; apiAuthorityConfirmed?: true };
+  schema?: MusicSiteSettings["schema"]; provider?: SearchPlatform; mode?: "website" | "library" | "json-api"; automatic?: boolean; apiProfile?: JsonApiProfile; apiAuthorityConfirmed?: true };
 
 export interface PluginSettings {
   musicSite?: MusicSiteSettings;

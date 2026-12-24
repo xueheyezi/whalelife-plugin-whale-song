@@ -14,7 +14,6 @@ export type RuntimeDependencyFile = {
 
 const PARSE5_ROOT = "node_modules/parse5";
 const ENTITIES_ROOT = "node_modules/entities";
-const PLAYWRIGHT_ROOT = "node_modules/playwright-core";
 
 const ALLOWED_DIRECTORIES = new Set([
   "node_modules",
@@ -23,8 +22,6 @@ const ALLOWED_DIRECTORIES = new Set([
   ENTITIES_ROOT,
   `${ENTITIES_ROOT}/dist`,
   `${ENTITIES_ROOT}/dist/esm`,
-  PLAYWRIGHT_ROOT,
-  `${PLAYWRIGHT_ROOT}/lib`,
 ]);
 
 const EXACT_FILES = new Set([
@@ -34,21 +31,6 @@ const EXACT_FILES = new Set([
   `${ENTITIES_ROOT}/LICENSE`,
   `${ENTITIES_ROOT}/package.json`,
   `${ENTITIES_ROOT}/readme.md`,
-  `${PLAYWRIGHT_ROOT}/LICENSE`,
-  `${PLAYWRIGHT_ROOT}/NOTICE`,
-  `${PLAYWRIGHT_ROOT}/README.md`,
-  `${PLAYWRIGHT_ROOT}/ThirdPartyNotices.txt`,
-  `${PLAYWRIGHT_ROOT}/browsers.json`,
-  `${PLAYWRIGHT_ROOT}/index.js`,
-  `${PLAYWRIGHT_ROOT}/index.mjs`,
-  `${PLAYWRIGHT_ROOT}/package.json`,
-  `${PLAYWRIGHT_ROOT}/lib/bootstrap.js`,
-  `${PLAYWRIGHT_ROOT}/lib/coreBundle.js`,
-  `${PLAYWRIGHT_ROOT}/lib/package.js`,
-  `${PLAYWRIGHT_ROOT}/lib/serverRegistry.js`,
-  `${PLAYWRIGHT_ROOT}/lib/serverRegistry.js.LICENSE`,
-  `${PLAYWRIGHT_ROOT}/lib/utilsBundle.js`,
-  `${PLAYWRIGHT_ROOT}/lib/utilsBundle.js.LICENSE`,
 ]);
 
 const REQUIRED_FILES = [
@@ -58,14 +40,6 @@ const REQUIRED_FILES = [
   `${ENTITIES_ROOT}/LICENSE`,
   `${ENTITIES_ROOT}/package.json`,
   `${ENTITIES_ROOT}/dist/esm/index.js`,
-  `${PLAYWRIGHT_ROOT}/LICENSE`,
-  `${PLAYWRIGHT_ROOT}/NOTICE`,
-  `${PLAYWRIGHT_ROOT}/ThirdPartyNotices.txt`,
-  `${PLAYWRIGHT_ROOT}/package.json`,
-  `${PLAYWRIGHT_ROOT}/index.mjs`,
-  `${PLAYWRIGHT_ROOT}/lib/coreBundle.js`,
-  `${PLAYWRIGHT_ROOT}/lib/serverRegistry.js`,
-  `${PLAYWRIGHT_ROOT}/lib/utilsBundle.js`,
 ];
 
 export function isRuntimeDependencyDirectory(path: string): boolean {
@@ -94,7 +68,7 @@ export function isRuntimeDependencyPath(path: string): boolean {
 
 export async function collectRuntimeDependencyFiles(root: string): Promise<RuntimeDependencyFile[]> {
   const files: RuntimeDependencyFile[] = [];
-  for (const packageRoot of [PARSE5_ROOT, ENTITIES_ROOT, PLAYWRIGHT_ROOT]) {
+  for (const packageRoot of [PARSE5_ROOT, ENTITIES_ROOT]) {
     await collectAllowed(root, packageRoot, files);
   }
   const byPath = new Map(files.map((file) => [file.path, file]));

@@ -135,42 +135,107 @@ test("搜索结果不会被误绑定到外站、伪造文件或其他歌曲的�
   }
 });
 
-test("歌曲海的匿名 Cookie 握手只重试一次并用于同次搜索", async () => {
-  let homeCalls = 0;
-  const api = new WebsiteClient(dns, async (request) => {
-    const url = request.target.url;
-    if (url.pathname === "/") {
-      homeCalls += 1;
-      if (homeCalls === 1) {
-        return {
-          status: 403,
-          headers: {
-            "set-cookie": [
-              "gequhai_guest=fixture-guest; Path=/; Secure",
-              "server_session=fixture-session; Path=/; HttpOnly; Secure",
-            ],
-          },
-          body: new Uint8Array(),
-        };
-      }
-      assert.match(request.headers.Cookie ?? "", /gequhai_guest=fixture-guest/);
-      assert.match(request.headers.Cookie ?? "", /server_session=fixture-session/);
-      return ok("<html><body>歌曲海</body></html>");
-    }
-    if (url.pathname === "/search") {
-      assert.match(request.headers.Cookie ?? "", /gequhai_guest=fixture-guest/);
-      return ok(
-        '<table><tr><td>1</td><td><a href="/play/123">测试曲</a></td>' +
-        '<td>测试歌手</td><td>03:00</td></tr></table>',
-      );
-    }
-    throw new Error("unexpected URL " + url.href);
+test("手动原站域名（歌曲海）保存与旧配置升级都保持纯手动，不在后台发请求", async () => {
+  const saved = explicitMusicSite("https://www.gequhai.com/", true, true, true, "website", undefined, undefined, "qq", true);
+  assert.equal(saved.schema, "manual-website-v1");
+  assert.equal(saved.qqFallback, false);
+  assert.equal(saved.provider, undefined);
+  assert.equal(saved.studioAutoLyrics, undefined);
+  assert.equal(saved.qqAutoLyrics, undefined);
+  assert.deepEqual(sanitiseSavedMusicSite(saved), saved);
+
+  const legacyAuto = {
+    ...saved,
+    schema: "public-website-v1" as const,
+    qqFallback: true,
+    provider: "netease" as const,
+    studioAutoLyrics: true as const,
+    qqAutoLyrics: true as const,
+  };
+  const upgraded = sanitiseSavedMusicSite(legacyAuto);
+  assert.deepEqual(upgraded, {
+    schema: "manual-website-v1",
+    url: "https://www.gequhai.com/",
+    revision: saved.revision,
+    qqFallback: false,
   });
-  const [row] = await api.search("https://www.gequhai.com/", "测试曲", signal, "netease", "测试歌手");
-  assert.equal(homeCalls, 2);
-  assert.equal(row.title, "测试曲");
-  assert.equal(row.artist, "测试歌手");
-  assert.equal(row.pageUrl, "https://www.gequhai.com/play/123");
+
+  // Full action layer: saving gequhai never contacts it, and neither search, measure, QQ fallback nor import can.
+  let calls = 0;
+  const repo = new StateRepository(new MemoryConfigAccess());
+  const coordinator = new CoverCoordinator({
+    repo,
+    dataRoot: join(tmpdir(), "ws-manual-only-unit"),
+    website: new WebsiteClient(dns, async () => {
+      calls += 1;
+      throw new Error("manual-only site must never be contacted by host actions");
+    }),
+    source: new SongSource({ probeDuration: async () => 192 }),
+  });
+  const actions = new WhaleSongActions({
+    repo,
+    queue: {} as JobQueue,
+    uploads: {} as UploadStore,
+    coordinator,
+    health: async () => ({
+      components: [],
+      onboardingComplete: true,
+      qq: { available: false, voiceApi: false, detail: "offline" },
+    }),
+  });
+  await actions.action("save-music-site", {
+    url: "https://www.gequhai.com/", mode: "website", confirmed: true,
+    qqFallback: true, studioLyricsConsent: true, qqLyricsConsent: true, provider: "qq",
+  }, { remote: false });
+  const view = await actions.state({ remote: false });
+  assert.equal(view.config.musicSite.schema, "manual-website-v1");
+  assert.equal(view.config.musicSite.automatic, false);
+  assert.equal(view.config.musicSite.qqFallback, false);
+  await assert.rejects(actions.action("search-music-site", { query: "测试曲" }, { remote: false }), /手动原站模式/);
+  assert.deepEqual(await actions.action("measure-music-site", { ids: ["0123456789abcdef"], confirmed: true }, { remote: false }), { measured: {} });
+  await assert.rejects(actions.action("import-music-site", { resultId: "x", confirmed: true }, { remote: false }), /重新搜索|搜索/);
+  assert.equal(calls, 0);
+
+  // A pre-existing automatic gequhai config on disk is downgraded on repository load with zero requests.
+  const access = new MemoryConfigAccess();
+  const diskState = initialiseState();
+  diskState.settings.musicSite = legacyAuto;
+  await access.save("state.json", diskState);
+  const freshRepo = new StateRepository(access);
+  const reloaded = (await freshRepo.read()).settings.musicSite;
+  assert.equal(reloaded?.schema, "manual-website-v1");
+  assert.equal(reloaded?.qqFallback, false);
+  assert.equal(reloaded?.studioAutoLyrics, undefined);
+  assert.equal(calls, 0);
+});
+
+test("普通网站返回 401/403/407/429 时不带 Cookie 重试、不触发备选切换错误码", async () => {
+  for (const status of [401, 403, 407, 429]) {
+    const seen: Array<{ path: string; cookie?: string }> = [];
+    const api = new WebsiteClient(dns, async (request) => {
+      seen.push({ path: request.target.url.pathname, cookie: request.headers.Cookie });
+      if (request.target.url.pathname === "/") {
+        return { status: 200, headers: { "set-cookie": "challenge=abc; Path=/; Secure" }, body: Buffer.from(form) };
+      }
+      return { status, headers: { "set-cookie": "challenge=next; Path=/; Secure" }, body: new Uint8Array() };
+    });
+    await assert.rejects(api.search(home, "测试曲", signal), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "invalid_response");
+      assert.equal((error as { retryable?: boolean }).retryable, false);
+      return true;
+    });
+    assert.deepEqual(seen.map((entry) => entry.path), ["/", "/find"]);
+    assert.equal(seen.some((entry) => entry.cookie), false);
+  }
+
+  // Even if someone calls WebsiteClient directly with gequhai, a 403 challenge is never retried.
+  let gequhaiCalls = 0;
+  const direct = new WebsiteClient(dns, async () => {
+    gequhaiCalls += 1;
+    return { status: 403, headers: { "set-cookie": "gequhai_guest=x; Path=/" }, body: new Uint8Array() };
+  });
+  await assert.rejects(direct.search("https://www.gequhai.com/", "测试曲", signal), /HTTP 403/);
+  assert.equal(gequhaiCalls, 1);
 });
 
 test("创作室从普通网站搜索、下载、设为当前原曲并绑定同曲 LRC", async (t) => {

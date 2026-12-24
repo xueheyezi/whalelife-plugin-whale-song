@@ -1,7 +1,6 @@
 /*! Copyright (c) 2026 Whale Song contributors. SPDX-License-Identifier: AGPL-3.0-only */
 import { request as httpsRequest } from "node:https";
 import { Readable } from "node:stream";
-import { isIP } from "node:net";
 import { networkAgent } from "../sources/network-policy.ts";
 import { resolvePublicTarget, systemDns, type ResolvedTarget } from "../sources/pinned-https.ts";
 
@@ -41,8 +40,9 @@ export function createPinnedAssetFetch(
         : new Error("无法通过宿主网络设置下载组件。");
       try {
         request = httpsRequest({
-          protocol: "https:", hostname: target.address, family: target.family,
-          port: url.port ? Number(url.port) : 443, ...(!isIP(url.hostname.replace(/^\[|\]$/g, "")) ? { servername: url.hostname } : {}),
+          protocol: "https:", hostname: url.hostname, family: target.family,
+          lookup: (_hostname, _options, callback) => callback(null, target.address, target.family),
+          port: url.port ? Number(url.port) : 443,
           path: url.pathname + url.search, method: "GET", agent, signal,
           headers: { Host: url.host, Connection: "close", "Accept-Encoding": "identity", ...(range ? { Range: range } : {}) },
         }, (incoming) => {
