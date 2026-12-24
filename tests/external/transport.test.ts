@@ -11,6 +11,32 @@ import { ExternalEngineError } from "../../src/external/errors.ts";
 import { ExternalHttpTransport, type MultipartPart } from "../../src/external/transport.ts";
 import type { ExternalEngineConfig } from "../../src/external/types.ts";
 
+// These tests deliberately use loopback HTTP servers. A Windows CI runner can
+// inherit a proxy policy, so declare the same explicit loopback exception that
+// a host needs before allowing cleartext local-engine traffic. Proxy refusal
+// itself is covered by tests/runtime/asset-network.test.ts.
+const originalNoProxy = {
+  lower: process.env.no_proxy,
+  upper: process.env.NO_PROXY,
+};
+test.before(() => {
+  const entries = new Set(
+    [originalNoProxy.lower, originalNoProxy.upper]
+      .flatMap((value) => value?.split(/[,\s]+/) ?? [])
+      .filter(Boolean),
+  );
+  entries.add("localhost");
+  entries.add("127.0.0.1");
+  process.env.no_proxy = [...entries].join(",");
+  process.env.NO_PROXY = process.env.no_proxy;
+});
+test.after(() => {
+  if (originalNoProxy.lower === undefined) delete process.env.no_proxy;
+  else process.env.no_proxy = originalNoProxy.lower;
+  if (originalNoProxy.upper === undefined) delete process.env.NO_PROXY;
+  else process.env.NO_PROXY = originalNoProxy.upper;
+});
+
 async function body(req: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
